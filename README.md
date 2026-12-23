@@ -53,6 +53,8 @@ That's it. Your build now fails only on **deterministic** failures. Flaky tests 
 5. **Quarantines** — flaky tests are moved to a quarantine list; their failures don't block the build
 6. **Gates** — deterministic failures (consistent, no pass history) fail the build
 
+The gate **fails closed**: when it cannot trust the results, the step fails. See [When the step fails](#when-the-step-fails).
+
 ---
 
 ## Why flaky tests destroy your CI
@@ -101,30 +103,70 @@ That's it. Your build now fails only on **deterministic** failures. Flaky tests 
 
 ## Inputs
 
-| Input                  | Required | Default                       | Description                                       |
-| ---------------------- | -------- | ----------------------------- | ------------------------------------------------- |
-| `command`              | ✅       | —                             | Test command to run                               |
-| `workdir`              |          | `.`                           | Working directory for the command                 |
-| `result-file`          |          | (auto)                        | Path to JUnit XML output                          |
-| `history-file`         |          | `.flaky-gate-history.json`    | Cross-run outcome history                         |
-| `quarantine-file`      |          | `.flaky-gate-quarantine.json` | Quarantined test list                             |
-| `min-runs`             |          | `3`                           | Minimum runs before quarantine applies            |
-| `quarantine-threshold` |          | `2`                           | Failures needed to auto-quarantine                |
-| `update-quarantine`    |          | `true`                        | Write newly detected flaky tests to quarantine    |
-| `fail-on-flaky`        |          | `false`                       | Also fail on flaky tests (not just deterministic) |
-| `result-format`        |          | `junit`                       | Result file format                                |
-| `github-token`         |          | `''`                          | Token for posting PR report comments              |
+| Input                  | Required | Default                       | Description                                                                   |
+| ---------------------- | -------- | ----------------------------- | ----------------------------------------------------------------------------- |
+| `command`              | ✅       | —                             | Test command to run, [through a shell](#the-command-runs-in-a-shell)          |
+| `workdir`              |          | `.`                           | Working directory for the command                                             |
+| `result-file`          |          | (auto)                        | Path to the JUnit XML file the command writes; it must be written by this run |
+| `history-file`         |          | `.flaky-gate-history.json`    | Cross-run outcome history                                                     |
+| `quarantine-file`      |          | `.flaky-gate-quarantine.json` | Quarantined test list                                                         |
+| `min-runs`             |          | `3`                           | Minimum runs before quarantine applies                                        |
+| `quarantine-threshold` |          | `2`                           | Failures needed to auto-quarantine                                            |
+| `update-quarantine`    |          | `true`                        | Write newly detected flaky tests to quarantine                                |
+| `fail-on-flaky`        |          | `false`                       | Also fail on flaky tests (not just deterministic)                             |
+| `result-format`        |          | `junit`                       | Result file format. Only `junit` is supported; any other value fails the step |
+| `github-token`         |          | `''`                          | Token for posting PR report comments. Not passed on to the test command       |
+
+### The command runs in a shell
+
+`command` is executed like a workflow `run:` step, so `&&`, pipes, redirects and environment variable expansion work; with bash and sh, `VAR=value cmd` works too:
+
+| Runner          | Shell                                                  |
+| --------------- | ------------------------------------------------------ |
+| Linux / macOS   | `bash --noprofile --norc -eo pipefail -c "<command>"`  |
+| No bash on PATH | `sh -e -c "<command>"` (for example Alpine containers) |
+| Windows         | `cmd.exe /D /S /C "<command>"`                         |
+
+```yaml
+- uses: zachisfine/flaky-gate@v1
+  with:
+    command: go test -v ./... 2>&1 | go-junit-report > junit.xml
+    result-file: junit.xml
+```
+
+With `pipefail`, a failing `go test` still makes the pipeline exit non-zero. That holds for the bash row only: `sh` and `cmd.exe` have no `pipefail`, so in a pipeline they report only the last command's exit status, and a crash or build failure on the left of a pipe reaches the gate as exit 0. A test command that must be piped needs bash (or a script that checks the status itself) for such a failure to fail the step. On Windows the command must be a single `cmd.exe` line: use `%VAR%`, not `$VAR`, and `set VAR=value&& cmd` instead of `VAR=value cmd` (no space before `&&`, or the space becomes part of the value). `cmd.exe /C` would run only the first line of a multi-line value, so a `command` containing a line break (for example a `command: |` block with several lines) fails the step on Windows before anything runs: join the commands with `&&`, or put them in a script and run that. Multi-line commands work with bash and sh. To use another shell on Windows, invoke it explicitly, for example `command: bash -c "..."` or `command: bash ./ci/test.sh`.
+
+The command writes directly to the step log: its stdout and stderr are the action's own, so the output is not captured, buffered or reformatted by the action on any runner, however long it is. Its stdin is closed (reads return end-of-file).
+
+The command inherits the step's environment except for the `github-token` input (`INPUT_GITHUB-TOKEN`), which is removed so the token given for PR comments is not readable by your tests.
+
+### When the step fails
+
+Besides deterministic test failures (and flaky tests when `fail-on-flaky` is set), the step fails whenever the results cannot be trusted:
+
+- **The command cannot be started** — for example `workdir` does not exist or is not a directory. A `workdir` that is there but cannot be inspected is reported with the underlying error (`the working directory "<workdir>" could not be inspected: EACCES: permission denied ...`) rather than as missing.
+- **The command has more than one line on Windows** — `cmd.exe` would silently run only the first line, so nothing is run.
+- **The command exits non-zero and no failing test explains it** — no test cases were parsed, or every parsed test passed. This is what a crash, a compile error, a timeout or an out-of-memory kill looks like.
+- **The result file is missing** — the configured `result-file` does not exist or is a directory (it must name the JUnit XML file itself, not the folder it is written to), or auto-detection finds none of `junit.xml`, `test-results/junit.xml`, `results.xml`, `surefire-reports/TEST-*.xml` under `workdir`.
+- **The result file cannot be read** — for example a report written by a container as another user. The error names the path and the underlying cause instead of reporting the file as missing: `Could not read result file "<path>" ...: EACCES: permission denied ...` when the file itself is unreadable, or `Could not read result directory "<dir>" ...: EACCES: permission denied ...` when a report directory searched by auto-detection cannot be listed. If another auto-detected location does hold a result file, the unreadable location is still named: in the error when that file is stale, and in a warning when it is fresh and the gate goes on to use it.
+- **The result file is stale** — it was not written by this run of the command (unchanged since before the command started, or dated before it). Stale results are never recorded in the history.
+- **`result-format` is not supported.**
+- **The history or quarantine file cannot be written.**
+
+A non-zero exit that _is_ explained by failing tests is handled by the flaky/deterministic classification as usual.
 
 ---
 
 ## Outputs
 
-| Output                   | Description                            |
-| ------------------------ | -------------------------------------- |
-| `exit-code`              | Exit code of the test command          |
-| `flaky-count`            | Tests detected as flaky this run       |
-| `deterministic-failures` | Non-flaky failures                     |
-| `quarantined-count`      | Total quarantined tests after this run |
+| Output                   | Description                                                                                           |
+| ------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `exit-code`              | Exit code of the test command; `-1` if it was not run, could not be started or was killed without one |
+| `flaky-count`            | Tests detected as flaky this run                                                                      |
+| `deterministic-failures` | Non-flaky failures                                                                                    |
+| `quarantined-count`      | Total quarantined tests after this run                                                                |
+
+All four outputs are set on every run, including when the step fails.
 
 Use outputs in later steps:
 
@@ -181,14 +223,14 @@ jobs:
 
 flaky-gate works with any framework that emits JUnit XML:
 
-| Language              | Framework     | Command                                |
-| --------------------- | ------------- | -------------------------------------- |
-| JavaScript/TypeScript | Jest          | `jest --reporters=jest-junit`          |
-| Python                | pytest        | `pytest --junitxml=junit.xml`          |
-| Go                    | go-test       | `go test -v ./...` (with junit report) |
-| Java                  | Maven         | `mvn test` (surefire reports)          |
-| Ruby                  | RSpec         | `rspec --format j`                     |
-| Rust                  | cargo-nextest | `cargo nextest run`                    |
+| Language              | Framework     | Command                                                |
+| --------------------- | ------------- | ------------------------------------------------------ |
+| JavaScript/TypeScript | Jest          | `jest --reporters=jest-junit`                          |
+| Python                | pytest        | `pytest --junitxml=junit.xml`                          |
+| Go                    | go-test       | `go test -v ./... 2>&1 \| go-junit-report > junit.xml` |
+| Java                  | Maven         | `mvn test` (surefire reports)                          |
+| Ruby                  | RSpec         | `rspec --format j`                                     |
+| Rust                  | cargo-nextest | `cargo nextest run`                                    |
 
 ---
 

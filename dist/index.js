@@ -29481,6 +29481,656 @@ module.exports = { detectFlaky };
 
 /***/ },
 
+/***/ 598
+(module, __unused_webpack_exports, __nccwpck_require__) {
+
+"use strict";
+
+
+/**
+ * Gate logic: run the test command, read the results it wrote, update the
+ * history/quarantine state and decide whether the step passes.
+ *
+ * The gate fails closed. Anything that prevents it from trusting the results
+ * (the command could not be started, no result file, a result file this run
+ * did not write, an unsupported format, a non-zero exit that no failing test
+ * explains) fails the step instead of passing it.
+ *
+ * Nothing here loads the @actions/* toolkit: `run` receives it as an argument
+ * so the logic can be exercised with fakes. src/index.js wires in the real one.
+ */
+
+const childProcess = __nccwpck_require__(5317);
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+const { parseJunit } = __nccwpck_require__(9409);
+const { loadHistory, recordRun, saveHistory } = __nccwpck_require__(5053);
+const {
+  loadQuarantine,
+  isQuarantined,
+  addToQuarantine,
+  recordDetection,
+  saveQuarantine,
+} = __nccwpck_require__(945);
+const { detectFlaky } = __nccwpck_require__(6974);
+const { buildReport } = __nccwpck_require__(8959);
+
+/** Parsers by `result-format` value. Only formats listed here are accepted. */
+const RESULT_PARSERS = { junit: parseJunit };
+
+/** Value of the `exit-code` output when the command produced no exit code. */
+const NO_EXIT_CODE = -1;
+
+/** Locations searched, relative to `workdir`, when `result-file` is not set. */
+const AUTO_DETECT_PATTERNS = [
+  'junit.xml',
+  'test-results/junit.xml',
+  'results.xml',
+  'surefire-reports/TEST-*.xml',
+];
+
+/**
+ * Slack for comparing a file's modification time with the wall clock: file
+ * systems round timestamps (up to 2 s on FAT) and may stamp a write slightly
+ * behind Date.now(). Files that already existed before the command started are
+ * caught by the pre-run snapshot, so this slack does not let them through.
+ */
+const MTIME_TOLERANCE_MS = 2000;
+
+const INPUT_TOKEN_ENV = 'INPUT_GITHUB-TOKEN';
+
+/** A failure with a message written for the user; reported without a prefix. */
+class GateError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'GateError';
+  }
+}
+
+function parseBool(v, def) {
+  if (v === undefined || v === '') return def;
+  return ['true', '1', 'yes'].includes(String(v).toLowerCase());
+}
+
+function errorMessage(e) {
+  return e && e.message ? e.message : String(e);
+}
+
+/**
+ * How the command ended, for log and error messages: "exited N", or a phrase
+ * that does not invent an exit code when the command was killed by a signal.
+ */
+function describeExit(exitCode) {
+  return exitCode === NO_EXIT_CODE
+    ? 'was terminated by a signal without an exit code'
+    : `exited ${exitCode}`;
+}
+
+function readInputs(core) {
+  return {
+    command: core.getInput('command', { required: true }),
+    workdir: core.getInput('workdir') || '.',
+    resultFile: core.getInput('result-file'),
+    historyPath: core.getInput('history-file') || '.flaky-gate-history.json',
+    quarantinePath: core.getInput('quarantine-file') || '.flaky-gate-quarantine.json',
+    resultFormat: (core.getInput('result-format') || 'junit').trim().toLowerCase(),
+    minRuns: parseInt(core.getInput('min-runs') || '3', 10),
+    quarantineThreshold: parseInt(core.getInput('quarantine-threshold') || '2', 10),
+    updateQuarantine: parseBool(core.getInput('update-quarantine'), true),
+    failOnFlaky: parseBool(core.getInput('fail-on-flaky'), false),
+    githubToken: core.getInput('github-token'),
+  };
+}
+
+// --- Running the command ---------------------------------------------------
+
+/** Case-insensitive environment lookup (Windows variable names ignore case). */
+function envValue(env, name) {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === name.toUpperCase());
+  return key === undefined ? undefined : env[key];
+}
+
+/**
+ * Environment for the wrapped command: everything the action has, minus the
+ * github-token input, which is only meant for posting the PR comment.
+ */
+function childEnv(env) {
+  return Object.fromEntries(
+    Object.entries(env).filter(([name]) => name.toUpperCase() !== INPUT_TOKEN_ENV)
+  );
+}
+
+function isOnPath(name, env, exists) {
+  return String(env.PATH || '')
+    .split(':')
+    .filter(Boolean)
+    .some((dir) => exists(path.posix.join(dir, name)));
+}
+
+/**
+ * Pick the shell that runs the command, mirroring a workflow `run:` step:
+ * bash with `-eo pipefail` where bash exists, `sh -e` otherwise, and cmd.exe
+ * on Windows.
+ *
+ * Throws a GateError for a multi-line command on Windows: `cmd.exe /C` stops
+ * reading at the first line break, so the remaining lines would be dropped
+ * without any error and the first line alone would decide the gate.
+ */
+function resolveShell(command, { platform, env, exists = fs.existsSync }) {
+  if (platform === 'win32') {
+    if (/[\r\n]/.test(command)) {
+      throw new GateError(
+        'Multi-line "command" values are not supported on Windows: cmd.exe would run only the ' +
+          `first of the ${command.split(/\r\n|\r|\n/).length} lines and ignore the rest. ` +
+          'Join the commands with && on one line, or put them in a script and run that ' +
+          '(for example "command: bash ./ci/test.sh").'
+      );
+    }
+    const file = envValue(env, 'ComSpec') || 'cmd.exe';
+    return {
+      name: 'cmd',
+      file,
+      // cmd.exe has its own quoting rules: /S makes it strip exactly the outer
+      // pair of quotes, so the command is passed through untouched.
+      args: ['/D', '/S', '/C', `"${command}"`],
+      // The arguments are passed verbatim, so nothing quotes the program name
+      // at the start of the command line either: do it here when it needs it.
+      options: { windowsVerbatimArguments: true, argv0: /\s/.test(file) ? `"${file}"` : file },
+    };
+  }
+  if (isOnPath('bash', env, exists)) {
+    return {
+      name: 'bash',
+      file: 'bash',
+      args: ['--noprofile', '--norc', '-eo', 'pipefail', '-c', command],
+      options: {},
+    };
+  }
+  return { name: 'sh', file: 'sh', args: ['-e', '-c', command], options: {} };
+}
+
+/**
+ * How the command's standard streams are wired: no stdin, and stdout/stderr
+ * are the action's own, so the operating system carries the output straight to
+ * the log. The output never passes through this process: it is not buffered,
+ * split into lines or retained here, however much of it there is and whatever
+ * line endings it uses.
+ */
+const COMMAND_STDIO = Object.freeze(['ignore', 'inherit', 'inherit']);
+
+/**
+ * Start `file` with `spawn` (child_process.spawn or a stand-in) and wait for it
+ * to end. Resolves with the exit code, or null when the process ended without
+ * one (killed by a signal). Rejects when the process could not be started.
+ */
+function waitForCommand(spawn, file, args, options) {
+  return new Promise((resolve, reject) => {
+    // After a failed start Node emits "error" and then "close" with a
+    // made-up code; the promise keeps the first of the two.
+    const child = spawn(file, args, options);
+    child.once('error', reject);
+    child.once('close', (code) => resolve(code));
+  });
+}
+
+/** Run the command through the shell and return its real exit code. */
+async function runCommand({ core, spawn, env, platform }, inputs) {
+  const { command, workdir } = inputs;
+  const shell = resolveShell(command, { platform, env });
+  core.info(`Running: ${command} (workdir: ${workdir}, shell: ${shell.name})`);
+
+  let code;
+  try {
+    // spawn reports a missing working directory as "spawn <shell> ENOENT",
+    // which reads as if the shell were missing.
+    checkWorkdir(workdir);
+    code = await waitForCommand(spawn, shell.file, shell.args, {
+      ...shell.options,
+      cwd: workdir,
+      env: childEnv(env),
+      stdio: COMMAND_STDIO,
+    });
+  } catch (e) {
+    throw new GateError(
+      `Test command could not be started: "${command}" ` +
+        `(workdir: ${workdir}, shell: ${shell.name}): ${errorMessage(e)}`
+    );
+  }
+  // A process killed by a signal reports no exit code.
+  return Number.isInteger(code) ? code : NO_EXIT_CODE;
+}
+
+// --- Locating the result file ----------------------------------------------
+
+/** Error codes that mean "nothing is there", as opposed to "could not look". */
+const ABSENT_CODES = new Set(['ENOENT', 'ENOTDIR']);
+
+/**
+ * Note a path that could not be inspected. An absent path is not a problem;
+ * anything else (EACCES, EIO, ...) is kept so that it can be reported instead
+ * of claiming the path does not exist. Callers that do not care (the pre-run
+ * snapshot) pass no `problems` list.
+ */
+function noteProblem(problems, kind, file, error) {
+  if (problems && !(error && ABSENT_CODES.has(error.code))) problems.push({ kind, file, error });
+}
+
+function statFile(file, problems) {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() ? stat : null;
+  } catch (e) {
+    noteProblem(problems, 'file', file, e);
+    return null;
+  }
+}
+
+function isDirectory(file) {
+  try {
+    return fs.statSync(file).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Throw unless `workdir` is a directory the command can be started in. Only an
+ * absent path is reported as not existing; any other failure to look (EACCES,
+ * EIO, ...) is reported with its own cause.
+ */
+function checkWorkdir(workdir) {
+  let stat;
+  try {
+    stat = fs.statSync(workdir);
+  } catch (e) {
+    if (e && ABSENT_CODES.has(e.code)) stat = null;
+    else {
+      throw new Error(
+        `the working directory "${workdir}" could not be inspected: ${errorMessage(e)}`,
+        { cause: e }
+      );
+    }
+  }
+  if (!stat || !stat.isDirectory()) {
+    throw new Error(`the working directory "${workdir}" does not exist or is not a directory`);
+  }
+}
+
+function listDir(dir, problems) {
+  try {
+    return fs.readdirSync(dir).sort();
+  } catch (e) {
+    noteProblem(problems, 'directory', dir, e);
+    return [];
+  }
+}
+
+/**
+ * Paths that may hold the results: the configured file, or the auto-detect list.
+ * Directories that exist but could not be listed are added to `problems`, if given.
+ */
+function resultFileCandidates({ resultFile, workdir }, problems) {
+  if (resultFile) return [resultFile];
+
+  const candidates = [];
+  for (const pattern of AUTO_DETECT_PATTERNS) {
+    const dir = path.resolve(workdir, path.dirname(pattern));
+    const base = path.basename(pattern);
+    if (base.includes('*')) {
+      const matcher = new RegExp(
+        `^${base
+          .split('*')
+          .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+          .join('.*')}$`
+      );
+      for (const name of listDir(dir, problems)) {
+        if (matcher.test(name)) candidates.push(path.join(dir, name));
+      }
+    } else {
+      candidates.push(path.join(dir, base));
+    }
+  }
+  return candidates;
+}
+
+/** Record what the candidate files look like before the command runs. */
+function snapshotResultFiles(inputs) {
+  const snapshot = new Map();
+  for (const file of resultFileCandidates(inputs)) {
+    const stat = statFile(file);
+    if (stat) snapshot.set(file, { mtimeMs: stat.mtimeMs, size: stat.size });
+  }
+  return snapshot;
+}
+
+/** True when `stat` shows a file this run of the command did not write. */
+function isStale(stat, before, startedAt) {
+  const unchanged = before && before.mtimeMs === stat.mtimeMs && before.size === stat.size;
+  return Boolean(unchanged) || stat.mtimeMs < startedAt - MTIME_TOLERANCE_MS;
+}
+
+/** One location that could not be inspected, for an error or warning message. */
+function describeProblem({ kind, file, error }) {
+  return `result ${kind} "${file}": ${errorMessage(error)}`;
+}
+
+/**
+ * Find the result file written by this run. Throws a GateError when there is
+ * none, when a candidate location could not be inspected and no result file
+ * was found elsewhere, or when the only files present predate the command.
+ * Every error names the locations that could not be inspected.
+ *
+ * Returns { file, problems }: the result file, and the candidate locations
+ * that could not be inspected while it was found elsewhere.
+ */
+function locateResultFile(inputs, snapshot, startedAt, exitCode) {
+  const problems = [];
+  const existing = resultFileCandidates(inputs, problems)
+    .map((file) => ({ file, stat: statFile(file, problems) }))
+    .filter(({ stat }) => stat);
+
+  if (existing.length === 0) {
+    if (problems.length > 0) {
+      // Something may well be there: say what went wrong instead of "not found".
+      const [{ kind, file, error }, ...others] = problems;
+      throw new GateError(
+        `Could not read result ${kind} "${file}" (test command ${describeExit(exitCode)}): ` +
+          errorMessage(error) +
+          others.map((p) => `. Also could not read ${describeProblem(p)}`).join('')
+      );
+    }
+    if (inputs.resultFile && isDirectory(inputs.resultFile)) {
+      throw new GateError(
+        `Result file "${inputs.resultFile}" is a directory, not a file (test command ${describeExit(exitCode)}). ` +
+          'Set "result-file" to the JUnit XML file the command writes.'
+      );
+    }
+    throw new GateError(
+      inputs.resultFile
+        ? `Result file "${inputs.resultFile}" does not exist (test command ${describeExit(exitCode)}). ` +
+            'Check the "result-file" input and that the command writes its results there.'
+        : `No JUnit XML result file found in "${inputs.workdir}" (test command ${describeExit(exitCode)}; ` +
+            `looked for ${AUTO_DETECT_PATTERNS.join(', ')}). Set the "result-file" input.`
+    );
+  }
+
+  const fresh = existing.find(({ file, stat }) => !isStale(stat, snapshot.get(file), startedAt));
+  if (!fresh) {
+    const { file, stat } = existing[0];
+    throw new GateError(
+      `Result file "${file}" is stale: it was not written by this run of the test command ` +
+        `(last modified ${new Date(stat.mtimeMs).toISOString()}, command started ` +
+        `${new Date(startedAt).toISOString()} and ${describeExit(exitCode)}). ` +
+        'Refusing to gate on results from an earlier run.' +
+        // The results of this run may be in a place that could not be searched.
+        (problems.length > 0
+          ? ' The results of this run may be elsewhere: ' +
+            problems.map((p) => `could not read ${describeProblem(p)}`).join('; ') +
+            '.'
+          : '')
+    );
+  }
+  return { file: fresh.file, problems };
+}
+
+function parseResultFile(resultFile, parse) {
+  let text;
+  try {
+    text = fs.readFileSync(resultFile, 'utf8');
+  } catch (e) {
+    throw new GateError(`Could not read result file "${resultFile}": ${errorMessage(e)}`);
+  }
+  return parse(text).tests;
+}
+
+// --- Gate decision ---------------------------------------------------------
+
+function isFailing(test) {
+  return test.outcome === 'fail' || test.outcome === 'error';
+}
+
+/** Pass message for a run without failing tests; says only what the results show. */
+function passMessage(tests) {
+  const total = tests.length;
+  if (total === 0) {
+    return 'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.';
+  }
+  const passed = tests.filter((t) => t.outcome === 'pass').length;
+  if (passed === total) return `All ${total} parsed test(s) passed. Gate passes.`;
+  return (
+    `No failing tests among ${total} parsed test(s) ` +
+    `(${passed} passed, ${total - passed} skipped). Gate passes.`
+  );
+}
+
+/**
+ * Decide whether the gate passes.
+ * Returns { reasons, message }: `reasons` lists why the gate fails (empty when
+ * it passes) and `message` describes a pass.
+ */
+function decideGate({ exitCode, tests, detection, quarantine, failOnFlaky }) {
+  const failing = tests.filter(isFailing);
+  const deterministic = detection.deterministicFailures.length;
+  const flaky = detection.flaky.length;
+  const reasons = [];
+
+  if (deterministic > 0 || (failOnFlaky && flaky > 0)) {
+    reasons.push(`Gate failed: ${deterministic} deterministic failure(s), ${flaky} flaky test(s).`);
+  }
+
+  // A non-zero exit must be accounted for by at least one failing test in the
+  // results of this run. Otherwise the command crashed, failed to compile, was
+  // killed or failed for a reason the results do not show.
+  if (exitCode !== 0 && failing.length === 0) {
+    const parsed =
+      tests.length === 0
+        ? 'no test cases were parsed from the result file'
+        : `none of the ${tests.length} parsed test(s) failed or errored`;
+    reasons.push(
+      `Gate failed: test command ${describeExit(exitCode)} but ${parsed}, so nothing in the results ` +
+        'explains the failure. The command may have crashed, failed to build or been killed.'
+    );
+  }
+
+  if (reasons.length > 0) return { reasons, message: '' };
+
+  if (failing.length === 0) return { reasons, message: passMessage(tests) };
+
+  const flakyIds = new Set(detection.flaky.map((f) => f.testId));
+  const excused = failing.filter((t) => flakyIds.has(t.id) || isQuarantined(quarantine, t.id));
+  const message =
+    excused.length === failing.length
+      ? `Test command ${describeExit(exitCode)} but all ${failing.length} failing test(s) are ` +
+        'quarantined/flaky — gate passes.'
+      : `Test command ${describeExit(exitCode)} with ${failing.length} failing test(s): ` +
+        `${excused.length} quarantined/flaky, ${failing.length - excused.length} not yet ` +
+        'classified as deterministic failures — gate passes.';
+  return { reasons, message };
+}
+
+// --- Orchestration ---------------------------------------------------------
+
+function setOutputs(core, outputs) {
+  core.setOutput('exit-code', outputs.exitCode);
+  core.setOutput('flaky-count', outputs.flakyCount);
+  core.setOutput('deterministic-failures', outputs.deterministicFailures);
+  core.setOutput('quarantined-count', outputs.quarantinedCount);
+}
+
+function emitReport({ core, env }, report) {
+  if (env.GITHUB_STEP_SUMMARY) {
+    try {
+      fs.appendFileSync(env.GITHUB_STEP_SUMMARY, report + '\n');
+    } catch (e) {
+      core.warning(`Could not write the step summary: ${errorMessage(e)}`);
+    }
+  }
+  core.saveState('report', report);
+  core.info(report);
+}
+
+async function gate(deps, outputs) {
+  const { core, github, now } = deps;
+  const inputs = readInputs(core);
+
+  if (inputs.githubToken) core.setSecret(inputs.githubToken);
+
+  // Loaded before anything can fail below, so that quarantined-count reports
+  // the existing quarantine on every early failure.
+  const quarantine = loadQuarantine(inputs.quarantinePath);
+  const quarantinedOnDisk = Object.keys(quarantine.quarantined).length;
+  outputs.quarantinedCount = quarantinedOnDisk;
+
+  const parse = Object.prototype.hasOwnProperty.call(RESULT_PARSERS, inputs.resultFormat)
+    ? RESULT_PARSERS[inputs.resultFormat]
+    : null;
+  if (!parse) {
+    throw new GateError(
+      `Unsupported result-format "${inputs.resultFormat}". ` +
+        `Supported values: ${Object.keys(RESULT_PARSERS).join(', ')}.`
+    );
+  }
+
+  // --- 1. Run the test command ---
+  const snapshot = snapshotResultFiles(inputs);
+  const startedAt = now();
+  const exitCode = await runCommand(deps, inputs);
+  outputs.exitCode = exitCode;
+  core.info(`Test command ${describeExit(exitCode)}.`);
+
+  // --- 2. Locate and parse the results this run wrote ---
+  const { file: resultFile, problems } = locateResultFile(inputs, snapshot, startedAt, exitCode);
+  for (const problem of problems) {
+    core.warning(
+      `Could not read ${describeProblem(problem)}. Results there, if any, are not part of ` +
+        `this gate; it uses "${resultFile}".`
+    );
+  }
+  const tests = parseResultFile(resultFile, parse);
+  if (tests.length === 0) {
+    core.warning('No test cases parsed from result file.');
+  }
+  core.info(`Parsed ${tests.length} tests from ${resultFile}`);
+
+  // --- 3. Record this run and detect flaky tests ---
+  const history = loadHistory(inputs.historyPath);
+  recordRun(history, github.context.sha || 'local', tests);
+
+  const detection = detectFlaky(history, {
+    minRuns: inputs.minRuns,
+    quarantine,
+    quarantineThreshold: inputs.quarantineThreshold,
+  });
+
+  const quarantineChanged = inputs.updateQuarantine && detection.newCandidates.length > 0;
+  if (quarantineChanged) {
+    for (const candidate of detection.newCandidates) {
+      addToQuarantine(quarantine, candidate.testId, 'auto-detected flaky');
+      recordDetection(quarantine, candidate.testId, {
+        runs: candidate.runs,
+        passes: candidate.passes,
+        failures: candidate.failures,
+      });
+    }
+  }
+
+  outputs.flakyCount = detection.flaky.length;
+  outputs.deterministicFailures = detection.deterministicFailures.length;
+  outputs.quarantinedCount = Object.keys(quarantine.quarantined).length;
+
+  // --- 4. Report ---
+  const passed = tests.filter((t) => t.outcome === 'pass').length;
+  emitReport(deps, buildReport({ run: { total: tests.length, passed }, detection }));
+
+  // --- 5. Gate decision ---
+  const { reasons, message } = decideGate({
+    exitCode,
+    tests,
+    detection,
+    quarantine,
+    failOnFlaky: inputs.failOnFlaky,
+  });
+
+  // --- 6. Persist state; a failed write fails the step but not the other write ---
+  if (quarantineChanged) {
+    try {
+      saveQuarantine(inputs.quarantinePath, quarantine);
+      core.info(`Quarantined ${detection.newCandidates.length} flaky test(s).`);
+    } catch (e) {
+      // Nothing new was quarantined: report what the quarantine file still holds.
+      outputs.quarantinedCount = quarantinedOnDisk;
+      reasons.push(
+        `Could not write quarantine file "${inputs.quarantinePath}": ${errorMessage(e)}`
+      );
+    }
+  }
+  try {
+    saveHistory(inputs.historyPath, history);
+  } catch (e) {
+    reasons.push(`Could not write history file "${inputs.historyPath}": ${errorMessage(e)}`);
+  }
+
+  if (reasons.length > 0) {
+    for (const reason of reasons) core.setFailed(reason);
+  } else {
+    core.info(message);
+  }
+}
+
+/**
+ * Run the gate.
+ *
+ * @param {object} deps
+ * @param {object} deps.core     @actions/core (getInput, setOutput, setFailed, ...)
+ * @param {object} deps.github   @actions/github (context.sha)
+ * @param {object} [deps.env]      environment of the action; defaults to process.env
+ * @param {string} [deps.platform] defaults to process.platform
+ * @param {Function} [deps.now]    clock in epoch milliseconds; defaults to Date.now
+ * @param {Function} [deps.spawn]  starts the test command; defaults to child_process.spawn
+ *
+ * Never rejects for a gate failure: failures are reported through
+ * core.setFailed, and all four outputs are set on every path.
+ */
+async function run({ core, github, env, platform, now, spawn }) {
+  const deps = {
+    core,
+    github,
+    spawn: spawn || childProcess.spawn,
+    env: env || process.env,
+    platform: platform || process.platform,
+    now: now || Date.now,
+  };
+  const outputs = {
+    exitCode: NO_EXIT_CODE,
+    flakyCount: 0,
+    deterministicFailures: 0,
+    quarantinedCount: 0,
+  };
+
+  try {
+    await gate(deps, outputs);
+  } catch (e) {
+    core.setFailed(e instanceof GateError ? e.message : `flaky-gate failed: ${errorMessage(e)}`);
+  } finally {
+    setOutputs(core, outputs);
+  }
+}
+
+module.exports = {
+  run,
+  decideGate,
+  resolveShell,
+  childEnv,
+  resultFileCandidates,
+  COMMAND_STDIO,
+  NO_EXIT_CODE,
+  SUPPORTED_FORMATS: Object.keys(RESULT_PARSERS),
+};
+
+
+/***/ },
+
 /***/ 5053
 (module, __unused_webpack_exports, __nccwpck_require__) {
 
@@ -29698,6 +30348,7 @@ module.exports = { parseJunit, normalizeMessage };
 
 
 const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
 
 /**
  * Quarantine file: JSON list of test IDs excluded from the deterministic gate.
@@ -29738,6 +30389,7 @@ function recordDetection(quarantine, testId, detail) {
 }
 
 function saveQuarantine(quarantinePath, quarantine) {
+  fs.mkdirSync(path.dirname(quarantinePath), { recursive: true });
   fs.writeFileSync(quarantinePath, JSON.stringify(quarantine, null, 2));
 }
 
@@ -29828,6 +30480,14 @@ module.exports = { buildReport };
 
 "use strict";
 module.exports = require("assert");
+
+/***/ },
+
+/***/ 5317
+(module) {
+
+"use strict";
+module.exports = require("child_process");
 
 /***/ },
 
@@ -30071,7 +30731,7 @@ module.exports = require("util");
 
 /***/ },
 
-/***/ 3360
+/***/ 7909
 (__unused_webpack___webpack_module__, __webpack_exports__, __nccwpck_require__) {
 
 "use strict";
@@ -31557,424 +32217,17 @@ function toPlatformPath(pth) {
     return pth.replace(/[/\\]/g, external_path_.sep);
 }
 //# sourceMappingURL=path-utils.js.map
-// EXTERNAL MODULE: ./node_modules/@actions/exec/lib/exec.js + 5 modules
-var exec = __nccwpck_require__(2876);
-;// ./node_modules/@actions/core/lib/platform.js
-var platform_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
-    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
-    return new (P || (P = Promise))(function (resolve, reject) {
-        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
-        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
-        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
-        step((generator = generator.apply(thisArg, _arguments || [])).next());
-    });
-};
-
-
-const getWindowsInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
-    const { stdout: version } = yield exec.getExecOutput('powershell -command "(Get-CimInstance -ClassName Win32_OperatingSystem).Version"', undefined, {
-        silent: true
-    });
-    const { stdout: name } = yield exec.getExecOutput('powershell -command "(Get-CimInstance -ClassName Win32_OperatingSystem).Caption"', undefined, {
-        silent: true
-    });
-    return {
-        name: name.trim(),
-        version: version.trim()
-    };
-});
-const getMacOsInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
-    var _a, _b, _c, _d;
-    const { stdout } = yield exec.getExecOutput('sw_vers', undefined, {
-        silent: true
-    });
-    const version = (_b = (_a = stdout.match(/ProductVersion:\s*(.+)/)) === null || _a === void 0 ? void 0 : _a[1]) !== null && _b !== void 0 ? _b : '';
-    const name = (_d = (_c = stdout.match(/ProductName:\s*(.+)/)) === null || _c === void 0 ? void 0 : _c[1]) !== null && _d !== void 0 ? _d : '';
-    return {
-        name,
-        version
-    };
-});
-const getLinuxInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
-    const { stdout } = yield exec.getExecOutput('lsb_release', ['-i', '-r', '-s'], {
-        silent: true
-    });
-    const [name, version] = stdout.trim().split('\n');
-    return {
-        name,
-        version
-    };
-});
-const platform = external_os_.platform();
-const arch = external_os_.arch();
-const isWindows = platform === 'win32';
-const isMacOS = platform === 'darwin';
-const isLinux = platform === 'linux';
-function getDetails() {
-    return platform_awaiter(this, void 0, void 0, function* () {
-        return Object.assign(Object.assign({}, (yield (isWindows
-            ? getWindowsInfo()
-            : isMacOS
-                ? getMacOsInfo()
-                : getLinuxInfo()))), { platform,
-            arch,
-            isWindows,
-            isMacOS,
-            isLinux });
-    });
-}
-//# sourceMappingURL=platform.js.map
-;// ./node_modules/@actions/core/lib/core.js
-var core_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
-    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
-    return new (P || (P = Promise))(function (resolve, reject) {
-        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
-        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
-        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
-        step((generator = generator.apply(thisArg, _arguments || [])).next());
-    });
-};
-
-
-
-
-
-
-/**
- * The code to exit an action
- */
-var ExitCode;
-(function (ExitCode) {
-    /**
-     * A code indicating that the action was successful
-     */
-    ExitCode[ExitCode["Success"] = 0] = "Success";
-    /**
-     * A code indicating that the action was a failure
-     */
-    ExitCode[ExitCode["Failure"] = 1] = "Failure";
-})(ExitCode || (ExitCode = {}));
-//-----------------------------------------------------------------------
-// Variables
-//-----------------------------------------------------------------------
-/**
- * Sets env variable for this action and future actions in the job
- * @param name the name of the variable to set
- * @param val the value of the variable. Non-string values will be converted to a string via JSON.stringify
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function exportVariable(name, val) {
-    const convertedVal = toCommandValue(val);
-    process.env[name] = convertedVal;
-    const filePath = process.env['GITHUB_ENV'] || '';
-    if (filePath) {
-        return issueFileCommand('ENV', prepareKeyValueMessage(name, val));
-    }
-    issueCommand('set-env', { name }, convertedVal);
-}
-/**
- * Registers a secret which will get masked from logs
- *
- * @param secret - Value of the secret to be masked
- * @remarks
- * This function instructs the Actions runner to mask the specified value in any
- * logs produced during the workflow run. Once registered, the secret value will
- * be replaced with asterisks (***) whenever it appears in console output, logs,
- * or error messages.
- *
- * This is useful for protecting sensitive information such as:
- * - API keys
- * - Access tokens
- * - Authentication credentials
- * - URL parameters containing signatures (SAS tokens)
- *
- * Note that masking only affects future logs; any previous appearances of the
- * secret in logs before calling this function will remain unmasked.
- *
- * @example
- * ```typescript
- * // Register an API token as a secret
- * const apiToken = "abc123xyz456";
- * setSecret(apiToken);
- *
- * // Now any logs containing this value will show *** instead
- * console.log(`Using token: ${apiToken}`); // Outputs: "Using token: ***"
- * ```
- */
-function setSecret(secret) {
-    issueCommand('add-mask', {}, secret);
-}
-/**
- * Prepends inputPath to the PATH (for this action and future actions)
- * @param inputPath
- */
-function addPath(inputPath) {
-    const filePath = process.env['GITHUB_PATH'] || '';
-    if (filePath) {
-        issueFileCommand('PATH', inputPath);
-    }
-    else {
-        issueCommand('add-path', {}, inputPath);
-    }
-    process.env['PATH'] = `${inputPath}${external_path_.delimiter}${process.env['PATH']}`;
-}
-/**
- * Gets the value of an input.
- * Unless trimWhitespace is set to false in InputOptions, the value is also trimmed.
- * Returns an empty string if the value is not defined.
- *
- * @param     name     name of the input to get
- * @param     options  optional. See InputOptions.
- * @returns   string
- */
-function getInput(name, options) {
-    const val = process.env[`INPUT_${name.replace(/ /g, '_').toUpperCase()}`] || '';
-    if (options && options.required && !val) {
-        throw new Error(`Input required and not supplied: ${name}`);
-    }
-    if (options && options.trimWhitespace === false) {
-        return val;
-    }
-    return val.trim();
-}
-/**
- * Gets the values of an multiline input.  Each value is also trimmed.
- *
- * @param     name     name of the input to get
- * @param     options  optional. See InputOptions.
- * @returns   string[]
- *
- */
-function getMultilineInput(name, options) {
-    const inputs = getInput(name, options)
-        .split('\n')
-        .filter(x => x !== '');
-    if (options && options.trimWhitespace === false) {
-        return inputs;
-    }
-    return inputs.map(input => input.trim());
-}
-/**
- * Gets the input value of the boolean type in the YAML 1.2 "core schema" specification.
- * Support boolean input list: `true | True | TRUE | false | False | FALSE` .
- * The return value is also in boolean type.
- * ref: https://yaml.org/spec/1.2/spec.html#id2804923
- *
- * @param     name     name of the input to get
- * @param     options  optional. See InputOptions.
- * @returns   boolean
- */
-function getBooleanInput(name, options) {
-    const trueValue = ['true', 'True', 'TRUE'];
-    const falseValue = ['false', 'False', 'FALSE'];
-    const val = getInput(name, options);
-    if (trueValue.includes(val))
-        return true;
-    if (falseValue.includes(val))
-        return false;
-    throw new TypeError(`Input does not meet YAML 1.2 "Core Schema" specification: ${name}\n` +
-        `Support boolean input list: \`true | True | TRUE | false | False | FALSE\``);
-}
-/**
- * Sets the value of an output.
- *
- * @param     name     name of the output to set
- * @param     value    value to store. Non-string values will be converted to a string via JSON.stringify
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function setOutput(name, value) {
-    const filePath = process.env['GITHUB_OUTPUT'] || '';
-    if (filePath) {
-        return issueFileCommand('OUTPUT', prepareKeyValueMessage(name, value));
-    }
-    process.stdout.write(external_os_.EOL);
-    issueCommand('set-output', { name }, toCommandValue(value));
-}
-/**
- * Enables or disables the echoing of commands into stdout for the rest of the step.
- * Echoing is disabled by default if ACTIONS_STEP_DEBUG is not set.
- *
- */
-function setCommandEcho(enabled) {
-    issue('echo', enabled ? 'on' : 'off');
-}
-//-----------------------------------------------------------------------
-// Results
-//-----------------------------------------------------------------------
-/**
- * Sets the action status to failed.
- * When the action exits it will be with an exit code of 1
- * @param message add error issue message
- */
-function setFailed(message) {
-    process.exitCode = ExitCode.Failure;
-    error(message);
-}
-//-----------------------------------------------------------------------
-// Logging Commands
-//-----------------------------------------------------------------------
-/**
- * Gets whether Actions Step Debug is on or not
- */
-function isDebug() {
-    return process.env['RUNNER_DEBUG'] === '1';
-}
-/**
- * Writes debug message to user log
- * @param message debug message
- */
-function debug(message) {
-    issueCommand('debug', {}, message);
-}
-/**
- * Adds an error issue
- * @param message error issue message. Errors will be converted to string via toString()
- * @param properties optional properties to add to the annotation.
- */
-function error(message, properties = {}) {
-    issueCommand('error', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
-}
-/**
- * Adds a warning issue
- * @param message warning issue message. Errors will be converted to string via toString()
- * @param properties optional properties to add to the annotation.
- */
-function warning(message, properties = {}) {
-    issueCommand('warning', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
-}
-/**
- * Adds a notice issue
- * @param message notice issue message. Errors will be converted to string via toString()
- * @param properties optional properties to add to the annotation.
- */
-function notice(message, properties = {}) {
-    issueCommand('notice', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
-}
-/**
- * Writes info to log with console.log.
- * @param message info message
- */
-function info(message) {
-    process.stdout.write(message + external_os_.EOL);
-}
-/**
- * Begin an output group.
- *
- * Output until the next `groupEnd` will be foldable in this group
- *
- * @param name The name of the output group
- */
-function startGroup(name) {
-    issue('group', name);
-}
-/**
- * End an output group.
- */
-function endGroup() {
-    issue('endgroup');
-}
-/**
- * Wrap an asynchronous function call in a group.
- *
- * Returns the same type as the function itself.
- *
- * @param name The name of the group
- * @param fn The function to wrap in the group
- */
-function group(name, fn) {
-    return core_awaiter(this, void 0, void 0, function* () {
-        startGroup(name);
-        let result;
-        try {
-            result = yield fn();
-        }
-        finally {
-            endGroup();
-        }
-        return result;
-    });
-}
-//-----------------------------------------------------------------------
-// Wrapper action state
-//-----------------------------------------------------------------------
-/**
- * Saves state for current action, the state can only be retrieved by this action's post job execution.
- *
- * @param     name     name of the state to store
- * @param     value    value to store. Non-string values will be converted to a string via JSON.stringify
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function saveState(name, value) {
-    const filePath = process.env['GITHUB_STATE'] || '';
-    if (filePath) {
-        return issueFileCommand('STATE', prepareKeyValueMessage(name, value));
-    }
-    issueCommand('save-state', { name }, toCommandValue(value));
-}
-/**
- * Gets the value of an state set by this action's main execution.
- *
- * @param     name     name of the state to get
- * @returns   string
- */
-function getState(name) {
-    return process.env[`STATE_${name}`] || '';
-}
-function getIDToken(aud) {
-    return core_awaiter(this, void 0, void 0, function* () {
-        return yield OidcClient.getIDToken(aud);
-    });
-}
-/**
- * Summary exports
- */
-
-/**
- * @deprecated use core.summary
- */
-
-/**
- * Path exports
- */
-
-/**
- * Platform utilities exports
- */
-
-//# sourceMappingURL=core.js.map
-
-/***/ },
-
-/***/ 2876
-(__unused_webpack___webpack_module__, __webpack_exports__, __nccwpck_require__) {
-
-"use strict";
-// ESM COMPAT FLAG
-__nccwpck_require__.r(__webpack_exports__);
-
-// EXPORTS
-__nccwpck_require__.d(__webpack_exports__, {
-  exec: () => (/* binding */ exec),
-  getExecOutput: () => (/* binding */ getExecOutput)
-});
-
 // EXTERNAL MODULE: external "string_decoder"
 var external_string_decoder_ = __nccwpck_require__(3193);
-// EXTERNAL MODULE: external "os"
-var external_os_ = __nccwpck_require__(857);
 // EXTERNAL MODULE: external "events"
 var external_events_ = __nccwpck_require__(4434);
-;// external "child_process"
-const external_child_process_namespaceObject = require("child_process");
-// EXTERNAL MODULE: external "path"
-var external_path_ = __nccwpck_require__(6928);
+// EXTERNAL MODULE: external "child_process"
+var external_child_process_ = __nccwpck_require__(5317);
 // EXTERNAL MODULE: external "assert"
 var external_assert_ = __nccwpck_require__(2613);
-// EXTERNAL MODULE: external "fs"
-var external_fs_ = __nccwpck_require__(9896);
 ;// ./node_modules/@actions/io/lib/io-util.js
 /* unused harmony import specifier */ var fs;
-var __awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
+var io_util_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
     return new (P || (P = Promise))(function (resolve, reject) {
         function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
@@ -32000,7 +32253,7 @@ const IS_WINDOWS = process.platform === 'win32';
  * backslash to all junction results on Windows.
  */
 function readlink(fsPath) {
-    return __awaiter(this, void 0, void 0, function* () {
+    return io_util_awaiter(this, void 0, void 0, function* () {
         const result = yield fs.promises.readlink(fsPath);
         // On Windows, restore Node 20 behavior: add trailing backslash to all results
         // since junctions on Windows are always directory links
@@ -32014,7 +32267,7 @@ function readlink(fsPath) {
 const UV_FS_O_EXLOCK = 0x10000000;
 const READONLY = external_fs_.constants.O_RDONLY;
 function exists(fsPath) {
-    return __awaiter(this, void 0, void 0, function* () {
+    return io_util_awaiter(this, void 0, void 0, function* () {
         try {
             yield stat(fsPath);
         }
@@ -32028,7 +32281,7 @@ function exists(fsPath) {
     });
 }
 function isDirectory(fsPath_1) {
-    return __awaiter(this, arguments, void 0, function* (fsPath, useStat = false) {
+    return io_util_awaiter(this, arguments, void 0, function* (fsPath, useStat = false) {
         const stats = useStat ? yield stat(fsPath) : yield lstat(fsPath);
         return stats.isDirectory();
     });
@@ -32055,7 +32308,7 @@ function isRooted(p) {
  * @return if file exists and is executable, returns the file path. otherwise empty string.
  */
 function tryGetExecutablePath(filePath, extensions) {
-    return __awaiter(this, void 0, void 0, function* () {
+    return io_util_awaiter(this, void 0, void 0, function* () {
         let stats = undefined;
         try {
             // test file exists
@@ -32815,7 +33068,7 @@ class ToolRunner extends external_events_.EventEmitter {
                     return reject(new Error(`The cwd: ${this.options.cwd} does not exist!`));
                 }
                 const fileName = this._getSpawnFileName();
-                const cp = external_child_process_namespaceObject.spawn(fileName, this._getSpawnArgs(optionsNonNull), this._getSpawnOptions(this.options, fileName));
+                const cp = external_child_process_.spawn(fileName, this._getSpawnArgs(optionsNonNull), this._getSpawnOptions(this.options, fileName));
                 let stdbuffer = '';
                 if (cp.stdout) {
                     cp.stdout.on('data', (data) => {
@@ -33098,6 +33351,389 @@ function getExecOutput(commandLine, args, options) {
     });
 }
 //# sourceMappingURL=exec.js.map
+;// ./node_modules/@actions/core/lib/platform.js
+var platform_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+
+
+const getWindowsInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
+    const { stdout: version } = yield getExecOutput('powershell -command "(Get-CimInstance -ClassName Win32_OperatingSystem).Version"', undefined, {
+        silent: true
+    });
+    const { stdout: name } = yield getExecOutput('powershell -command "(Get-CimInstance -ClassName Win32_OperatingSystem).Caption"', undefined, {
+        silent: true
+    });
+    return {
+        name: name.trim(),
+        version: version.trim()
+    };
+});
+const getMacOsInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
+    var _a, _b, _c, _d;
+    const { stdout } = yield getExecOutput('sw_vers', undefined, {
+        silent: true
+    });
+    const version = (_b = (_a = stdout.match(/ProductVersion:\s*(.+)/)) === null || _a === void 0 ? void 0 : _a[1]) !== null && _b !== void 0 ? _b : '';
+    const name = (_d = (_c = stdout.match(/ProductName:\s*(.+)/)) === null || _c === void 0 ? void 0 : _c[1]) !== null && _d !== void 0 ? _d : '';
+    return {
+        name,
+        version
+    };
+});
+const getLinuxInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
+    const { stdout } = yield getExecOutput('lsb_release', ['-i', '-r', '-s'], {
+        silent: true
+    });
+    const [name, version] = stdout.trim().split('\n');
+    return {
+        name,
+        version
+    };
+});
+const platform = external_os_.platform();
+const arch = external_os_.arch();
+const isWindows = platform === 'win32';
+const isMacOS = platform === 'darwin';
+const isLinux = platform === 'linux';
+function getDetails() {
+    return platform_awaiter(this, void 0, void 0, function* () {
+        return Object.assign(Object.assign({}, (yield (isWindows
+            ? getWindowsInfo()
+            : isMacOS
+                ? getMacOsInfo()
+                : getLinuxInfo()))), { platform,
+            arch,
+            isWindows,
+            isMacOS,
+            isLinux });
+    });
+}
+//# sourceMappingURL=platform.js.map
+;// ./node_modules/@actions/core/lib/core.js
+var core_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+
+
+
+
+
+
+/**
+ * The code to exit an action
+ */
+var ExitCode;
+(function (ExitCode) {
+    /**
+     * A code indicating that the action was successful
+     */
+    ExitCode[ExitCode["Success"] = 0] = "Success";
+    /**
+     * A code indicating that the action was a failure
+     */
+    ExitCode[ExitCode["Failure"] = 1] = "Failure";
+})(ExitCode || (ExitCode = {}));
+//-----------------------------------------------------------------------
+// Variables
+//-----------------------------------------------------------------------
+/**
+ * Sets env variable for this action and future actions in the job
+ * @param name the name of the variable to set
+ * @param val the value of the variable. Non-string values will be converted to a string via JSON.stringify
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function exportVariable(name, val) {
+    const convertedVal = toCommandValue(val);
+    process.env[name] = convertedVal;
+    const filePath = process.env['GITHUB_ENV'] || '';
+    if (filePath) {
+        return issueFileCommand('ENV', prepareKeyValueMessage(name, val));
+    }
+    issueCommand('set-env', { name }, convertedVal);
+}
+/**
+ * Registers a secret which will get masked from logs
+ *
+ * @param secret - Value of the secret to be masked
+ * @remarks
+ * This function instructs the Actions runner to mask the specified value in any
+ * logs produced during the workflow run. Once registered, the secret value will
+ * be replaced with asterisks (***) whenever it appears in console output, logs,
+ * or error messages.
+ *
+ * This is useful for protecting sensitive information such as:
+ * - API keys
+ * - Access tokens
+ * - Authentication credentials
+ * - URL parameters containing signatures (SAS tokens)
+ *
+ * Note that masking only affects future logs; any previous appearances of the
+ * secret in logs before calling this function will remain unmasked.
+ *
+ * @example
+ * ```typescript
+ * // Register an API token as a secret
+ * const apiToken = "abc123xyz456";
+ * setSecret(apiToken);
+ *
+ * // Now any logs containing this value will show *** instead
+ * console.log(`Using token: ${apiToken}`); // Outputs: "Using token: ***"
+ * ```
+ */
+function setSecret(secret) {
+    issueCommand('add-mask', {}, secret);
+}
+/**
+ * Prepends inputPath to the PATH (for this action and future actions)
+ * @param inputPath
+ */
+function addPath(inputPath) {
+    const filePath = process.env['GITHUB_PATH'] || '';
+    if (filePath) {
+        issueFileCommand('PATH', inputPath);
+    }
+    else {
+        issueCommand('add-path', {}, inputPath);
+    }
+    process.env['PATH'] = `${inputPath}${external_path_.delimiter}${process.env['PATH']}`;
+}
+/**
+ * Gets the value of an input.
+ * Unless trimWhitespace is set to false in InputOptions, the value is also trimmed.
+ * Returns an empty string if the value is not defined.
+ *
+ * @param     name     name of the input to get
+ * @param     options  optional. See InputOptions.
+ * @returns   string
+ */
+function getInput(name, options) {
+    const val = process.env[`INPUT_${name.replace(/ /g, '_').toUpperCase()}`] || '';
+    if (options && options.required && !val) {
+        throw new Error(`Input required and not supplied: ${name}`);
+    }
+    if (options && options.trimWhitespace === false) {
+        return val;
+    }
+    return val.trim();
+}
+/**
+ * Gets the values of an multiline input.  Each value is also trimmed.
+ *
+ * @param     name     name of the input to get
+ * @param     options  optional. See InputOptions.
+ * @returns   string[]
+ *
+ */
+function getMultilineInput(name, options) {
+    const inputs = getInput(name, options)
+        .split('\n')
+        .filter(x => x !== '');
+    if (options && options.trimWhitespace === false) {
+        return inputs;
+    }
+    return inputs.map(input => input.trim());
+}
+/**
+ * Gets the input value of the boolean type in the YAML 1.2 "core schema" specification.
+ * Support boolean input list: `true | True | TRUE | false | False | FALSE` .
+ * The return value is also in boolean type.
+ * ref: https://yaml.org/spec/1.2/spec.html#id2804923
+ *
+ * @param     name     name of the input to get
+ * @param     options  optional. See InputOptions.
+ * @returns   boolean
+ */
+function getBooleanInput(name, options) {
+    const trueValue = ['true', 'True', 'TRUE'];
+    const falseValue = ['false', 'False', 'FALSE'];
+    const val = getInput(name, options);
+    if (trueValue.includes(val))
+        return true;
+    if (falseValue.includes(val))
+        return false;
+    throw new TypeError(`Input does not meet YAML 1.2 "Core Schema" specification: ${name}\n` +
+        `Support boolean input list: \`true | True | TRUE | false | False | FALSE\``);
+}
+/**
+ * Sets the value of an output.
+ *
+ * @param     name     name of the output to set
+ * @param     value    value to store. Non-string values will be converted to a string via JSON.stringify
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function setOutput(name, value) {
+    const filePath = process.env['GITHUB_OUTPUT'] || '';
+    if (filePath) {
+        return issueFileCommand('OUTPUT', prepareKeyValueMessage(name, value));
+    }
+    process.stdout.write(external_os_.EOL);
+    issueCommand('set-output', { name }, toCommandValue(value));
+}
+/**
+ * Enables or disables the echoing of commands into stdout for the rest of the step.
+ * Echoing is disabled by default if ACTIONS_STEP_DEBUG is not set.
+ *
+ */
+function setCommandEcho(enabled) {
+    issue('echo', enabled ? 'on' : 'off');
+}
+//-----------------------------------------------------------------------
+// Results
+//-----------------------------------------------------------------------
+/**
+ * Sets the action status to failed.
+ * When the action exits it will be with an exit code of 1
+ * @param message add error issue message
+ */
+function setFailed(message) {
+    process.exitCode = ExitCode.Failure;
+    error(message);
+}
+//-----------------------------------------------------------------------
+// Logging Commands
+//-----------------------------------------------------------------------
+/**
+ * Gets whether Actions Step Debug is on or not
+ */
+function isDebug() {
+    return process.env['RUNNER_DEBUG'] === '1';
+}
+/**
+ * Writes debug message to user log
+ * @param message debug message
+ */
+function debug(message) {
+    issueCommand('debug', {}, message);
+}
+/**
+ * Adds an error issue
+ * @param message error issue message. Errors will be converted to string via toString()
+ * @param properties optional properties to add to the annotation.
+ */
+function error(message, properties = {}) {
+    issueCommand('error', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+}
+/**
+ * Adds a warning issue
+ * @param message warning issue message. Errors will be converted to string via toString()
+ * @param properties optional properties to add to the annotation.
+ */
+function warning(message, properties = {}) {
+    issueCommand('warning', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+}
+/**
+ * Adds a notice issue
+ * @param message notice issue message. Errors will be converted to string via toString()
+ * @param properties optional properties to add to the annotation.
+ */
+function notice(message, properties = {}) {
+    issueCommand('notice', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+}
+/**
+ * Writes info to log with console.log.
+ * @param message info message
+ */
+function info(message) {
+    process.stdout.write(message + external_os_.EOL);
+}
+/**
+ * Begin an output group.
+ *
+ * Output until the next `groupEnd` will be foldable in this group
+ *
+ * @param name The name of the output group
+ */
+function startGroup(name) {
+    issue('group', name);
+}
+/**
+ * End an output group.
+ */
+function endGroup() {
+    issue('endgroup');
+}
+/**
+ * Wrap an asynchronous function call in a group.
+ *
+ * Returns the same type as the function itself.
+ *
+ * @param name The name of the group
+ * @param fn The function to wrap in the group
+ */
+function group(name, fn) {
+    return core_awaiter(this, void 0, void 0, function* () {
+        startGroup(name);
+        let result;
+        try {
+            result = yield fn();
+        }
+        finally {
+            endGroup();
+        }
+        return result;
+    });
+}
+//-----------------------------------------------------------------------
+// Wrapper action state
+//-----------------------------------------------------------------------
+/**
+ * Saves state for current action, the state can only be retrieved by this action's post job execution.
+ *
+ * @param     name     name of the state to store
+ * @param     value    value to store. Non-string values will be converted to a string via JSON.stringify
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function saveState(name, value) {
+    const filePath = process.env['GITHUB_STATE'] || '';
+    if (filePath) {
+        return issueFileCommand('STATE', prepareKeyValueMessage(name, value));
+    }
+    issueCommand('save-state', { name }, toCommandValue(value));
+}
+/**
+ * Gets the value of an state set by this action's main execution.
+ *
+ * @param     name     name of the state to get
+ * @returns   string
+ */
+function getState(name) {
+    return process.env[`STATE_${name}`] || '';
+}
+function getIDToken(aud) {
+    return core_awaiter(this, void 0, void 0, function* () {
+        return yield OidcClient.getIDToken(aud);
+    });
+}
+/**
+ * Summary exports
+ */
+
+/**
+ * @deprecated use core.summary
+ */
+
+/**
+ * Path exports
+ */
+
+/**
+ * Platform utilities exports
+ */
+
+//# sourceMappingURL=core.js.map
 
 /***/ },
 
@@ -38304,180 +38940,32 @@ var __webpack_exports__ = {};
 "use strict";
 
 
-const fs = __nccwpck_require__(9896);
-const path = __nccwpck_require__(6928);
+// Entry point of the action: load the toolkit and hand it to the gate logic,
+// which lives in ./gate so it can be tested without the toolkit.
 
-const { parseJunit } = __nccwpck_require__(9409);
-const { loadHistory, recordRun, saveHistory } = __nccwpck_require__(5053);
-const {
-  loadQuarantine,
-  addToQuarantine,
-  recordDetection,
-  saveQuarantine,
-} = __nccwpck_require__(945);
-const { detectFlaky } = __nccwpck_require__(6974);
-const { buildReport } = __nccwpck_require__(8959);
+const { run } = __nccwpck_require__(598);
 
 // The @actions/* toolkit packages are ESM-only, so they cannot be require()d
 // from this CommonJS module. They are loaded with import() instead; the
 // webpackMode hint makes ncc inline them so dist stays a single file.
-let core;
-let exec;
-let github;
-
 async function loadToolkit() {
-  core = await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 3360));
-  exec = await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 2876));
-  github = await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 2413));
+  return {
+    core: await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 7909)),
+    github: await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 2413)),
+  };
 }
 
-function parseBool(v, def) {
-  if (v === undefined || v === '') return def;
-  return ['true', '1', 'yes'].includes(String(v).toLowerCase());
-}
-
-async function run() {
-  const command = core.getInput('command', { required: true });
-  const workdir = core.getInput('workdir') || '.';
-  const historyPath = core.getInput('history-file') || '.flaky-gate-history.json';
-  const quarantinePath = core.getInput('quarantine-file') || '.flaky-gate-quarantine.json';
-  const resultFormat = (core.getInput('result-format') || 'junit').toLowerCase();
-  const minRuns = parseInt(core.getInput('min-runs') || '3', 10);
-  const quarantineThreshold = parseInt(core.getInput('quarantine-threshold') || '2', 10);
-  const updateQuarantine = parseBool(core.getInput('update-quarantine'), true);
-  const failOnFlaky = parseBool(core.getInput('fail-on-flaky'), false);
-
-  // --- 1. Run the test command ---
-  core.info(`Running: ${command} (workdir: ${workdir})`);
-
-  let exitCode;
-  const outputLines = [];
-  try {
-    exitCode = await exec
-      .getExecOutput(command, [], {
-        cwd: workdir,
-        ignoreLineBreaks: false,
-        listeners: {
-          stdout: (line) => outputLines.push(line.toString()),
-          stderr: (line) => outputLines.push(line.toString()),
-        },
-        // Don't fail the action on test failure — we handle gating ourselves
-        silent: false,
-      })
-      .then((r) => r.exitCode);
-  } catch (e) {
-    exitCode = e.status || 1;
-  }
-
-  // --- 2. Locate and parse result XML ---
-  const resultFile = core.getInput('result-file') || findJUnitFile(workdir);
-  if (!resultFile) {
-    core.setFailed('No JUnit XML result file found. Set the "result-file" input.');
-    return;
-  }
-
-  const xml = fs.readFileSync(resultFile, 'utf8');
-  const { tests } = resultFormat === 'junit' ? parseJunit(xml) : { tests: [] };
-
-  if (tests.length === 0) {
-    core.warning('No test cases parsed from result file.');
-  }
-
-  core.info(`Parsed ${tests.length} tests from ${resultFile}`);
-
-  // --- 3. Load history + quarantine ---
-  const history = loadHistory(historyPath);
-  const quarantine = loadQuarantine(quarantinePath);
-
-  // --- 4. Record this run ---
-  const commitSha = github.context.sha || 'local';
-  recordRun(history, commitSha, tests);
-
-  // --- 5. Detect flaky ---
-  const detection = detectFlaky(history, { minRuns, quarantine, quarantineThreshold });
-
-  // --- 6. Quarantine new candidates ---
-  if (updateQuarantine && detection.newCandidates.length > 0) {
-    for (const candidate of detection.newCandidates) {
-      addToQuarantine(quarantine, candidate.testId, 'auto-detected flaky');
-      recordDetection(quarantine, candidate.testId, {
-        runs: candidate.runs,
-        passes: candidate.passes,
-        failures: candidate.failures,
-      });
-    }
-    saveQuarantine(quarantinePath, quarantine);
-    core.info(`Quarantined ${detection.newCandidates.length} flaky test(s).`);
-  }
-
-  // --- 7. Build + emit report ---
-  const passed = tests.filter((t) => t.outcome === 'pass').length;
-  const runStats = { total: tests.length, passed };
-
-  const report = buildReport({ run: runStats, detection });
-
-  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-  if (summaryPath) {
-    fs.appendFileSync(summaryPath, report + '\n');
-  }
-  core.saveState('report', report);
-  console.log(report);
-
-  // --- 8. Set outputs ---
-  core.setOutput('exit-code', exitCode);
-  core.setOutput('flaky-count', detection.flaky.length);
-  core.setOutput('deterministic-failures', detection.deterministicFailures.length);
-  core.setOutput('quarantined-count', Object.keys(quarantine.quarantined).length);
-
-  // --- 9. Save history ---
-  saveHistory(historyPath, history);
-
-  // --- 10. Gate decision ---
-  // Fail if: the test command failed AND there are deterministic (non-flaky) failures,
-  // or if fail-on-flaky is set and flaky tests exist.
-  const gateFails =
-    detection.deterministicFailures.length > 0 || (failOnFlaky && detection.flaky.length > 0);
-
-  if (gateFails) {
-    core.setFailed(
-      `Gate failed: ${detection.deterministicFailures.length} deterministic failure(s), ` +
-        `${detection.flaky.length} flaky test(s).`
-    );
-  } else if (exitCode !== 0) {
-    core.info(
-      `Test command exited ${exitCode} but all failures are quarantined/flaky — gate passes.`
-    );
-  } else {
-    core.info('All tests passed (or failures are quarantined). Gate passes.');
-  }
-}
-
-function findJUnitFile(workdir) {
-  const candidates = [
-    'junit.xml',
-    'test-results/junit.xml',
-    'results.xml',
-    'surefire-reports/TEST-*.xml',
-  ];
-  for (const pattern of candidates) {
-    const dir = path.resolve(workdir, path.dirname(pattern));
-    if (!fs.existsSync(dir)) continue;
-    const base = path.basename(pattern);
-    if (base.includes('*')) {
-      const files = fs.readdirSync(dir).filter((f) => f.match(/^TEST-.*\.xml$/));
-      if (files.length > 0) return path.join(dir, files[0]);
-    } else if (fs.existsSync(path.join(dir, base))) {
-      return path.join(dir, base);
-    }
-  }
-  return null;
-}
+let toolkit;
 
 loadToolkit()
-  .then(run)
+  .then((loaded) => {
+    toolkit = loaded;
+    return run(toolkit);
+  })
   .catch((e) => {
-    if (core) {
-      core.setFailed(e.message);
+    const message = e && e.message ? e.message : String(e);
+    if (toolkit) {
+      toolkit.core.setFailed(message);
     } else {
       console.error(e);
       process.exitCode = 1;

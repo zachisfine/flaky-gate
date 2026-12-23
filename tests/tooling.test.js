@@ -169,7 +169,7 @@ describe('action.yml outputs', () => {
   }
 
   function outputsSetInCode() {
-    return [...read('src/index.js').matchAll(/core\.setOutput\('([^']+)'/g)].map((m) => m[1]);
+    return [...read('src/gate.js').matchAll(/core\.setOutput\('([^']+)'/g)].map((m) => m[1]);
   }
 
   test('declares exactly the outputs the action sets', () => {
