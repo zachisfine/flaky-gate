@@ -3,7 +3,7 @@ description: Run a test suite, detect flaky tests, and fail only on deterministi
 
 inputs:
   command:
-    description: 'Test command to run. Executed through a shell like a run step (bash -eo pipefail, or sh -e where bash is not installed; cmd.exe on Windows), so &&, pipes, redirects and environment variables work.'
+    description: 'Test command to run. Executed through a shell like a run step (bash -eo pipefail, or sh -e where bash is not installed; cmd.exe on Windows), so &&, pipes, redirects and environment variables work. Multi-line commands run in bash and sh; on Windows the command must be a single line, and a multi-line value fails the step without running.'
     required: true
   workdir:
     description: 'Working directory for the test command'

@@ -71,7 +71,7 @@ function makeCore(inputs) {
  * `command` is the fake test command: called when the action executes it,
  * returns the exit code (or throws to simulate a process that cannot start).
  */
-function setup({ inputs = {}, command = () => 0, env = {}, platform = 'linux' } = {}) {
+function setup({ inputs = {}, command = () => 0, env = {}, platform = 'linux', now } = {}) {
   const paths = {
     result: path.join(tmp, 'junit.xml'),
     history: path.join(tmp, 'history.json'),
@@ -97,7 +97,7 @@ function setup({ inputs = {}, command = () => 0, env = {}, platform = 'linux' } 
     core,
     exec,
     paths,
-    go: () => run({ core, exec, github, env: { PATH: '/usr/bin', ...env }, platform }),
+    go: () => run({ core, exec, github, env: { PATH: '/usr/bin', ...env }, platform, now }),
   };
 }
 
@@ -140,7 +140,7 @@ describe('passing run', () => {
       'deterministic-failures': 0,
       'quarantined-count': 0,
     });
-    expect(t.core.calls.info).toContain('All tests passed. Gate passes.');
+    expect(t.core.calls.info).toContain('All 2 parsed test(s) passed. Gate passes.');
     expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a', 'suite::b']);
     expect(readJson(t.paths.history).commits).toHaveProperty('abc123');
   });
@@ -293,6 +293,32 @@ describe('non-zero exit not explained by the results', () => {
 
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.warnings).toContain('No test cases parsed from result file.');
+    // The pass message must not contradict the warning by claiming tests passed.
+    const log = t.core.calls.info.join('\n');
+    expect(log).not.toMatch(/tests? passed|\bAll\b/);
+    expect(t.core.calls.info).toContain(
+      'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.'
+    );
+  });
+
+  test('exit 0 with skipped tests does not claim that all tests passed', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [
+          { name: 'a' },
+          { name: 'b', outcome: 'skipped' },
+          { name: 'c', outcome: 'skipped' },
+        ]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.info.join('\n')).not.toMatch(/\bAll\b/);
+    expect(t.core.calls.info).toContain(
+      'No failing tests among 3 parsed test(s) (1 passed, 2 skipped). Gate passes.'
+    );
   });
 });
 
@@ -491,6 +517,55 @@ describe('stale result file', () => {
     expect(fs.existsSync(t.paths.history)).toBe(false);
   });
 
+  describe('modification time boundary, with an injected clock', () => {
+    const STARTED_AT = Date.UTC(2026, 0, 15, 12, 0, 0);
+
+    /** A run whose command writes a new result file dated `offsetMs` from the start. */
+    function runWithFileDated(offsetMs) {
+      const now = jest.fn(() => STARTED_AT);
+      const t = setup({
+        now,
+        command: () => {
+          writeResults(t.paths.result, [{ name: 'a' }]);
+          const mtime = new Date(STARTED_AT + offsetMs);
+          fs.utimesSync(t.paths.result, mtime, mtime);
+          return 0;
+        },
+      });
+      return { t, now };
+    }
+
+    test.each([-1000, 0, 1000])(
+      'a new file dated %i ms from the command start is accepted',
+      async (offsetMs) => {
+        const { t, now } = runWithFileDated(offsetMs);
+        await t.go();
+
+        expect(now).toHaveBeenCalledTimes(1);
+        expect(t.core.calls.failed).toEqual([]);
+        expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a']);
+      }
+    );
+
+    test.each([-3000, -60000])(
+      'a new file dated %i ms from the command start is rejected as stale',
+      async (offsetMs) => {
+        const { t } = runWithFileDated(offsetMs);
+        await t.go();
+
+        expect(t.core.calls.failed).toHaveLength(1);
+        expect(t.core.calls.failed[0]).toContain(`Result file "${t.paths.result}" is stale`);
+        expect(t.core.calls.failed[0]).toContain(
+          `last modified ${new Date(STARTED_AT + offsetMs).toISOString()}, ` +
+            `command started ${new Date(STARTED_AT).toISOString()} and exited 0`
+        );
+        expectAllOutputsSet(t.core);
+        expect(t.core.calls.outputs['exit-code']).toBe(0);
+        expect(fs.existsSync(t.paths.history)).toBe(false);
+      }
+    );
+  });
+
   test('a pre-existing file rewritten by the command is accepted', async () => {
     const t = setup({
       command: () => {
@@ -529,6 +604,47 @@ describe('stale result file', () => {
 
     expect(t.core.calls.failed).toHaveLength(1);
     expect(t.core.calls.failed[0]).toMatch(/TEST-suite\.xml" is stale/);
+  });
+});
+
+describe('unreadable result file', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('a fresh result file that cannot be read is a named failure with outputs set', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return 5;
+      },
+    });
+    const realRead = fs.readFileSync;
+    jest.spyOn(fs, 'readFileSync').mockImplementation((file, ...rest) => {
+      if (file === t.paths.result) {
+        throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), {
+          code: 'EACCES',
+        });
+      }
+      return realRead(file, ...rest);
+    });
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toBe(
+      `Could not read result file "${t.paths.result}": ` +
+        `EACCES: permission denied, open '${t.paths.result}'`
+    );
+    expect(t.core.calls.failed[0]).not.toMatch(/^flaky-gate failed/);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs).toEqual({
+      'exit-code': 5,
+      'flaky-count': 0,
+      'deterministic-failures': 0,
+      'quarantined-count': 0,
+    });
+    expect(fs.existsSync(t.paths.history)).toBe(false);
   });
 });
 
@@ -656,6 +772,74 @@ describe('shell', () => {
 
   test('defaults to cmd.exe when ComSpec is not set', () => {
     expect(resolveShell('x', { platform: 'win32', env: {} }).file).toBe('cmd.exe');
+  });
+
+  const MULTI_LINE = 'npm run build\nnpm test\nexit 7';
+
+  test.each([
+    ['LF', 'npm run build\nnpm test', 2],
+    ['CRLF', 'npm run build\r\nnpm test\r\nexit /b 7', 3],
+    ['CR', 'npm run build\rnpm test', 2],
+  ])('rejects a multi-line command on Windows (%s line breaks)', (_name, command, lines) => {
+    const resolve = () => resolveShell(command, { platform: 'win32', env: {} });
+    expect(resolve).toThrow(/^Multi-line "command" values are not supported on Windows/);
+    expect(resolve).toThrow(`run only the first of the ${lines} lines`);
+  });
+
+  test('a multi-line command reaches bash as a single intact -c argument', () => {
+    const shell = resolveShell(MULTI_LINE, {
+      platform: 'linux',
+      env: { PATH: '/usr/bin' },
+      exists: () => true,
+    });
+    expect(shell.name).toBe('bash');
+    expect(shell.args).toEqual(['--noprofile', '--norc', '-eo', 'pipefail', '-c', MULTI_LINE]);
+  });
+
+  test('a multi-line command reaches sh as a single intact -c argument', () => {
+    const shell = resolveShell(MULTI_LINE, { platform: 'linux', env: {}, exists: () => false });
+    expect(shell.args).toEqual(['-e', '-c', MULTI_LINE]);
+  });
+
+  test('a multi-line command is run in full by the shell on Linux', async () => {
+    const t = setup({
+      inputs: { command: MULTI_LINE },
+      env: { PATH: '/nonexistent-flaky-gate-bin' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.exec.calls).toHaveLength(1);
+    expect(t.exec.calls[0].args).toEqual(['-e', '-c', MULTI_LINE]);
+  });
+
+  test('a multi-line command on Windows fails the step without running anything', async () => {
+    const t = setup({
+      inputs: { command: MULTI_LINE },
+      platform: 'win32',
+      command: () => {
+        // What cmd.exe would do: run the first line only and report success.
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.exec.calls).toEqual([]);
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(
+      /^Multi-line "command" values are not supported on Windows: cmd\.exe would run only the first of the 3 lines/
+    );
+    expect(t.core.calls.failed[0]).not.toMatch(/^flaky-gate failed/);
+    expect(t.core.calls.info.join('\n')).not.toMatch(/gate passes/i);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
+    expect(fs.existsSync(t.paths.result)).toBe(false);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
   });
 
   test('the whole command string is handed to the shell as one argument', async () => {
@@ -889,9 +1073,32 @@ describe('decideGate', () => {
     expect(reasons).toHaveLength(1);
   });
 
-  test('exit 0 with no failing tests passes', () => {
+  test('exit 0 with no parsed tests passes without claiming that tests passed', () => {
     expect(
       decideGate({ exitCode: 0, tests: [], detection: none, quarantine, failOnFlaky: true })
-    ).toEqual({ reasons: [], message: 'All tests passed. Gate passes.' });
+    ).toEqual({
+      reasons: [],
+      message:
+        'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.',
+    });
+  });
+
+  test.each([
+    [[{ id: 'a', outcome: 'pass' }], 'All 1 parsed test(s) passed. Gate passes.'],
+    [
+      [
+        { id: 'a', outcome: 'pass' },
+        { id: 'b', outcome: 'skipped' },
+      ],
+      'No failing tests among 2 parsed test(s) (1 passed, 1 skipped). Gate passes.',
+    ],
+    [
+      [{ id: 'a', outcome: 'skipped' }],
+      'No failing tests among 1 parsed test(s) (0 passed, 1 skipped). Gate passes.',
+    ],
+  ])('the pass message for %j states only what was parsed', (tests, message) => {
+    expect(
+      decideGate({ exitCode: 0, tests, detection: none, quarantine, failOnFlaky: false })
+    ).toEqual({ reasons: [], message });
   });
 });

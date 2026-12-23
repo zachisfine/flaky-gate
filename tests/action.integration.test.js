@@ -110,7 +110,7 @@ describe('action entry point', () => {
   test('a passing command passes the step and sets every output', () => {
     const r = runAction({ command: testCommand('pass.js', PASSING, 0) });
 
-    expect(r.log).toContain('All tests passed. Gate passes.');
+    expect(r.log).toContain('All 1 parsed test(s) passed. Gate passes.');
     expect(r.status).toBe(0);
     expect(r.outputs).toEqual({
       'exit-code': '0',
@@ -222,6 +222,31 @@ describe('command runs through a shell', () => {
     expect(r.status).toBe(1);
     expect(r.outputs['exit-code']).toBe('5');
     expect(fs.existsSync(path.join(tmp, 'junit.xml'))).toBe(false);
+  });
+
+  test('a multi-line command is never cut short to its first line', () => {
+    // Line 1 alone looks like a green run; line 2 is the one that fails.
+    const first = testCommand('first.js', PASSING, 0);
+    const second = script(
+      'second.js',
+      `require('fs').writeFileSync('second-ran', ''); process.exit(7);`
+    );
+    const r = runAction({ command: `${first}\n${second}` });
+
+    expect(r.status).toBe(1);
+    expect(r.log).not.toMatch(/gate passes/i);
+    expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+    if (IS_WINDOWS) {
+      // cmd.exe would drop line 2, so the command is rejected before it runs.
+      expect(r.log).toContain('::error::Multi-line "command" values are not supported on Windows');
+      expect(r.outputs['exit-code']).toBe('-1');
+      expect(fs.existsSync(path.join(tmp, 'junit.xml'))).toBe(false);
+      expect(fs.existsSync(path.join(tmp, 'second-ran'))).toBe(false);
+    } else {
+      expect(fs.existsSync(path.join(tmp, 'second-ran'))).toBe(true);
+      expect(r.outputs['exit-code']).toBe('7');
+      expect(r.log).toContain('test command exited 7 but none of the 1 parsed test(s) failed');
+    }
   });
 
   test('pipes and redirects work', () => {

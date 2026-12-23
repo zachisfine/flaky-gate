@@ -114,9 +114,21 @@ function isOnPath(name, env, exists) {
  * Pick the shell that runs the command, mirroring a workflow `run:` step:
  * bash with `-eo pipefail` where bash exists, `sh -e` otherwise, and cmd.exe
  * on Windows.
+ *
+ * Throws a GateError for a multi-line command on Windows: `cmd.exe /C` stops
+ * reading at the first line break, so the remaining lines would be dropped
+ * without any error and the first line alone would decide the gate.
  */
 function resolveShell(command, { platform, env, exists = fs.existsSync }) {
   if (platform === 'win32') {
+    if (/[\r\n]/.test(command)) {
+      throw new GateError(
+        'Multi-line "command" values are not supported on Windows: cmd.exe would run only the ' +
+          `first of the ${command.split(/\r\n|\r|\n/).length} lines and ignore the rest. ` +
+          'Join the commands with && on one line, or put them in a script and run that ' +
+          '(for example "command: bash ./ci/test.sh").'
+      );
+    }
     return {
       name: 'cmd',
       file: envValue(env, 'ComSpec') || 'cmd.exe',
@@ -272,6 +284,20 @@ function isFailing(test) {
   return test.outcome === 'fail' || test.outcome === 'error';
 }
 
+/** Pass message for a run without failing tests; says only what the results show. */
+function passMessage(tests) {
+  const total = tests.length;
+  if (total === 0) {
+    return 'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.';
+  }
+  const passed = tests.filter((t) => t.outcome === 'pass').length;
+  if (passed === total) return `All ${total} parsed test(s) passed. Gate passes.`;
+  return (
+    `No failing tests among ${total} parsed test(s) ` +
+    `(${passed} passed, ${total - passed} skipped). Gate passes.`
+  );
+}
+
 /**
  * Decide whether the gate passes.
  * Returns { reasons, message }: `reasons` lists why the gate fails (empty when
@@ -303,7 +329,7 @@ function decideGate({ exitCode, tests, detection, quarantine, failOnFlaky }) {
 
   if (reasons.length > 0) return { reasons, message: '' };
 
-  if (failing.length === 0) return { reasons, message: 'All tests passed. Gate passes.' };
+  if (failing.length === 0) return { reasons, message: passMessage(tests) };
 
   const flakyIds = new Set(detection.flaky.map((f) => f.testId));
   const excused = failing.filter((t) => flakyIds.has(t.id) || isQuarantined(quarantine, t.id));
@@ -480,7 +506,6 @@ module.exports = {
   resolveShell,
   childEnv,
   resultFileCandidates,
-  GateError,
   NO_EXIT_CODE,
   SUPPORTED_FORMATS: Object.keys(RESULT_PARSERS),
 };

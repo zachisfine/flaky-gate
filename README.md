@@ -134,7 +134,7 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
     result-file: junit.xml
 ```
 
-With `pipefail`, a failing `go test` still makes the pipeline exit non-zero. On Windows the command is a single `cmd.exe` line (use `%VAR%`, not `$VAR`); to use another shell there, invoke it explicitly, for example `command: bash -c "..."`.
+With `pipefail`, a failing `go test` still makes the pipeline exit non-zero. On Windows the command must be a single `cmd.exe` line (use `%VAR%`, not `$VAR`). `cmd.exe /C` would run only the first line of a multi-line value, so a `command` containing a line break (for example a `command: |` block with several lines) fails the step on Windows before anything runs: join the commands with `&&`, or put them in a script and run that. Multi-line commands work with bash and sh. To use another shell on Windows, invoke it explicitly, for example `command: bash -c "..."` or `command: bash ./ci/test.sh`.
 
 The command inherits the step's environment except for the `github-token` input (`INPUT_GITHUB-TOKEN`), which is removed so the token given for PR comments is not readable by your tests.
 
@@ -143,6 +143,7 @@ The command inherits the step's environment except for the `github-token` input 
 Besides deterministic test failures (and flaky tests when `fail-on-flaky` is set), the step fails whenever the results cannot be trusted:
 
 - **The command cannot be started** — for example `workdir` does not exist.
+- **The command has more than one line on Windows** — `cmd.exe` would silently run only the first line, so nothing is run.
 - **The command exits non-zero and no failing test explains it** — no test cases were parsed, or every parsed test passed. This is what a crash, a compile error, a timeout or an out-of-memory kill looks like.
 - **The result file is missing** — the configured `result-file` does not exist, or auto-detection finds none of `junit.xml`, `test-results/junit.xml`, `results.xml`, `surefire-reports/TEST-*.xml` under `workdir`.
 - **The result file is stale** — it was not written by this run of the command (unchanged since before the command started, or dated before it). Stale results are never recorded in the history.
