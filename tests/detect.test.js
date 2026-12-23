@@ -1,8 +1,26 @@
 'use strict';
 
-const { detectFlaky } = require('../src/detect');
+const {
+  classifyRun,
+  flakyEvidence,
+  countFlips,
+  mixedCommit,
+  describeEvidence,
+} = require('../src/detect');
 const { parseJunit, normalizeMessage } = require('../src/junit');
-const { recordRun } = require('../src/history');
+
+const DEFAULTS = { minRuns: 3, quarantineThreshold: 2 };
+
+/**
+ * Build a window from a compact string: "P" is a pass and "F" a failure, oldest
+ * first. Every run is on its own commit unless `shas` names them.
+ */
+function window(pattern, shas) {
+  return [...pattern].map((c, i) => ({
+    sha: shas ? shas[i] : `sha${i}`,
+    outcome: c === 'P' ? 'pass' : 'fail',
+  }));
+}
 
 describe('normalizeMessage', () => {
   test('strips durations and addresses', () => {
@@ -41,96 +59,220 @@ describe('parseJunit', () => {
   });
 });
 
-describe('detectFlaky', () => {
-  const mkHistory = (tests) => ({ version: 1, commits: {}, tests });
-
-  test('detects flaky test (mixed pass/fail)', () => {
-    const history = mkHistory({
-      'mod::flaky': {
-        runs: 5,
-        passes: 2,
-        failures: 3,
-        lastOutcome: 'fail',
-        failureMessages: { '<N>ms': 3 },
-      },
-    });
-    const { flaky } = detectFlaky(history, { minRuns: 1 });
-    expect(flaky).toHaveLength(1);
-    expect(flaky[0].testId).toBe('mod::flaky');
-  });
-
-  test('detects deterministic failure (always fails, same message)', () => {
-    const history = mkHistory({
-      'mod::broken': {
-        runs: 3,
-        passes: 0,
-        failures: 3,
-        lastOutcome: 'fail',
-        failureMessages: { 'assert failed': 3 },
-      },
-    });
-    const { deterministicFailures, flaky } = detectFlaky(history, { minRuns: 1 });
-    expect(deterministicFailures).toHaveLength(1);
-    expect(flaky).toHaveLength(0);
-  });
-
-  test('skips tests below minRuns', () => {
-    const history = mkHistory({
-      'mod::new': {
-        runs: 1,
-        passes: 0,
-        failures: 1,
-        lastOutcome: 'fail',
-        failureMessages: { x: 1 },
-      },
-    });
-    const { deterministicFailures } = detectFlaky(history, { minRuns: 5 });
-    expect(deterministicFailures).toHaveLength(0);
-  });
-
-  test('first-run failure counts as deterministic', () => {
-    const history = mkHistory({
-      'mod::brandnew': {
-        runs: 1,
-        passes: 0,
-        failures: 1,
-        lastOutcome: 'fail',
-        failureMessages: { segfault: 1 },
-      },
-    });
-    const { deterministicFailures } = detectFlaky(history, { minRuns: 1 });
-    expect(deterministicFailures).toHaveLength(1);
-  });
-
-  test('respects quarantine membership', () => {
-    const history = mkHistory({
-      'mod::flaky': {
-        runs: 5,
-        passes: 2,
-        failures: 3,
-        lastOutcome: 'fail',
-        failureMessages: { 'flaky msg': 3 },
-      },
-    });
-    const quarantine = { version: 1, quarantined: { 'mod::flaky': {} }, detected: {} };
-    const { quarantined } = detectFlaky(history, { minRuns: 1, quarantine });
-    expect(quarantined).toHaveLength(1);
+describe('countFlips', () => {
+  test.each([
+    ['', 0],
+    ['P', 0],
+    ['F', 0],
+    ['PPPP', 0],
+    ['FFFF', 0],
+    ['PPPF', 1],
+    ['FFFP', 1],
+    ['PPFF', 1],
+    ['PFP', 2],
+    ['FPF', 2],
+    ['PFPF', 3],
+    ['PPFFPPFF', 3],
+  ])('%s has %i flip(s)', (pattern, flips) => {
+    expect(countFlips(window(pattern))).toBe(flips);
   });
 });
 
-describe('history recordRun', () => {
-  test('accumulates outcomes per test', () => {
-    const history = { version: 1, commits: {}, tests: {} };
-    const tests = [
-      { id: 'a::t1', outcome: 'pass', message: '' },
-      { id: 'a::t2', outcome: 'fail', message: 'boom' },
-    ];
-    recordRun(history, 'sha1', tests);
-    recordRun(history, 'sha2', tests);
-    expect(history.tests['a::t1'].runs).toBe(2);
-    expect(history.tests['a::t1'].passes).toBe(2);
-    expect(history.tests['a::t2'].failures).toBe(2);
-    expect(history.commits['sha1']).toBeDefined();
-    expect(history.commits['sha2']).toBeDefined();
+describe('mixedCommit', () => {
+  test('finds a commit that both passed and failed', () => {
+    expect(mixedCommit(window('PFP', ['a', 'b', 'b']))).toBe('b');
+  });
+
+  test('does not need the two runs to be adjacent', () => {
+    expect(mixedCommit(window('FPP', ['a', 'b', 'a']))).toBe('a');
+  });
+
+  test('is null when every commit has a single outcome', () => {
+    expect(mixedCommit(window('PPFF', ['a', 'a', 'b', 'b']))).toBeNull();
+  });
+
+  test('never matches runs whose commit is unknown', () => {
+    expect(mixedCommit(window('PF', [null, null]))).toBeNull();
+  });
+
+  test('runs without a commit do not hide a mix on a known commit later in the window', () => {
+    expect(mixedCommit(window('PFPF', [null, null, 'a', 'a']))).toBe('a');
+    expect(mixedCommit(window('PPFF', [null, 'a', null, 'a']))).toBe('a');
+  });
+
+  test.each([[''], [undefined]])('a commit recorded as %p is unknown too', (sha) => {
+    expect(mixedCommit(window('PF', [sha, sha]))).toBeNull();
+  });
+});
+
+describe('flakyEvidence', () => {
+  test.each([
+    // name, window, options, expected kind (null = no evidence)
+    ['no outcomes', '', DEFAULTS, null],
+    ['first ever failure', 'F', DEFAULTS, null],
+    ['always failing', 'FFFFFF', DEFAULTS, null],
+    ['always passing', 'PPPPPP', DEFAULTS, null],
+    ['regression after a long passing streak', 'PPPPPPPPPPPPPPPPPPPF', DEFAULTS, null],
+    ['regression that keeps failing', 'PPPPPPFFFF', DEFAULTS, null],
+    ['fixed test', 'FFFFP', DEFAULTS, null],
+    ['two flips over enough runs', 'PFP', DEFAULTS, 'flips'],
+    ['intermittent failures', 'PPFPPPFP', DEFAULTS, 'flips'],
+    ['two flips but fewer runs than min-runs', 'PFP', { minRuns: 4, quarantineThreshold: 2 }, null],
+    ['flips below a raised threshold', 'PFPP', { minRuns: 3, quarantineThreshold: 3 }, null],
+    ['flips at a raised threshold', 'PFPF', { minRuns: 3, quarantineThreshold: 3 }, 'flips'],
+    ['a threshold of one accepts one flip', 'PPF', { minRuns: 3, quarantineThreshold: 1 }, 'flips'],
+  ])('%s', (_name, pattern, options, kind) => {
+    const evidence = flakyEvidence(window(pattern), options);
+    if (kind === null) expect(evidence).toBeNull();
+    else expect(evidence).toMatchObject({ kind });
+  });
+
+  test('reports the number of flips and runs it was based on', () => {
+    expect(flakyEvidence(window('PPFPF'), DEFAULTS)).toEqual({ kind: 'flips', flips: 3, runs: 5 });
+  });
+
+  test('mixed outcomes on one commit are evidence regardless of min-runs and threshold', () => {
+    const outcomes = window('PF', ['same', 'same']);
+    expect(flakyEvidence(outcomes, { minRuns: 10, quarantineThreshold: 10 })).toEqual({
+      kind: 'same-commit',
+      sha: 'same',
+    });
+  });
+
+  test('a regression across two commits is not same-commit evidence', () => {
+    expect(flakyEvidence(window('PPFF', ['a', 'a', 'b', 'b']), DEFAULTS)).toBeNull();
+  });
+
+  // A window that mixes events: runs recorded without a commit
+  // (pull_request_target, workflow_run, ...) next to runs of push. The threshold
+  // is out of reach, so only the same-commit rule can give evidence.
+  describe('window with runs recorded without a commit', () => {
+    const NO_FLIPS = { minRuns: 3, quarantineThreshold: 5 };
+
+    test('a pass and a failure without a commit do not stop a later same-commit mix from being found', () => {
+      expect(flakyEvidence(window('PFPF', [null, null, 'A', 'A']), NO_FLIPS)).toEqual({
+        kind: 'same-commit',
+        sha: 'A',
+      });
+    });
+
+    test('a pass and a failure without a commit are not same-commit evidence themselves', () => {
+      expect(flakyEvidence(window('PFPP', [null, null, 'A', 'A']), NO_FLIPS)).toBeNull();
+      expect(flakyEvidence(window('PFPF', [null, null, 'A', 'B']), NO_FLIPS)).toBeNull();
+    });
+  });
+});
+
+describe('describeEvidence', () => {
+  test('describes flips', () => {
+    expect(describeEvidence({ kind: 'flips', flips: 3, runs: 7 })).toBe(
+      '3 pass/fail flips in the last 7 runs'
+    );
+  });
+
+  test('describes a same-commit mix with a shortened sha', () => {
+    expect(
+      describeEvidence({ kind: 'same-commit', sha: '0123456789abcdef0123456789abcdef01234567' })
+    ).toBe('passed and failed on the same commit (0123456789ab)');
+  });
+});
+
+describe('classifyRun', () => {
+  const run = (entries) => new Map(Object.entries(entries));
+  const fail = (message = 'boom') => ({ outcome: 'fail', message });
+  const pass = { outcome: 'pass', message: '' };
+  const skipped = { outcome: 'skipped', message: '' };
+  const noQuarantine = { version: 1, quarantined: {} };
+
+  function classify({ outcomes, tests = {}, quarantined = {}, options = DEFAULTS }) {
+    return classifyRun({
+      outcomes: run(outcomes),
+      history: { version: 2, runs: 1, tests },
+      quarantine: { version: 1, quarantined },
+      ...options,
+    });
+  }
+
+  test('a failing test without history blocks', () => {
+    const result = classify({ outcomes: { 'a::t': fail('nope') } });
+    expect(result).toEqual({
+      blocking: [{ testId: 'a::t', message: 'nope' }],
+      flaky: [],
+      quarantined: [],
+    });
+  });
+
+  test('a failing test with flaky evidence is flaky, not blocking', () => {
+    const result = classify({
+      outcomes: { 'a::t': fail() },
+      tests: { 'a::t': { lastRun: 1, outcomes: window('PFPF') } },
+    });
+    expect(result.blocking).toEqual([]);
+    expect(result.flaky).toEqual([
+      { testId: 'a::t', message: 'boom', evidence: { kind: 'flips', flips: 3, runs: 4 } },
+    ]);
+  });
+
+  test('a quarantined failing test is quarantined whatever its history says', () => {
+    const result = classify({
+      outcomes: { 'a::t': fail() },
+      tests: { 'a::t': { lastRun: 1, outcomes: window('FFFF') } },
+      quarantined: { 'a::t': {} },
+    });
+    expect(result).toEqual({
+      blocking: [],
+      flaky: [],
+      quarantined: [{ testId: 'a::t', message: 'boom' }],
+    });
+  });
+
+  test('passing and skipped tests are never classified, even with a flaky history', () => {
+    const result = classify({
+      outcomes: { 'a::passes': pass, 'a::skipped': skipped },
+      tests: {
+        'a::passes': { lastRun: 1, outcomes: window('PFPFP') },
+        'a::skipped': { lastRun: 1, outcomes: window('FFFF') },
+      },
+    });
+    expect(result).toEqual({ blocking: [], flaky: [], quarantined: [] });
+  });
+
+  test('tests that are only in the history are ignored', () => {
+    const result = classify({
+      outcomes: { 'a::t': pass },
+      tests: { 'a::deleted': { lastRun: 1, outcomes: window('FFFF') } },
+      quarantined: { 'a::gone': {} },
+    });
+    expect(result).toEqual({ blocking: [], flaky: [], quarantined: [] });
+  });
+
+  test('every failing test lands in exactly one list', () => {
+    const result = classify({
+      outcomes: {
+        'a::broken': fail(),
+        'a::flaky': fail(),
+        'a::quarantined': fail(),
+        'a::ok': pass,
+      },
+      tests: {
+        'a::broken': { lastRun: 1, outcomes: window('PPPF') },
+        'a::flaky': { lastRun: 1, outcomes: window('PFPF') },
+      },
+      quarantined: { 'a::quarantined': {} },
+    });
+    expect(result.blocking.map((t) => t.testId)).toEqual(['a::broken']);
+    expect(result.flaky.map((t) => t.testId)).toEqual(['a::flaky']);
+    expect(result.quarantined.map((t) => t.testId)).toEqual(['a::quarantined']);
+  });
+
+  test('test ids that collide with Object.prototype members are ordinary ids', () => {
+    const result = classifyRun({
+      outcomes: run({ constructor: fail(), toString: fail() }),
+      history: { version: 2, runs: 1, tests: {} },
+      quarantine: noQuarantine,
+      ...DEFAULTS,
+    });
+    expect(result.blocking.map((t) => t.testId)).toEqual(['constructor', 'toString']);
+    expect(result.quarantined).toEqual([]);
   });
 });

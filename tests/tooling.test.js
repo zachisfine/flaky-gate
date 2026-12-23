@@ -241,6 +241,38 @@ describe('self-test workflow', () => {
   });
 });
 
+describe('cache keys for the gate state', () => {
+  // restore-keys are prefix matches. A prefix that ends in the job id, or in a
+  // character a job id may contain, also matches the entries of other jobs
+  // ("flaky-gate-test-" matches "flaky-gate-test-e2e-..."), which would then
+  // share one history.
+  function cacheKeys(text) {
+    const keys = [...text.matchAll(/^ +key: (flaky-gate.*)$/gm)].map((m) => m[1]);
+    const restore = [...text.matchAll(/^ +restore-keys: \|\n +(flaky-gate.*)$/gm)].map((m) => m[1]);
+    return { keys, restore };
+  }
+
+  test.each([
+    ['README.md', 4, 2],
+    ['.github/workflows/self-test.yml', 2, 1],
+  ])(
+    '%s restores by a prefix that only this job of this workflow has',
+    (file, keyCount, restoreCount) => {
+      const { keys, restore } = cacheKeys(read(file));
+      expect(keys).toHaveLength(keyCount);
+      expect(restore).toHaveLength(restoreCount);
+
+      // "/" cannot be part of a job id, so no other job's key starts with the prefix.
+      const prefix = 'flaky-gate/${{ github.workflow }}/${{ github.job }}/';
+      for (const restoreKey of restore) expect(restoreKey).toBe(prefix);
+      for (const key of keys) {
+        expect(key).toBe(prefix + '${{ github.run_id }}-${{ github.run_attempt }}');
+      }
+      expect(read(file)).not.toMatch(/flaky-gate-\$\{\{/);
+    }
+  );
+});
+
 describe('dependabot config', () => {
   test('covers npm and github-actions weekly', () => {
     const config = exists('.github/dependabot.yml') ? read('.github/dependabot.yml') : '';

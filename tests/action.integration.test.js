@@ -151,16 +151,126 @@ describe('action entry point', () => {
 
     expect(r.outputs['exit-code']).toBe('3');
     expect(r.log).toContain('Test command exited 3.');
-    // One failing test below min-runs explains the exit, so the gate passes.
-    expect(r.status).toBe(0);
+    // The failing test has no history, so nothing excuses it.
+    expect(r.status).toBe(1);
   });
 
-  test('a deterministic failure fails the step', () => {
-    const r = runAction({ command: testCommand('fail.js', FAILING, 1), 'min-runs': '1' });
+  test('a failing test without history fails the step', () => {
+    const r = runAction({ command: testCommand('fail.js', FAILING, 1) });
 
     expect(r.status).toBe(1);
-    expect(r.log).toContain('::error::Gate failed: 1 deterministic failure(s), 0 flaky test(s).');
-    expect(r.outputs).toMatchObject({ 'exit-code': '1', 'deterministic-failures': '1' });
+    expect(r.log).toContain(
+      '::error::Gate failed: 1 test failed in this run with no evidence of flakiness: s::bad.'
+    );
+    expect(r.outputs).toMatchObject({
+      'exit-code': '1',
+      'deterministic-failures': '1',
+      'flaky-count': '0',
+      'quarantined-count': '0',
+    });
+    expect(fs.existsSync(r.files.quarantine)).toBe(false);
+  });
+
+  test('state kept between runs: a re-run of one commit with a different outcome is flaky', () => {
+    const sha = {
+      GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567',
+      GITHUB_EVENT_NAME: 'push',
+    };
+    const nextRun = (name, xml, code, env) => {
+      fs.rmSync(path.join(tmp, 'junit.xml'), { force: true });
+      return runAction({ command: testCommand(name, xml, code) }, env);
+    };
+
+    // Green on the commit, then red on a re-run of the same commit.
+    expect(nextRun('run1.js', PASSING.replace('"ok"', '"bad"'), 0, sha).status).toBe(0);
+    const flaky = nextRun('run2.js', FAILING, 1, sha);
+    expect(flaky.status).toBe(0);
+    expect(flaky.outputs).toMatchObject({
+      'deterministic-failures': '0',
+      'flaky-count': '1',
+      'quarantined-count': '1',
+    });
+    expect(flaky.log).toContain('passed and failed on the same commit (0123456789ab)');
+    const quarantine = JSON.parse(fs.readFileSync(flaky.files.quarantine, 'utf8'));
+    expect(Object.keys(quarantine.quarantined)).toEqual(['s::bad']);
+
+    // On a later commit the quarantined test may fail without blocking...
+    const later = {
+      GITHUB_SHA: 'fedcba9876543210fedcba9876543210fedcba98',
+      GITHUB_EVENT_NAME: 'push',
+    };
+    const quarantined = nextRun('run3.js', FAILING, 1, later);
+    expect(quarantined.status).toBe(0);
+    expect(quarantined.outputs).toMatchObject({ 'flaky-count': '1', 'quarantined-count': '1' });
+
+    // ...unless fail-on-flaky is set.
+    fs.rmSync(path.join(tmp, 'junit.xml'), { force: true });
+    const strict = runAction(
+      { command: testCommand('run4.js', FAILING, 1), 'fail-on-flaky': 'true' },
+      later
+    );
+    expect(strict.status).toBe(1);
+    expect(strict.log).toContain(
+      '::error::Gate failed: fail-on-flaky is set and 1 flaky or quarantined test failed in this run: s::bad.'
+    );
+
+    const history = JSON.parse(fs.readFileSync(strict.files.history, 'utf8'));
+    expect(history.version).toBe(2);
+    expect(history.runs).toBe(4);
+    expect(history.tests['s::bad'].outcomes.map((o) => o.outcome)).toEqual([
+      'pass',
+      'fail',
+      'fail',
+      'fail',
+    ]);
+  });
+
+  test('a run whose SHA is not the tested commit gives no same-commit evidence', () => {
+    // pull_request_target runs carry the base branch SHA for every pull request.
+    const env = {
+      GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567',
+      GITHUB_EVENT_NAME: 'pull_request_target',
+    };
+    const first = runAction(
+      { command: testCommand('run1.js', PASSING.replace('"ok"', '"bad"'), 0) },
+      env
+    );
+    expect(first.status).toBe(0);
+    fs.rmSync(path.join(tmp, 'junit.xml'), { force: true });
+    const second = runAction({ command: testCommand('run2.js', FAILING, 1) }, env);
+
+    expect(second.status).toBe(1);
+    expect(second.outputs).toMatchObject({
+      'deterministic-failures': '1',
+      'flaky-count': '0',
+      'quarantined-count': '0',
+    });
+    expect(second.log).toContain('This run was triggered by "pull_request_target"');
+    expect(fs.existsSync(second.files.quarantine)).toBe(false);
+    const history = JSON.parse(fs.readFileSync(second.files.history, 'utf8'));
+    expect(history.tests['s::bad'].outcomes).toEqual([
+      { sha: null, outcome: 'pass' },
+      { sha: null, outcome: 'fail' },
+    ]);
+  });
+
+  test.each([
+    ['min-runs', '0'],
+    ['quarantine-threshold', 'two'],
+  ])('an invalid %s fails the step before the command runs', (name, value) => {
+    const marker = path.join(tmp, 'ran');
+    const command = script(
+      'mark.js',
+      `require('fs').writeFileSync(${JSON.stringify(marker)}, '');`
+    );
+    const r = runAction({ command, [name]: value });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toContain(
+      `::error::Input "${name}" must be a whole number of at least 1, got "${value}".`
+    );
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
   });
 
   test('a non-zero exit with only passing results fails the step', () => {
@@ -208,12 +318,32 @@ describe('action entry point', () => {
     expect(r.log).not.toMatch(/exited -1/);
   });
 
-  posixTest('a command killed after writing failing results says so in the pass message', () => {
+  posixTest('a command killed after writing failing results fails on the blocking test', () => {
     const r = runAction({ command: `${testCommand('write.js', FAILING, 0)} && kill -9 $$` });
 
+    expect(r.status).toBe(1);
     expect(r.outputs['exit-code']).toBe('-1');
+    expect(r.outputs['deterministic-failures']).toBe('1');
     expect(r.log).toContain(
-      'Test command was terminated by a signal without an exit code with 1 failing test(s): '
+      '::error::Gate failed: 1 test failed in this run with no evidence of flakiness: s::bad.'
+    );
+    expect(r.log).not.toMatch(/exited -1/);
+  });
+
+  posixTest('a command killed after writing excused failures says so in the pass message', () => {
+    fs.mkdirSync(path.join(tmp, 'state'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'state', 'quarantine.json'),
+      JSON.stringify({ version: 1, quarantined: { 's::bad': {} } })
+    );
+    const r = runAction({ command: `${testCommand('write.js', FAILING, 0)} && kill -9 $$` });
+
+    expect(r.status).toBe(0);
+    expect(r.outputs['exit-code']).toBe('-1');
+    expect(r.outputs['flaky-count']).toBe('1');
+    expect(r.log).toContain(
+      'Test command was terminated by a signal without an exit code; 1 test failed in this run ' +
+        'and none blocks the gate (0 flaky by history, 1 quarantined). Gate passes.'
     );
     expect(r.log).not.toMatch(/exited -1/);
   });

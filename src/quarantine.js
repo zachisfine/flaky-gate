@@ -3,42 +3,184 @@
 const fs = require('fs');
 const path = require('path');
 
+const { isStable } = require('./history');
+const { describeEvidence } = require('./detect');
+
 /**
- * Quarantine file: JSON list of test IDs excluded from the deterministic gate.
- * Quarantined tests are still run and reported, but their failures do not
- * fail the build (unless fail-on-flaky is set).
+ * Quarantine file: the tests whose failures do not block the gate.
+ *
+ * Shape:
+ * {
+ *   "version": 1,
+ *   "quarantined": {
+ *     "<testId>": {
+ *       "reason": "auto-detected flaky: 2 pass/fail flips in the last 5 runs",
+ *       "addedAt": "<ISO timestamp>",
+ *       "missedRuns": 3            // only while the test is absent from runs
+ *     }
+ *   }
+ * }
+ *
+ * Quarantined tests still run and are reported; a failure of one does not fail
+ * the build unless fail-on-flaky is set. Entries can be added by hand (only the
+ * test id key is required).
+ *
+ * With update-quarantine enabled the action maintains the file:
+ *   - a failing test with evidence of flakiness is added;
+ *   - a test is released once its whole history window is passing;
+ *   - an entry whose test has been absent from EXPIRE_AFTER_MISSED_RUNS
+ *     consecutive runs (deleted or renamed) is removed.
  */
 
+const VERSION = 1;
+
+/** Consecutive runs without the test after which its entry is removed. */
+const EXPIRE_AFTER_MISSED_RUNS = 50;
+
+function emptyQuarantine() {
+  return { version: VERSION, quarantined: Object.create(null) };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Load the quarantine file.
+ *
+ * Never throws: a file that is missing, unreadable or malformed yields an
+ * empty quarantine, which is the strict choice (no test is exempt). Malformed
+ * includes a JSON object without a "quarantined" object.
+ *
+ * @returns {{ quarantine: object, notice: string|null }} `notice` explains why
+ *   an existing file was not used, or is null. A caller that gets a notice must
+ *   not save over the file: it may hold entries this function could not read.
+ */
 function loadQuarantine(quarantinePath) {
-  if (!quarantinePath || !fs.existsSync(quarantinePath)) {
-    return { version: 1, quarantined: {}, detected: {} };
-  }
+  const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice });
+  if (!quarantinePath) return fresh(null);
+
+  let text;
   try {
-    const data = JSON.parse(fs.readFileSync(quarantinePath, 'utf8'));
-    if (!data.quarantined) data.quarantined = {};
-    if (!data.detected) data.detected = {};
-    return data;
-  } catch {
-    return { version: 1, quarantined: {}, detected: {} };
+    text = fs.readFileSync(quarantinePath, 'utf8');
+  } catch (e) {
+    // ENOTDIR: a parent of the path is a file, so there is no quarantine file
+    // either. Nothing can be overwritten; a later write reports the path.
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return fresh(null);
+    return fresh(
+      `Quarantine file "${quarantinePath}" could not be read (${e && e.message ? e.message : e}); ` +
+        'no test is treated as quarantined.'
+    );
   }
+
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return fresh(
+      `Quarantine file "${quarantinePath}" is not valid JSON; no test is treated as quarantined.`
+    );
+  }
+  // A file without the key is as unusable as one with the wrong shape: it is
+  // what a misspelt key or ids written at the top level look like.
+  if (!isPlainObject(data) || !isPlainObject(data.quarantined)) {
+    return fresh(
+      `Quarantine file "${quarantinePath}" does not have a "quarantined" object keyed by test id; ` +
+        'no test is treated as quarantined.'
+    );
+  }
+
+  const quarantine = emptyQuarantine();
+  for (const [id, entry] of Object.entries(data.quarantined)) {
+    quarantine.quarantined[id] = isPlainObject(entry) ? { ...entry } : {};
+  }
+  return { quarantine, notice: null };
 }
 
 function isQuarantined(quarantine, testId) {
   return Object.prototype.hasOwnProperty.call(quarantine.quarantined, testId);
 }
 
-function addToQuarantine(quarantine, testId, reason) {
-  quarantine.quarantined[testId] = {
-    reason,
-    addedAt: new Date().toISOString(),
-  };
+function quarantinedCount(quarantine) {
+  return Object.keys(quarantine.quarantined).length;
 }
 
-function recordDetection(quarantine, testId, detail) {
-  quarantine.detected[testId] = {
-    ...detail,
-    detectedAt: new Date().toISOString(),
-  };
+function missedRuns(entry) {
+  return Number.isSafeInteger(entry.missedRuns) && entry.missedRuns > 0 ? entry.missedRuns : 0;
+}
+
+/**
+ * Work out what this run changes in the quarantine. Does not modify
+ * `quarantine`; the caller saves `next` and reports the lists only once the
+ * write succeeded.
+ *
+ * @param {object} args
+ * @param {object} args.quarantine  quarantine as loaded
+ * @param {Map<string, {outcome: string}>} args.outcomes merged outcomes of this run
+ * @param {object} args.history     history with this run already recorded
+ * @param {Array<{testId: string, evidence: object}>} args.flaky  failing tests with evidence
+ * @param {Date} args.now
+ * @returns {{ next: object, added: string[], released: string[], expired: string[], changed: boolean }}
+ */
+function planQuarantineUpdate({ quarantine, outcomes, history, flaky, now }) {
+  const next = emptyQuarantine();
+  const added = [];
+  const released = [];
+  const expired = [];
+  let changed = false;
+
+  for (const [testId, entry] of Object.entries(quarantine.quarantined)) {
+    const ran = outcomes.get(testId);
+
+    if (!ran) {
+      // An empty result set says nothing about which tests still exist.
+      if (outcomes.size === 0) {
+        next.quarantined[testId] = entry;
+        continue;
+      }
+      const missed = missedRuns(entry) + 1;
+      changed = true;
+      if (missed >= EXPIRE_AFTER_MISSED_RUNS) expired.push(testId);
+      else next.quarantined[testId] = { ...entry, missedRuns: missed };
+      continue;
+    }
+
+    // Skipped: the test still exists but nothing was observed; leave it as is.
+    if (ran.outcome === 'skipped') {
+      next.quarantined[testId] = entry;
+      continue;
+    }
+
+    if (ran.outcome === 'pass' && isStable(history, testId)) {
+      released.push(testId);
+      changed = true;
+      continue;
+    }
+
+    if (entry.missedRuns === undefined) {
+      next.quarantined[testId] = entry;
+    } else {
+      // Seen again: the count of missed runs starts over.
+      const rest = { ...entry };
+      delete rest.missedRuns;
+      next.quarantined[testId] = rest;
+      changed = true;
+    }
+  }
+
+  for (const { testId, evidence } of flaky) {
+    // classifyRun never lists a quarantined test as flaky; for any other
+    // caller, an existing entry (possibly written by hand) is not replaced.
+    if (isQuarantined(next, testId)) continue;
+    next.quarantined[testId] = {
+      reason: `auto-detected flaky: ${describeEvidence(evidence)}`,
+      addedAt: now.toISOString(),
+    };
+    added.push(testId);
+    changed = true;
+  }
+
+  return { next, added, released, expired, changed };
 }
 
 function saveQuarantine(quarantinePath, quarantine) {
@@ -47,9 +189,11 @@ function saveQuarantine(quarantinePath, quarantine) {
 }
 
 module.exports = {
+  EXPIRE_AFTER_MISSED_RUNS,
+  emptyQuarantine,
   loadQuarantine,
   isQuarantined,
-  addToQuarantine,
-  recordDetection,
+  quarantinedCount,
+  planQuarantineUpdate,
   saveQuarantine,
 };

@@ -120,11 +120,12 @@ function setup({ inputs = {}, command = () => 0, env = {}, platform = 'linux', n
     ...inputs,
   });
   const spawn = fakeSpawn(command);
-  const github = { context: { sha: 'abc123' } };
+  const github = { context: { sha: 'abc123', eventName: 'push' } };
   return {
     core,
     spawn,
     paths,
+    github,
     go: () => run({ core, spawn, github, env: { PATH: '/usr/bin', ...env }, platform, now }),
   };
 }
@@ -142,6 +143,32 @@ function age(file) {
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+/**
+ * Write a history file. `tests` maps a test id to its recorded outcomes, oldest
+ * first, as a string of "P" (pass) and "F" (fail); every recorded run is on its
+ * own commit unless `sha` names one commit for all of them.
+ */
+function writeHistory(file, tests, { sha } = {}) {
+  const longest = Math.max(0, ...Object.values(tests).map((pattern) => pattern.length));
+  const history = { version: 2, runs: longest, tests: {} };
+  for (const [id, pattern] of Object.entries(tests)) {
+    history.tests[id] = {
+      lastRun: longest,
+      outcomes: [...pattern].map((c, i) => ({
+        sha: sha || `old${i}`,
+        outcome: c === 'P' ? 'pass' : 'fail',
+      })),
+    };
+  }
+  fs.writeFileSync(file, JSON.stringify(history));
+}
+
+/** Recorded outcomes of a test in the history file, as a "P"/"F" string. */
+function recorded(file, id) {
+  const entry = readJson(file).tests[id];
+  return entry ? entry.outcomes.map((o) => (o.outcome === 'pass' ? 'P' : 'F')).join('') : null;
 }
 
 /**
@@ -193,8 +220,14 @@ describe('passing run', () => {
       'quarantined-count': 0,
     });
     expect(t.core.calls.info).toContain('All 2 parsed test(s) passed. Gate passes.');
-    expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a', 'suite::b']);
-    expect(readJson(t.paths.history).commits).toHaveProperty('abc123');
+    expect(readJson(t.paths.history)).toEqual({
+      version: 2,
+      runs: 1,
+      tests: {
+        'suite::a': { lastRun: 1, outcomes: [{ sha: 'abc123', outcome: 'pass' }] },
+        'suite::b': { lastRun: 1, outcomes: [{ sha: 'abc123', outcome: 'pass' }] },
+      },
+    });
   });
 
   test('writes the report to the step summary, the log and the post step state', async () => {
@@ -318,7 +351,7 @@ describe('exit code of the test command', () => {
     expectNoInventedExitCode(t.core);
   });
 
-  test('a killed command whose results show a failing test says it was killed in the pass message', async () => {
+  test('a killed command whose results show a failing test fails the gate on that test', async () => {
     const t = setup({
       command: () => {
         writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
@@ -327,10 +360,26 @@ describe('exit code of the test command', () => {
     });
     await t.go();
 
+    expect(t.core.calls.failed).toEqual([
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::a.',
+    ]);
+    expectNoInventedExitCode(t.core);
+  });
+
+  test('a killed command whose only failing test is quarantined says it was killed in the pass message', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return null;
+      },
+    });
+    saveQuarantine(t.paths.quarantine, { version: 1, quarantined: { 'suite::a': {} } });
+    await t.go();
+
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.info).toContain(
-      'Test command was terminated by a signal without an exit code with 1 failing test(s): ' +
-        '0 quarantined/flaky, 1 not yet classified as deterministic failures — gate passes.'
+      'Test command was terminated by a signal without an exit code; 1 test failed in this run ' +
+        'and none blocks the gate (0 flaky by history, 1 quarantined). Gate passes.'
     );
     expectNoInventedExitCode(t.core);
   });
@@ -392,7 +441,7 @@ describe('output of the test command', () => {
     let options;
     try {
       // No spawn, env or platform given: the real ones are used.
-      await run({ core, github: { context: { sha: 'abc123' } } });
+      await run({ core, github: { context: { sha: 'abc123', eventName: 'push' } } });
       children = spy.mock.results.map((result) => result.value);
       options = spy.mock.calls.map((call) => call[2]);
     } finally {
@@ -637,15 +686,20 @@ describe('non-zero exit explained by failing tests', () => {
     saveQuarantine(t.paths.quarantine, {
       version: 1,
       quarantined: { 'suite::shaky': { reason: 'manual', addedAt: '2026-01-01T00:00:00.000Z' } },
-      detected: {},
     });
     await t.go();
 
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.info).toContain(
-      'Test command exited 1 but all 1 failing test(s) are quarantined/flaky — gate passes.'
+      'Test command exited 1; 1 test failed in this run and none blocks the gate ' +
+        '(0 flaky by history, 1 quarantined). Gate passes.'
     );
-    expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'quarantined-count': 1 });
+    expect(t.core.calls.outputs).toEqual({
+      'exit-code': 1,
+      'flaky-count': 1,
+      'deterministic-failures': 0,
+      'quarantined-count': 1,
+    });
   });
 
   test('passes when the failing test is flaky by history', async () => {
@@ -655,32 +709,22 @@ describe('non-zero exit explained by failing tests', () => {
         return 2;
       },
     });
-    fs.writeFileSync(
-      t.paths.history,
-      JSON.stringify({
-        version: 1,
-        commits: {},
-        tests: {
-          'suite::shaky': {
-            runs: 2,
-            passes: 2,
-            failures: 0,
-            lastOutcome: 'pass',
-            failureMessages: {},
-          },
-        },
-      })
-    );
+    writeHistory(t.paths.history, { 'suite::shaky': 'PFP' });
     await t.go();
 
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.info).toContain(
-      'Test command exited 2 but all 1 failing test(s) are quarantined/flaky — gate passes.'
+      'Test command exited 2; 1 test failed in this run and none blocks the gate ' +
+        '(1 flaky by history, 0 quarantined). Gate passes.'
     );
-    expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 2, 'flaky-count': 1 });
+    expect(t.core.calls.outputs).toMatchObject({
+      'exit-code': 2,
+      'flaky-count': 1,
+      'deterministic-failures': 0,
+    });
   });
 
-  test('does not claim failures are quarantined/flaky when they are merely unclassified', async () => {
+  test('a first failure blocks, and the log does not call it flaky or quarantined', async () => {
     const t = setup({
       command: () => {
         writeResults(t.paths.result, [{ name: 'new-failure', outcome: 'fail' }]);
@@ -689,22 +733,18 @@ describe('non-zero exit explained by failing tests', () => {
     });
     await t.go();
 
-    // Below min-runs the failure is not deterministic yet, so the gate passes,
-    // but the log must say what actually happened.
-    expect(t.core.calls.failed).toEqual([]);
-    const log = t.core.calls.info.join('\n');
-    expect(log).not.toMatch(/all .* are quarantined\/flaky/);
-    expect(log).toContain(
-      'Test command exited 1 with 1 failing test(s): 0 quarantined/flaky, ' +
-        '1 not yet classified as deterministic failures — gate passes.'
-    );
+    expect(t.core.calls.failed).toEqual([
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::new-failure.',
+    ]);
+    expect(t.core.calls.info.join('\n')).not.toMatch(/Gate passes/);
+    // Without a history file the log says why nothing can be recognised as flaky.
+    expect(t.core.calls.info.join('\n')).toMatch(/this run starts with an empty history/);
   });
 
-  test('fails on a deterministic failure', async () => {
+  test('fails on a blocking failure and names it in the report', async () => {
     const summary = path.join(tmp, 'summary.md');
     const t = setup({
       env: { GITHUB_STEP_SUMMARY: summary },
-      inputs: { 'min-runs': '1' },
       command: () => {
         writeResults(t.paths.result, [{ name: 'broken', outcome: 'fail' }]);
         return 1;
@@ -713,20 +753,19 @@ describe('non-zero exit explained by failing tests', () => {
     await t.go();
 
     expect(t.core.calls.failed).toEqual([
-      'Gate failed: 1 deterministic failure(s), 0 flaky test(s).',
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::broken.',
     ]);
     expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'deterministic-failures': 1 });
-    // The error line only counts the failures; the report is what names the
-    // tests, so it must be written on a failing run too.
+    // A failing run gets its report too.
     expectReportEmitted(t, summary);
-    expect(t.core.calls.state.report).toContain('broken');
+    expect(t.core.calls.state.report).toContain('### Blocking failures');
+    expect(t.core.calls.state.report).toContain('`suite::broken`');
   });
 
-  test('fails on a deterministic failure even when the command exits 0', async () => {
+  test('fails on a blocking failure even when the command exits 0', async () => {
     // `npm test || true`, a wrapper that swallows the status or a pipeline all
     // reach the gate as exit 0 with the failure only in the result file.
     const t = setup({
-      inputs: { 'min-runs': '1' },
       command: () => {
         writeResults(t.paths.result, [{ name: 'broken', outcome: 'fail' }]);
         return 0;
@@ -735,12 +774,12 @@ describe('non-zero exit explained by failing tests', () => {
     await t.go();
 
     expect(t.core.calls.failed).toEqual([
-      'Gate failed: 1 deterministic failure(s), 0 flaky test(s).',
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::broken.',
     ]);
     expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 0, 'deterministic-failures': 1 });
   });
 
-  test('fail-on-flaky fails the gate when a flaky test exists', async () => {
+  test('fail-on-flaky fails the gate when a flaky test failed in this run', async () => {
     const t = setup({
       inputs: { 'fail-on-flaky': 'true' },
       command: () => {
@@ -748,18 +787,676 @@ describe('non-zero exit explained by failing tests', () => {
         return 1;
       },
     });
+    writeHistory(t.paths.history, { 'suite::shaky': 'PFP' });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([
+      'Gate failed: fail-on-flaky is set and 1 flaky or quarantined test failed in this run: ' +
+        'suite::shaky.',
+    ]);
+  });
+
+  test('a long list of blocking tests is cut short in the error line', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(
+          t.paths.result,
+          Array.from({ length: 8 }, (_, i) => ({ name: `t${i}`, outcome: 'fail' }))
+        );
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([
+      'Gate failed: 8 tests failed in this run with no evidence of flakiness: ' +
+        'suite::t0, suite::t1, suite::t2, suite::t3, suite::t4 and 3 more.',
+    ]);
+    expect(t.core.calls.outputs['deterministic-failures']).toBe(8);
+  });
+
+  test.each([
+    [5, 'suite::t0, suite::t1, suite::t2, suite::t3, suite::t4.'],
+    [6, 'suite::t0, suite::t1, suite::t2, suite::t3, suite::t4 and 1 more.'],
+  ])('%i blocking tests: the error line names five and counts the rest', async (count, tail) => {
+    const t = setup({
+      command: () => {
+        writeResults(
+          t.paths.result,
+          Array.from({ length: count }, (_, i) => ({ name: `t${i}`, outcome: 'fail' }))
+        );
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([
+      `Gate failed: ${count} tests failed in this run with no evidence of flakiness: ${tail}`,
+    ]);
+  });
+});
+
+/**
+ * The detection rules, end to end: a history file and a quarantine file as a
+ * previous run left them, one run of the action, and what it decided and wrote.
+ * The commit under test is always "abc123".
+ */
+describe('detection scenarios', () => {
+  const HEAD = 'abc123';
+  /** A further run in the same directory: the previous run's result file is gone. */
+  const nextRun = (options) => {
+    fs.rmSync(path.join(tmp, 'junit.xml'), { force: true });
+    return setup(options);
+  };
+  const WINDOW = 20;
+  const pass = (name) => ({ name });
+  const fail = (name, message = 'boom') => ({ name, outcome: 'fail', message });
+  const error = (name, message = 'boom') => ({ name, outcome: 'error', message });
+  const skipped = (name) => ({ name, outcome: 'skipped' });
+
+  const BLOCKED = /^Gate failed: \d+ tests? failed in this run with no evidence of flakiness: /;
+  const FAIL_ON_FLAKY = /^Gate failed: fail-on-flaky is set and \d+ flaky or quarantined tests? /;
+
+  const scenarios = [
+    {
+      name: 'regression after a long passing streak blocks',
+      history: { 'suite::t': 'P'.repeat(19) },
+      results: [fail('t')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::t': 'P'.repeat(19) + 'F' },
+    },
+    {
+      name: 'regression that keeps failing keeps blocking',
+      history: { 'suite::t': 'PPPPPPFFF' },
+      results: [fail('t')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'a test that has always failed blocks, whatever its failure looks like',
+      history: { 'suite::t': 'FFFFFF' },
+      results: [error('t', 'a message never seen before 0x1234')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'fixed test: passing after a failing streak is neither flaky nor quarantined',
+      history: { 'suite::t': 'FFFF' },
+      results: [pass('t')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::t': 'FFFFP' },
+    },
+    {
+      name: 'regression followed by its fix is not quarantined on the fixing run',
+      history: { 'suite::t': 'PPPFF' },
+      results: [pass('t')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'first failure with an empty history blocks',
+      results: [pass('a'), fail('t')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::t': 'F', 'suite::a': 'P' },
+    },
+    {
+      name: 'quarantined failing test does not block',
+      history: { 'suite::t': 'FFFF' },
+      quarantine: ['suite::t'],
+      results: [pass('a'), fail('t')],
+      exit: 1,
+      fails: [],
+      outputs: { flaky: 1, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::t'],
+    },
+    {
+      name: 'a quarantined test does not excuse another failing test',
+      quarantine: ['suite::q'],
+      results: [fail('q'), fail('t')],
+      exit: 1,
+      fails: [/no evidence of flakiness: suite::t\.$/],
+      outputs: { flaky: 1, blocking: 1, quarantined: 1 },
+      quarantineIds: ['suite::q'],
+    },
+    {
+      name: 'deleted test: failures recorded for a test that no longer runs are ignored',
+      history: { 'suite::deleted': 'FFFF', 'suite::a': 'PPPP' },
+      results: [pass('a')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::deleted': 'FFFF' },
+    },
+    {
+      name: 'renamed test: the new id has no history, so its failure blocks',
+      history: { 'suite::old-name': 'PFPF' },
+      results: [fail('new-name')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'skipped test that was failing before does not block and keeps its record',
+      history: { 'suite::t': 'FFF', 'suite::a': 'PPP' },
+      results: [pass('a'), skipped('t')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::t': 'FFF', 'suite::a': 'PPPP' },
+    },
+    {
+      name: 'skipped test that never ran gets no history entry',
+      results: [pass('a'), skipped('t')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::t': null },
+    },
+    {
+      name: 'skipped quarantined test stays quarantined, untouched',
+      history: { 'suite::t': 'P'.repeat(WINDOW) },
+      quarantine: ['suite::t'],
+      results: [pass('a'), skipped('t')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::t'],
+    },
+    {
+      name: 'same-commit re-run: failing after passing on the same sha is flaky',
+      history: { 'suite::t': 'P' },
+      historySha: HEAD,
+      results: [fail('t')],
+      exit: 1,
+      fails: [],
+      outputs: { flaky: 1, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::t'],
+      reason: /^auto-detected flaky: passed and failed on the same commit \(abc123\)$/,
+    },
+    {
+      name: 'same-commit re-run: failing again on the same sha is not flaky',
+      history: { 'suite::t': 'F' },
+      historySha: HEAD,
+      results: [fail('t')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'same-commit re-run: passing after failing does not quarantine the passing test',
+      history: { 'suite::t': 'F' },
+      historySha: HEAD,
+      results: [pass('t')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'pass/fail flips at the threshold over enough runs are flaky and quarantined',
+      history: { 'suite::t': 'PFP' },
+      results: [fail('t')],
+      exit: 1,
+      fails: [],
+      outputs: { flaky: 1, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::t'],
+      reason: /^auto-detected flaky: 3 pass\/fail flips in the last 4 runs$/,
+    },
+    {
+      name: 'one flip over enough runs is below the default quarantine-threshold',
+      history: { 'suite::t': 'PP' },
+      results: [fail('t')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'quarantine-threshold raises the number of flips needed',
+      inputs: { 'quarantine-threshold': '4' },
+      history: { 'suite::t': 'PFP' },
+      results: [fail('t')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'min-runs: enough flips over too few recorded runs is not evidence',
+      inputs: { 'min-runs': '5' },
+      history: { 'suite::t': 'PFP' },
+      results: [fail('t')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'min-runs: the same flips count once that many runs are recorded',
+      inputs: { 'min-runs': '5' },
+      history: { 'suite::t': 'PPFP' },
+      results: [fail('t')],
+      exit: 1,
+      fails: [],
+      outputs: { flaky: 1, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::t'],
+    },
+    {
+      name: 'duplicate id in one run, pass and fail: counted once, as failing, and not flaky',
+      results: [pass('dup'), fail('dup'), pass('a')],
+      exit: 1,
+      fails: [/no evidence of flakiness: suite::dup\.$/],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::dup': 'F' },
+      warns: /1 test id appear\(s\) more than once in the results/,
+    },
+    {
+      name: 'more than five duplicated ids: the warning lists five and marks the cut',
+      results: ['d1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7'].flatMap((name) => [
+        pass(name),
+        pass(name),
+      ]),
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      warns:
+        /^7 test ids appear\(s\) more than once in the results; .*: suite::d1, suite::d2, suite::d3, suite::d4, suite::d5, \.\.\.\.$/,
+    },
+    {
+      name: 'six duplicated ids: the warning lists five and marks the cut',
+      results: ['d1', 'd2', 'd3', 'd4', 'd5', 'd6'].flatMap((name) => [pass(name), pass(name)]),
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      warns:
+        /^6 test ids appear\(s\) more than once in the results; .*: suite::d1, suite::d2, suite::d3, suite::d4, suite::d5, \.\.\.\.$/,
+    },
+    {
+      name: 'five duplicated ids: the warning lists all of them, without a cut',
+      results: ['d1', 'd2', 'd3', 'd4', 'd5'].flatMap((name) => [pass(name), pass(name)]),
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      warns:
+        /^5 test ids appear\(s\) more than once in the results; .*: suite::d1, suite::d2, suite::d3, suite::d4, suite::d5\.$/,
+    },
+    {
+      name: 'duplicate id in one run, failing twice: one blocking failure, one history entry',
+      results: [fail('dup'), error('dup')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::dup': 'F' },
+    },
+    {
+      name: 'duplicate id in one run, all passing: one pass',
+      results: [pass('dup'), pass('dup')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      recorded: { 'suite::dup': 'P' },
+    },
+    {
+      name: 'fail-on-flaky on a green run passes, whatever the history and quarantine hold',
+      inputs: { 'fail-on-flaky': 'true' },
+      history: { 'suite::t': 'PFPF', 'suite::q': 'FPFP' },
+      quarantine: ['suite::q'],
+      results: [pass('t'), pass('q')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::q'],
+    },
+    {
+      name: 'fail-on-flaky fails on a flaky failure in this run',
+      inputs: { 'fail-on-flaky': 'true' },
+      history: { 'suite::t': 'PFP' },
+      results: [fail('t')],
+      exit: 1,
+      fails: [FAIL_ON_FLAKY],
+      outputs: { flaky: 1, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::t'],
+    },
+    {
+      name: 'fail-on-flaky fails on a quarantined failure in this run',
+      inputs: { 'fail-on-flaky': 'true' },
+      quarantine: ['suite::q'],
+      results: [fail('q')],
+      exit: 1,
+      fails: [FAIL_ON_FLAKY],
+      outputs: { flaky: 1, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::q'],
+    },
+    {
+      name: 'fail-on-flaky reports blocking and flaky failures separately',
+      inputs: { 'fail-on-flaky': 'true' },
+      history: { 'suite::t': 'PFP' },
+      results: [fail('t'), fail('broken')],
+      exit: 1,
+      fails: [BLOCKED, FAIL_ON_FLAKY],
+      outputs: { flaky: 1, blocking: 1, quarantined: 1 },
+      quarantineIds: ['suite::t'],
+    },
+    {
+      name: 'update-quarantine false: a flaky failure is excused but nothing is written',
+      inputs: { 'update-quarantine': 'false' },
+      history: { 'suite::t': 'PFP' },
+      results: [fail('t')],
+      exit: 1,
+      fails: [],
+      outputs: { flaky: 1, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      reportHas: 'not added (`update-quarantine` is off)',
+    },
+    {
+      name: 'update-quarantine false: an existing quarantine still applies and is not rewritten',
+      inputs: { 'update-quarantine': 'false' },
+      history: { 'suite::q': 'P'.repeat(WINDOW), 'suite::t': 'PFP' },
+      quarantine: ['suite::q', 'suite::gone'],
+      results: [pass('q'), fail('t')],
+      exit: 1,
+      fails: [],
+      outputs: { flaky: 1, blocking: 0, quarantined: 2 },
+      quarantineIds: ['suite::gone', 'suite::q'],
+    },
+    {
+      name: 'automatic release: a quarantined test whose whole window passes is released',
+      history: { 'suite::q': 'P'.repeat(WINDOW - 1) },
+      quarantine: ['suite::q'],
+      results: [pass('q')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: [],
+      reportHas: '### Released from quarantine',
+    },
+    {
+      name: 'no release while a failure is still inside the window',
+      history: { 'suite::q': 'F' + 'P'.repeat(WINDOW - 2) },
+      quarantine: ['suite::q'],
+      results: [pass('q')],
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::q'],
+    },
+    {
+      name: 'a released test that fails again blocks like any other test',
+      history: { 'suite::q': 'P'.repeat(WINDOW) },
+      results: [fail('q')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+    {
+      name: 'flips that are still inside the window of 20 runs count',
+      history: { 'suite::t': 'PFPF' + 'P'.repeat(WINDOW - 4) },
+      results: [fail('t')],
+      exit: 1,
+      fails: [],
+      outputs: { flaky: 1, blocking: 0, quarantined: 1 },
+      quarantineIds: ['suite::t'],
+    },
+    {
+      name: 'old outcomes age out: a failure after a full window of passes blocks',
+      history: { 'suite::t': 'PFPF' + 'P'.repeat(WINDOW) },
+      results: [fail('t')],
+      exit: 1,
+      fails: [BLOCKED],
+      outputs: { flaky: 0, blocking: 1, quarantined: 0 },
+      quarantineIds: null,
+    },
+  ];
+
+  test.each(scenarios)('$name', async (scenario) => {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({
+      inputs: scenario.inputs,
+      env: { GITHUB_STEP_SUMMARY: summary },
+      command: () => {
+        writeResults(t.paths.result, scenario.results);
+        return scenario.exit;
+      },
+    });
+    if (scenario.history) {
+      writeHistory(t.paths.history, scenario.history, { sha: scenario.historySha });
+    }
+    if (scenario.quarantine) {
+      saveQuarantine(t.paths.quarantine, {
+        version: 1,
+        quarantined: Object.fromEntries(
+          scenario.quarantine.map((id) => [id, { reason: 'manual' }])
+        ),
+      });
+    }
+    const quarantineBefore = scenario.quarantine
+      ? fs.readFileSync(t.paths.quarantine, 'utf8')
+      : null;
+
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(scenario.fails.length);
+    scenario.fails.forEach((pattern, i) => expect(t.core.calls.failed[i]).toMatch(pattern));
+
+    expect(t.core.calls.outputs).toEqual({
+      'exit-code': scenario.exit,
+      'flaky-count': scenario.outputs.flaky,
+      'deterministic-failures': scenario.outputs.blocking,
+      'quarantined-count': scenario.outputs.quarantined,
+    });
+
+    // The quarantine file holds exactly what quarantined-count says.
+    if (scenario.quarantineIds === null) {
+      expect(fs.existsSync(t.paths.quarantine)).toBe(false);
+    } else {
+      const ids = Object.keys(readJson(t.paths.quarantine).quarantined).sort();
+      expect(ids).toEqual(scenario.quarantineIds);
+      expect(ids).toHaveLength(scenario.outputs.quarantined);
+    }
+    if (scenario.inputs && scenario.inputs['update-quarantine'] === 'false' && quarantineBefore) {
+      expect(fs.readFileSync(t.paths.quarantine, 'utf8')).toBe(quarantineBefore);
+    }
+    if (scenario.reason) {
+      const [id] = scenario.quarantineIds;
+      expect(readJson(t.paths.quarantine).quarantined[id].reason).toMatch(scenario.reason);
+    }
+
+    for (const [id, pattern] of Object.entries(scenario.recorded || {})) {
+      expect(recorded(t.paths.history, id)).toBe(pattern);
+    }
+    if (scenario.warns) expect(t.core.calls.warnings.join('\n')).toMatch(scenario.warns);
+
+    // The report shows the same numbers as the outputs.
+    const report = t.core.calls.state.report;
+    expectReportEmitted(t, summary);
+    expect(report).toContain(
+      `| Failed, blocking (\`deterministic-failures\`) | ${scenario.outputs.blocking} |`
+    );
+    expect(report).toContain(
+      `| Failed, flaky or quarantined (\`flaky-count\`) | ${scenario.outputs.flaky} |`
+    );
+    expect(report).toContain(
+      `| Quarantined in total (\`quarantined-count\`) | ${scenario.outputs.quarantined} |`
+    );
+    if (scenario.reportHas) expect(report).toContain(scenario.reportHas);
+  });
+
+  test('a broken test blocks on every run, with varying messages and alternating failure and error', async () => {
+    const runs = [
+      fail('t', 'expected 1 to equal 2'),
+      error('t', 'TypeError: x is undefined at 0x7fff1234'),
+      fail('t', 'timeout after 500ms'),
+      error('t', 'timeout after 731ms at 2026-12-22T10:30:00Z'),
+      fail('t', ''),
+      error('t', 'connection reset by peer (attempt 6)'),
+    ];
+    for (const [i, result] of runs.entries()) {
+      const t = nextRun({
+        command: () => {
+          writeResults(t.paths.result, [pass('a'), result]);
+          return 1;
+        },
+      });
+      t.github.context.sha = `commit${i}`;
+      await t.go();
+
+      expect(t.core.calls.failed).toEqual([
+        'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::t.',
+      ]);
+      expect(t.core.calls.outputs).toMatchObject({ 'flaky-count': 0, 'deterministic-failures': 1 });
+      expect(fs.existsSync(t.paths.quarantine)).toBe(false);
+    }
+    const t = setup();
+    expect(recorded(t.paths.history, 'suite::t')).toBe('FFFFFF');
+  });
+
+  test('a regression is reported on the run it appears in and on every run until it is fixed', async () => {
+    // 6 green runs, 3 red runs, then the fix: only the red runs fail the gate,
+    // and the test is never quarantined.
+    const sequence = 'PPPPPPFFFP';
+    const gateFailed = [];
+    for (const [i, c] of [...sequence].entries()) {
+      const t = nextRun({
+        command: () => {
+          writeResults(t.paths.result, [c === 'P' ? pass('t') : fail('t')]);
+          return c === 'P' ? 0 : 1;
+        },
+      });
+      t.github.context.sha = `commit${i}`;
+      await t.go();
+      gateFailed.push(t.core.calls.failed.length > 0 ? 'F' : 'P');
+      expect(t.core.calls.outputs['flaky-count']).toBe(0);
+      expect(t.core.calls.outputs['quarantined-count']).toBe(0);
+    }
+    expect(gateFailed.join('')).toBe(sequence);
+  });
+
+  test('a flaky test is quarantined, keeps passing the gate, and is released after a full passing window', async () => {
+    const step = async (outcome, sha) => {
+      const t = nextRun({
+        command: () => {
+          writeResults(t.paths.result, [outcome === 'P' ? pass('t') : fail('t')]);
+          return outcome === 'P' ? 0 : 1;
+        },
+      });
+      t.github.context.sha = sha;
+      await t.go();
+      return t;
+    };
+
+    // Green, then a failure and a pass on the same commit: the first failure
+    // blocks (nothing is known yet), the re-run passes.
+    expect((await step('P', 'c1')).core.calls.failed).toEqual([]);
+    expect((await step('F', 'c2')).core.calls.failed).toHaveLength(1);
+    expect((await step('P', 'c2')).core.calls.failed).toEqual([]);
+
+    // The next failure has evidence behind it: not blocking, and quarantined.
+    let t = await step('F', 'c3');
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.outputs).toMatchObject({ 'flaky-count': 1, 'quarantined-count': 1 });
+    expect(Object.keys(readJson(t.paths.quarantine).quarantined)).toEqual(['suite::t']);
+
+    // While quarantined it can fail without blocking.
+    t = await step('F', 'c4');
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.outputs).toMatchObject({ 'flaky-count': 1, 'quarantined-count': 1 });
+
+    // 19 passing runs: a failure is still in the window, so it stays.
+    for (let i = 0; i < WINDOW - 1; i += 1) t = await step('P', `p${i}`);
+    expect(t.core.calls.outputs['quarantined-count']).toBe(1);
+
+    // The 20th passing run fills the window with passes: released.
+    t = await step('P', 'p-last');
+    expect(t.core.calls.outputs['quarantined-count']).toBe(0);
+    expect(readJson(t.paths.quarantine).quarantined).toEqual({});
+    expect(t.core.calls.info.join('\n')).toMatch(/Released 1 test from quarantine/);
+
+    // Back under the gate: the next failure blocks again.
+    t = await step('F', 'after');
+    expect(t.core.calls.failed).toEqual([
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::t.',
+    ]);
+  });
+
+  test('a quarantined test that is deleted is dropped after 50 runs without it', async () => {
+    const first = setup();
+    saveQuarantine(first.paths.quarantine, {
+      version: 1,
+      quarantined: { 'suite::deleted': { reason: 'manual', missedRuns: 48 } },
+    });
+    const step = async () => {
+      const t = nextRun({
+        command: () => {
+          writeResults(t.paths.result, [pass('a')]);
+          return 0;
+        },
+      });
+      await t.go();
+      return t;
+    };
+
+    let t = await step();
+    expect(t.core.calls.outputs['quarantined-count']).toBe(1);
+    expect(readJson(t.paths.quarantine).quarantined['suite::deleted'].missedRuns).toBe(49);
+    expect(t.core.calls.info.join('\n')).not.toMatch(/Dropped \d+ test/);
+
+    t = await step();
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.outputs['quarantined-count']).toBe(0);
+    expect(readJson(t.paths.quarantine).quarantined).toEqual({});
+    expect(t.core.calls.state.report).toContain('### Dropped from quarantine');
+    expect(t.core.calls.info).toContain(
+      'Dropped 1 test that no longer run(s) from quarantine: suite::deleted.'
+    );
+  });
+
+  test('a history file in the old format is discarded: nothing in it excuses a failure', async () => {
+    const t = nextRun({
+      command: () => {
+        writeResults(t.paths.result, [fail('t')]);
+        return 1;
+      },
+    });
+    // Version 1 kept lifetime counters; this one would have called the test flaky.
     fs.writeFileSync(
       t.paths.history,
       JSON.stringify({
         version: 1,
-        commits: {},
+        commits: { old: '2026-01-01T00:00:00.000Z' },
         tests: {
-          'suite::shaky': {
-            runs: 1,
-            passes: 1,
-            failures: 0,
+          'suite::t': {
+            runs: 40,
+            passes: 20,
+            failures: 20,
             lastOutcome: 'pass',
-            failureMessages: {},
+            failureMessages: { boom: 20 },
           },
         },
       })
@@ -767,8 +1464,423 @@ describe('non-zero exit explained by failing tests', () => {
     await t.go();
 
     expect(t.core.calls.failed).toEqual([
-      'Gate failed: 0 deterministic failure(s), 1 flaky test(s).',
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::t.',
     ]);
+    expect(t.core.calls.warnings.join('\n')).toMatch(
+      /has format version 1, not 2; its contents cannot be converted, so the history starts empty/
+    );
+    // The file is rewritten in the current format with just this run.
+    expect(readJson(t.paths.history)).toEqual({
+      version: 2,
+      runs: 1,
+      tests: { 'suite::t': { lastRun: 1, outcomes: [{ sha: 'abc123', outcome: 'fail' }] } },
+    });
+  });
+
+  test.each([
+    ['not JSON', '{ "version": 2, '],
+    ['an array', '[]'],
+  ])(
+    'a history file that is %s is replaced, with a warning, and excuses nothing',
+    async (_n, text) => {
+      const t = nextRun({
+        command: () => {
+          writeResults(t.paths.result, [fail('t')]);
+          return 1;
+        },
+      });
+      fs.writeFileSync(t.paths.history, text);
+      await t.go();
+
+      expect(t.core.calls.failed).toHaveLength(1);
+      expect(t.core.calls.warnings.join('\n')).toMatch(
+        /History file .* (starting with an|starts) empty/
+      );
+      expect(readJson(t.paths.history).version).toBe(2);
+    }
+  );
+
+  test('a quarantine file that cannot be used quarantines nothing', async () => {
+    const t = nextRun({
+      command: () => {
+        writeResults(t.paths.result, [fail('t')]);
+        return 1;
+      },
+    });
+    fs.writeFileSync(t.paths.quarantine, '{"quarantined":["suite::t"]}');
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.warnings.join('\n')).toMatch(/no test is treated as quarantined/);
+    expect(t.core.calls.outputs['quarantined-count']).toBe(0);
+    expect(fs.readFileSync(t.paths.quarantine, 'utf8')).toBe('{"quarantined":["suite::t"]}');
+  });
+
+  describe('a quarantine file that cannot be used is never written to', () => {
+    const UNUSABLE = [
+      [
+        'a hand edit that left a trailing comma',
+        '{"version":1,"quarantined":{"suite::manual":{"reason":"hand written"},}}',
+        /is not valid JSON/,
+      ],
+      [
+        'a misspelt "quarantined" key',
+        '{"version":1,"quarantine":{"suite::manual":{}}}',
+        /does not have a "quarantined" object/,
+      ],
+      ['ids at the top level', '{"suite::manual":{}}', /does not have a "quarantined" object/],
+      [
+        'a list of ids',
+        '{"quarantined":["suite::manual"]}',
+        /does not have a "quarantined" object/,
+      ],
+      ['a file holding only null', 'null', /does not have a "quarantined" object/],
+    ];
+
+    test.each(UNUSABLE)(
+      '%s: a flaky failure is excused by its history but not added',
+      async (_name, contents, notice) => {
+        const t = nextRun({
+          command: () => {
+            // "manual" is in the broken file: it is not quarantined, so it blocks.
+            writeResults(t.paths.result, [fail('t'), fail('manual')]);
+            return 1;
+          },
+        });
+        fs.writeFileSync(t.paths.quarantine, contents);
+        writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+        await t.go();
+
+        expect(fs.readFileSync(t.paths.quarantine, 'utf8')).toBe(contents);
+        expect(t.core.calls.warnings).toHaveLength(1);
+        expect(t.core.calls.warnings[0]).toMatch(notice);
+        expect(t.core.calls.warnings[0]).toMatch(
+          /no test is treated as quarantined\. The file is left as it is: this run writes nothing to it\./
+        );
+        expect(t.core.calls.failed).toEqual([
+          'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::manual.',
+        ]);
+        expect(t.core.calls.outputs).toMatchObject({
+          'flaky-count': 1,
+          'deterministic-failures': 1,
+          'quarantined-count': 0,
+        });
+        expect(t.core.calls.info.join('\n')).not.toMatch(/Quarantined \d+ flaky/);
+        const report = t.core.calls.state.report;
+        expect(report).toContain(
+          '| `suite::t` | 3 pass/fail flips in the last 4 runs | not added (the quarantine file could not be used and was left as it is) |'
+        );
+        expect(report).not.toContain('added in this run');
+        expect(report).toContain('| Added to quarantine in this run | 0 |');
+        expect(report).toContain('| Quarantined in total (`quarantined-count`) | 0 |');
+        // The history does not depend on the quarantine file.
+        expect(recorded(t.paths.history, 'suite::t')).toBe('PFPF');
+      }
+    );
+
+    test('a quarantine path that cannot be read is not replaced either', async () => {
+      const t = nextRun({
+        inputs: { 'quarantine-file': path.join(tmp, 'quarantine-dir') },
+        command: () => {
+          writeResults(t.paths.result, [fail('t')]);
+          return 1;
+        },
+      });
+      // A directory where the file should be: reading fails, and so would writing.
+      fs.mkdirSync(path.join(tmp, 'quarantine-dir'));
+      writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+      await t.go();
+
+      // Nothing was attempted, so there is no write error either.
+      expect(t.core.calls.failed).toEqual([]);
+      expect(t.core.calls.warnings.join('\n')).toMatch(/could not be read/);
+      expect(t.core.calls.outputs).toMatchObject({ 'flaky-count': 1, 'quarantined-count': 0 });
+      expect(fs.readdirSync(path.join(tmp, 'quarantine-dir'))).toEqual([]);
+    });
+
+    test('once the file is corrected the flaky test is added on the next failure', async () => {
+      const step = async (contents) => {
+        const t = nextRun({
+          command: () => {
+            writeResults(t.paths.result, [fail('t')]);
+            return 1;
+          },
+        });
+        fs.writeFileSync(t.paths.quarantine, contents);
+        await t.go();
+        return t;
+      };
+      writeHistory(setup().paths.history, { 'suite::t': 'PFP' });
+
+      let t = await step('{"quarantined":{"suite::manual":{},}}');
+      expect(t.core.calls.outputs['quarantined-count']).toBe(0);
+
+      t = await step('{"quarantined":{"suite::manual":{}}}');
+      expect(t.core.calls.warnings).toEqual([]);
+      expect(Object.keys(readJson(t.paths.quarantine).quarantined).sort()).toEqual([
+        'suite::manual',
+        'suite::t',
+      ]);
+      expect(t.core.calls.outputs['quarantined-count']).toBe(2);
+    });
+  });
+
+  describe('commit recorded for a run', () => {
+    // Pass, then fail, with the same run SHA both times.
+    const passThenFail = async (context) => {
+      const runs = [];
+      for (const outcome of ['P', 'F']) {
+        const t = nextRun({
+          command: () => {
+            writeResults(t.paths.result, [outcome === 'P' ? pass('t') : fail('t')]);
+            return outcome === 'P' ? 0 : 1;
+          },
+        });
+        Object.assign(t.github.context, context);
+        await t.go();
+        runs.push(t);
+      }
+      return runs[1];
+    };
+
+    test.each(['push', 'pull_request', 'merge_group', 'workflow_dispatch', 'schedule'])(
+      'on "%s" the run SHA is the tested commit: a re-run with another outcome is flaky',
+      async (eventName) => {
+        const t = await passThenFail({ sha: 'aaaa', eventName });
+
+        expect(t.core.calls.failed).toEqual([]);
+        expect(t.core.calls.outputs).toMatchObject({
+          'flaky-count': 1,
+          'deterministic-failures': 0,
+          'quarantined-count': 1,
+        });
+        expect(readJson(t.paths.history).tests['suite::t'].outcomes).toEqual([
+          { sha: 'aaaa', outcome: 'pass' },
+          { sha: 'aaaa', outcome: 'fail' },
+        ]);
+      }
+    );
+
+    test.each([
+      'pull_request_target',
+      'workflow_run',
+      'issue_comment',
+      'pull_request_review',
+      'repository_dispatch',
+      'some_future_event',
+      undefined,
+    ])(
+      'on "%s" the run SHA is not the tested commit: a pass and a failure under it are not evidence',
+      async (eventName) => {
+        // Two pull requests served by one default-branch SHA: the first passes,
+        // the second breaks the test. That is a regression, not a flaky test.
+        const t = await passThenFail({
+          sha: 'aaaa',
+          eventName,
+          payload: { pull_request: { head: { sha: 'bbbb' } } },
+        });
+
+        expect(t.core.calls.failed).toEqual([
+          'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::t.',
+        ]);
+        expect(t.core.calls.outputs).toMatchObject({
+          'flaky-count': 0,
+          'deterministic-failures': 1,
+          'quarantined-count': 0,
+        });
+        expect(fs.existsSync(t.paths.quarantine)).toBe(false);
+        expect(readJson(t.paths.history).tests['suite::t'].outcomes).toEqual([
+          { sha: null, outcome: 'pass' },
+          { sha: null, outcome: 'fail' },
+        ]);
+        expect(t.core.calls.info.join('\n')).toMatch(
+          /does not identify the code under test: its outcomes are recorded without a commit/
+        );
+      }
+    );
+
+    test('flips still count on such an event', async () => {
+      const t = nextRun({
+        command: () => {
+          writeResults(t.paths.result, [fail('t')]);
+          return 1;
+        },
+      });
+      t.github.context.eventName = 'pull_request_target';
+      writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+      await t.go();
+
+      expect(t.core.calls.failed).toEqual([]);
+      expect(t.core.calls.outputs['flaky-count']).toBe(1);
+    });
+  });
+
+  test('without a known commit, runs are never matched as the same commit', async () => {
+    const step = async (outcome) => {
+      const t = nextRun({
+        command: () => {
+          writeResults(t.paths.result, [outcome === 'P' ? pass('t') : fail('t')]);
+          return outcome === 'P' ? 0 : 1;
+        },
+      });
+      t.github.context.sha = '';
+      await t.go();
+      return t;
+    };
+    await step('P');
+    const t = await step('F');
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(readJson(t.paths.history).tests['suite::t'].outcomes).toEqual([
+      { sha: null, outcome: 'pass' },
+      { sha: null, outcome: 'fail' },
+    ]);
+    // The event is "push": its SHA would name the tested code, there just is
+    // none. The note about events whose SHA does not is not for this run.
+    expect(t.core.calls.info.join('\n')).not.toMatch(/does not identify the code under test/);
+  });
+
+  test('a test added to the quarantine is stamped with the time the command started, from the injected clock', async () => {
+    const STARTED_AT = Date.UTC(2026, 0, 15, 12, 0, 0);
+    const t = nextRun({
+      now: () => STARTED_AT,
+      command: () => {
+        writeResults(t.paths.result, [fail('t')]);
+        return 1;
+      },
+    });
+    writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(readJson(t.paths.quarantine).quarantined['suite::t'].addedAt).toBe(
+      new Date(STARTED_AT).toISOString()
+    );
+  });
+
+  test('a failed quarantine write fails the step and reports nothing as quarantined', async () => {
+    const t = nextRun({
+      inputs: { 'quarantine-file': path.join(tmp, 'blocker', 'quarantine.json') },
+      command: () => {
+        writeResults(t.paths.result, [fail('t')]);
+        return 1;
+      },
+    });
+    // A file where the directory should be makes the write fail.
+    fs.writeFileSync(path.join(tmp, 'blocker'), 'x');
+    writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Could not write quarantine file /);
+    expect(t.core.calls.outputs).toMatchObject({ 'flaky-count': 1, 'quarantined-count': 0 });
+    expect(t.core.calls.state.report).toContain('not added (the quarantine file was not written)');
+    expect(t.core.calls.state.report).toContain('| Added to quarantine in this run | 0 |');
+    // The history write is independent of the quarantine write.
+    expect(recorded(t.paths.history, 'suite::t')).toBe('PFPF');
+  });
+});
+
+describe('min-runs and quarantine-threshold inputs', () => {
+  test.each([
+    ['min-runs', '0'],
+    ['min-runs', '-1'],
+    ['min-runs', '2.5'],
+    ['min-runs', 'three'],
+    ['quarantine-threshold', '0'],
+    ['quarantine-threshold', '-2'],
+    ['quarantine-threshold', '1e2'],
+    ['quarantine-threshold', 'NaN'],
+  ])('%s "%s" is rejected before the command runs', async (name, value) => {
+    const t = setup({ inputs: { [name]: value } });
+    saveQuarantine(t.paths.quarantine, ONE_QUARANTINED);
+    await t.go();
+
+    expect(t.spawn.calls).toHaveLength(0);
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(`"${name}"`);
+    expect(t.core.calls.failed[0]).toContain(`"${value}"`);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['quarantined-count']).toBe(1);
+  });
+
+  test('empty values fall back to the defaults (3 runs, 2 flips)', async () => {
+    const t = setup({
+      inputs: { 'min-runs': '', 'quarantine-threshold': '  ' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 't', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    writeHistory(t.paths.history, { 'suite::t': 'FP' });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.outputs['flaky-count']).toBe(1);
+  });
+
+  test('a min-runs larger than the history window is called out', async () => {
+    const t = setup({
+      inputs: { 'min-runs': '21' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.warnings.join('\n')).toMatch(/min-runs is 21, but only the last 20 runs/);
+  });
+
+  test('a quarantine-threshold no window can reach is called out', async () => {
+    const t = setup({
+      inputs: { 'quarantine-threshold': '20' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.warnings).toEqual([
+      'quarantine-threshold is 20, but only the last 20 runs of a test are kept, which hold at most ' +
+        '19 pass/fail flips: no test can be classed as flaky by its pass/fail flips. Use a value of ' +
+        'at most 19.',
+    ]);
+  });
+
+  test('both limits are called out when both are exceeded', async () => {
+    const t = setup({
+      inputs: { 'min-runs': '21', 'quarantine-threshold': '25' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.warnings).toHaveLength(2);
+    expect(t.core.calls.warnings[0]).toMatch(/^min-runs is 21, /);
+    expect(t.core.calls.warnings[1]).toMatch(/^quarantine-threshold is 25, /);
+  });
+
+  test('the largest values the window can satisfy are accepted without a warning and still work', async () => {
+    const t = setup({
+      inputs: { 'min-runs': '20', 'quarantine-threshold': '19' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 't', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    // 19 alternating outcomes ending in a pass; this run's failure is the 19th flip.
+    writeHistory(t.paths.history, { 'suite::t': 'PF'.repeat(9) + 'P' });
+    await t.go();
+
+    expect(t.core.calls.warnings).toEqual([]);
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.outputs['flaky-count']).toBe(1);
   });
 });
 
@@ -1007,7 +2119,7 @@ describe('stale result file', () => {
       expect(fs.statSync(t.paths.result).size).toBe(sizeBefore);
       expect(t.core.calls.failed).toEqual([]);
       expect(Object.keys(readJson(t.paths.history).tests).sort()).toEqual(['suite::a', 'suite::b']);
-      expect(readJson(t.paths.history).tests['suite::a'].runs).toBe(1);
+      expect(recorded(t.paths.history, 'suite::a')).toBe('P');
     });
 
     test('a rewrite of a different size with the same modification time is accepted', async () => {
@@ -1727,19 +2839,8 @@ describe('github-token', () => {
 });
 
 describe('errors after the results are parsed', () => {
-  const flakyHistory = {
-    version: 1,
-    commits: {},
-    tests: {
-      'suite::shaky': {
-        runs: 3,
-        passes: 2,
-        failures: 1,
-        lastOutcome: 'pass',
-        failureMessages: { boom: 1 },
-      },
-    },
-  };
+  // Two flips over three runs: one more failure is a flaky failure.
+  const FLAKY_HISTORY = { 'suite::shaky': 'PFP' };
 
   function flakyRun(overrides = {}) {
     const t = setup({
@@ -1755,7 +2856,7 @@ describe('errors after the results are parsed', () => {
   test('a new flaky test is written to the quarantine file, creating its directory', async () => {
     const quarantineFile = path.join(tmp, 'state', 'nested', 'quarantine.json');
     const t = flakyRun({ inputs: { 'quarantine-file': quarantineFile } });
-    fs.writeFileSync(t.paths.history, JSON.stringify(flakyHistory));
+    writeHistory(t.paths.history, FLAKY_HISTORY);
     await t.go();
 
     expect(t.core.calls.failed).toEqual([]);
@@ -1767,7 +2868,7 @@ describe('errors after the results are parsed', () => {
     const blocker = path.join(tmp, 'blocker');
     fs.writeFileSync(blocker, 'not a directory');
     const t = flakyRun({ inputs: { 'quarantine-file': path.join(blocker, 'quarantine.json') } });
-    fs.writeFileSync(t.paths.history, JSON.stringify(flakyHistory));
+    writeHistory(t.paths.history, FLAKY_HISTORY);
     await t.go();
 
     expect(t.core.calls.failed).toHaveLength(1);
@@ -1779,12 +2880,12 @@ describe('errors after the results are parsed', () => {
       'quarantined-count': 0,
     });
     expectAllOutputsSet(t.core);
-    expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
+    expect(recorded(t.paths.history, 'suite::shaky')).toBe('PFPF');
   });
 
   test('a failed quarantine write reports the entries the quarantine file still holds', async () => {
     const t = flakyRun();
-    fs.writeFileSync(t.paths.history, JSON.stringify(flakyHistory));
+    writeHistory(t.paths.history, FLAKY_HISTORY);
     const existing = {
       version: 1,
       quarantined: { 'suite::known': { reason: 'manual', addedAt: '2026-01-01T00:00:00.000Z' } },
@@ -1818,7 +2919,7 @@ describe('errors after the results are parsed', () => {
     });
     expectAllOutputsSet(t.core);
     expect(readJson(t.paths.quarantine)).toEqual(existing);
-    expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
+    expect(recorded(t.paths.history, 'suite::shaky')).toBe('PFPF');
   });
 
   test('update-quarantine: false leaves the quarantine alone, even when its file is not writable', async () => {
@@ -1830,7 +2931,7 @@ describe('errors after the results are parsed', () => {
         'quarantine-file': path.join(blocker, 'quarantine.json'),
       },
     });
-    fs.writeFileSync(t.paths.history, JSON.stringify(flakyHistory));
+    writeHistory(t.paths.history, FLAKY_HISTORY);
     await t.go();
 
     expect(t.core.calls.failed).toEqual([]);
@@ -1841,7 +2942,7 @@ describe('errors after the results are parsed', () => {
       'quarantined-count': 0,
     });
     expect(fs.readFileSync(blocker, 'utf8')).toBe('not a directory');
-    expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
+    expect(recorded(t.paths.history, 'suite::shaky')).toBe('PFPF');
   });
 
   test('a history file that cannot be written fails the step and keeps outputs', async () => {
@@ -1920,130 +3021,141 @@ describe('errors after the results are parsed', () => {
 });
 
 describe('decideGate', () => {
-  const none = { flaky: [], deterministicFailures: [] };
-  const quarantine = { quarantined: {} };
-
-  test('reports both a deterministic failure and an unexplained exit', () => {
-    const { reasons } = decideGate({
-      exitCode: 2,
-      tests: [{ id: 'a', outcome: 'pass' }],
-      detection: { flaky: [], deterministicFailures: [{ testId: 'old' }] },
-      quarantine,
-      failOnFlaky: false,
-    });
-    expect(reasons).toHaveLength(2);
-    expect(reasons[0]).toMatch(/1 deterministic failure/);
-    expect(reasons[1]).toMatch(/exited 2 but none of the 1 parsed test/);
+  const none = { blocking: [], flaky: [], quarantined: [] };
+  const counts = (passed, failed = 0, skipped = 0) => ({
+    total: passed + failed + skipped,
+    passed,
+    failed,
+    skipped,
   });
-
-  test('failing results fail the gate whatever the exit code, including 0', () => {
-    const tests = [{ id: 'a', outcome: 'fail' }];
-
-    expect(
-      decideGate({
-        exitCode: 0,
-        tests,
-        detection: { flaky: [], deterministicFailures: [{ testId: 'a' }] },
-        quarantine,
-        failOnFlaky: false,
-      }).reasons
-    ).toEqual(['Gate failed: 1 deterministic failure(s), 0 flaky test(s).']);
-
-    const flaky = { flaky: [{ testId: 'a' }], deterministicFailures: [] };
-    expect(
-      decideGate({ exitCode: 0, tests, detection: flaky, quarantine, failOnFlaky: true }).reasons
-    ).toEqual(['Gate failed: 0 deterministic failure(s), 1 flaky test(s).']);
-    // Without fail-on-flaky the same flaky result does not fail the gate.
-    expect(
-      decideGate({ exitCode: 0, tests, detection: flaky, quarantine, failOnFlaky: false }).reasons
-    ).toEqual([]);
-  });
-
-  test('an errored test explains a non-zero exit', () => {
-    const { reasons, message } = decideGate({
+  const ids = (...names) => names.map((testId) => ({ testId, message: '' }));
+  const decide = (overrides) =>
+    decideGate({
       exitCode: 1,
-      tests: [{ id: 'a', outcome: 'error' }],
-      detection: none,
-      quarantine,
+      counts: counts(0, 1),
+      classification: none,
       failOnFlaky: false,
+      ...overrides,
+    });
+
+  test.each([
+    // name, arguments, number of reasons the gate fails for
+    ['green run', { exitCode: 0, counts: counts(3) }, 0],
+    ['green run with fail-on-flaky', { exitCode: 0, counts: counts(3), failOnFlaky: true }, 0],
+    ['blocking failure', { classification: { ...none, blocking: ids('a') } }, 1],
+    [
+      'blocking failure, exit 0',
+      { exitCode: 0, classification: { ...none, blocking: ids('a') } },
+      1,
+    ],
+    ['flaky failure', { classification: { ...none, flaky: ids('a') } }, 0],
+    ['quarantined failure', { classification: { ...none, quarantined: ids('a') } }, 0],
+    [
+      'flaky failure with fail-on-flaky',
+      { classification: { ...none, flaky: ids('a') }, failOnFlaky: true },
+      1,
+    ],
+    [
+      'quarantined failure with fail-on-flaky',
+      { classification: { ...none, quarantined: ids('a') }, failOnFlaky: true },
+      1,
+    ],
+    [
+      'flaky failure with fail-on-flaky, exit 0',
+      { exitCode: 0, classification: { ...none, flaky: ids('a') }, failOnFlaky: true },
+      1,
+    ],
+    [
+      'blocking and flaky failures',
+      { counts: counts(0, 2), classification: { ...none, blocking: ids('a'), flaky: ids('b') } },
+      1,
+    ],
+    [
+      'blocking and flaky failures with fail-on-flaky',
+      {
+        counts: counts(0, 2),
+        classification: { ...none, blocking: ids('a'), flaky: ids('b') },
+        failOnFlaky: true,
+      },
+      2,
+    ],
+    ['non-zero exit without a failing test', { exitCode: 2, counts: counts(1) }, 1],
+    ['non-zero exit with only skipped tests', { exitCode: 1, counts: counts(0, 0, 1) }, 1],
+    ['non-zero exit without any test', { exitCode: 1, counts: counts(0) }, 1],
+  ])('%s', (_name, overrides, reasonCount) => {
+    const { reasons, message } = decide(overrides);
+    expect(reasons).toHaveLength(reasonCount);
+    // A decision either fails with reasons or passes with a message, never both.
+    expect(message === '').toBe(reasonCount > 0);
+  });
+
+  test('a blocking failure is named', () => {
+    expect(decide({ classification: { ...none, blocking: ids('suite::a') } }).reasons).toEqual([
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::a.',
+    ]);
+  });
+
+  test('fail-on-flaky names the flaky and the quarantined tests that failed', () => {
+    const { reasons } = decide({
+      counts: counts(0, 2),
+      classification: { ...none, flaky: ids('f'), quarantined: ids('q') },
+      failOnFlaky: true,
+    });
+    expect(reasons).toEqual([
+      'Gate failed: fail-on-flaky is set and 2 flaky or quarantined tests failed in this run: f, q.',
+    ]);
+  });
+
+  test('an excused failure and a blocking one are not reported as all excused', () => {
+    const { reasons, message } = decide({
+      counts: counts(0, 2),
+      classification: { ...none, blocking: ids('new'), quarantined: ids('known') },
+    });
+    expect(reasons).toEqual([
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: new.',
+    ]);
+    expect(message).toBe('');
+  });
+
+  test('the pass message for excused failures says how each was excused', () => {
+    const { reasons, message } = decide({
+      exitCode: 3,
+      counts: counts(4, 3),
+      classification: { ...none, flaky: ids('a'), quarantined: ids('b', 'c') },
     });
     expect(reasons).toEqual([]);
-    expect(message).toMatch(/1 not yet classified as deterministic failures — gate passes\.$/);
-  });
-
-  test('one excused and one unclassified failure are counted separately, not reported as all excused', () => {
-    const tests = [
-      { id: 'known', outcome: 'fail' },
-      { id: 'new', outcome: 'fail' },
-    ];
-    const expected =
-      'Test command exited 1 with 2 failing test(s): 1 quarantined/flaky, 1 not yet classified ' +
-      'as deterministic failures — gate passes.';
-
-    const quarantined = decideGate({
-      exitCode: 1,
-      tests,
-      detection: none,
-      quarantine: { quarantined: { known: { reason: 'manual' } } },
-      failOnFlaky: false,
-    });
-    expect(quarantined.reasons).toEqual([]);
-    expect(quarantined.message).toBe(expected);
-    expect(quarantined.message).not.toMatch(/all .* are quarantined\/flaky/);
-
-    const flaky = decideGate({
-      exitCode: 1,
-      tests,
-      detection: { flaky: [{ testId: 'known' }], deterministicFailures: [] },
-      quarantine,
-      failOnFlaky: false,
-    });
-    expect(flaky.reasons).toEqual([]);
-    expect(flaky.message).toBe(expected);
-    expect(flaky.message).not.toMatch(/all .* are quarantined\/flaky/);
+    expect(message).toBe(
+      'Test command exited 3; 3 tests failed in this run and none blocks the gate ' +
+        '(1 flaky by history, 2 quarantined). Gate passes.'
+    );
   });
 
   test('a command killed by a signal is not described with an exit code', () => {
-    const killed = (overrides) =>
-      decideGate({
-        exitCode: NO_EXIT_CODE,
-        tests: [{ id: 'a', outcome: 'fail' }],
-        detection: none,
-        quarantine,
-        failOnFlaky: false,
-        ...overrides,
-      });
-
-    expect(killed({ tests: [] }).reasons).toEqual([
+    expect(decide({ exitCode: NO_EXIT_CODE, counts: counts(0) }).reasons).toEqual([
       'Gate failed: test command was terminated by a signal without an exit code but no test ' +
         'cases were parsed from the result file, so nothing in the results explains the failure. ' +
         'The command may have crashed, failed to build or been killed.',
     ]);
-    expect(killed({ quarantine: { quarantined: { a: { reason: 'manual' } } } }).message).toBe(
-      'Test command was terminated by a signal without an exit code but all 1 failing test(s) ' +
-        'are quarantined/flaky — gate passes.'
-    );
-    expect(killed().message).toBe(
-      'Test command was terminated by a signal without an exit code with 1 failing test(s): ' +
-        '0 quarantined/flaky, 1 not yet classified as deterministic failures — gate passes.'
+    expect(
+      decide({ exitCode: NO_EXIT_CODE, classification: { ...none, quarantined: ids('a') } }).message
+    ).toBe(
+      'Test command was terminated by a signal without an exit code; 1 test failed in this run ' +
+        'and none blocks the gate (0 flaky by history, 1 quarantined). Gate passes.'
     );
   });
 
-  test('skipped tests do not explain a non-zero exit', () => {
-    const { reasons } = decideGate({
-      exitCode: 1,
-      tests: [{ id: 'a', outcome: 'skipped' }],
-      detection: none,
-      quarantine,
-      failOnFlaky: false,
-    });
-    expect(reasons).toHaveLength(1);
+  test('an unexplained exit is reported next to a blocking failure only when no test failed', () => {
+    // A failing test explains the exit code, so there is one reason, not two.
+    expect(
+      decide({ exitCode: 2, classification: { ...none, blocking: ids('a') } }).reasons
+    ).toHaveLength(1);
+    expect(decide({ exitCode: 2, counts: counts(1) }).reasons[0]).toMatch(
+      /exited 2 but none of the 1 parsed test\(s\) failed or errored/
+    );
   });
 
   test('exit 0 with no parsed tests passes without claiming that tests passed', () => {
-    expect(
-      decideGate({ exitCode: 0, tests: [], detection: none, quarantine, failOnFlaky: true })
-    ).toEqual({
+    expect(decide({ exitCode: 0, counts: counts(0), failOnFlaky: true })).toEqual({
       reasons: [],
       message:
         'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.',
@@ -2051,21 +3163,16 @@ describe('decideGate', () => {
   });
 
   test.each([
-    [[{ id: 'a', outcome: 'pass' }], 'All 1 parsed test(s) passed. Gate passes.'],
+    [counts(1), 'All 1 parsed test(s) passed. Gate passes.'],
     [
-      [
-        { id: 'a', outcome: 'pass' },
-        { id: 'b', outcome: 'skipped' },
-      ],
+      counts(1, 0, 1),
       'No failing tests among 2 parsed test(s) (1 passed, 1 skipped). Gate passes.',
     ],
     [
-      [{ id: 'a', outcome: 'skipped' }],
+      counts(0, 0, 1),
       'No failing tests among 1 parsed test(s) (0 passed, 1 skipped). Gate passes.',
     ],
-  ])('the pass message for %j states only what was parsed', (tests, message) => {
-    expect(
-      decideGate({ exitCode: 0, tests, detection: none, quarantine, failOnFlaky: false })
-    ).toEqual({ reasons: [], message });
+  ])('the pass message for %j states only what was parsed', (parsed, message) => {
+    expect(decide({ exitCode: 0, counts: parsed })).toEqual({ reasons: [], message });
   });
 });
