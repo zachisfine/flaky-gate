@@ -65,6 +65,53 @@ describe('mergeOutcomes', () => {
     expect([...outcomes.keys()]).toEqual(['a::dup', 'a::other']);
   });
 
+  describe('tests the reporter re-ran until they passed', () => {
+    const flaky = (id) => ({ id, outcome: 'pass', message: '', failureType: '', flaky: true });
+
+    test('a passing test marked flaky keeps the mark', () => {
+      const { outcomes } = mergeOutcomes([flaky('a::t'), t('a::other', 'pass')]);
+      expect(outcomes.get('a::t')).toEqual({ outcome: 'pass', message: '', flaky: true });
+      expect(outcomes.get('a::other')).toEqual({ outcome: 'pass', message: '' });
+    });
+
+    test('the mark survives merging with plain passes and skips, in any order', () => {
+      expect(mergeOutcomes([t('a::t', 'pass'), flaky('a::t')]).outcomes.get('a::t').flaky).toBe(
+        true
+      );
+      expect(mergeOutcomes([flaky('a::t'), t('a::t', 'pass')]).outcomes.get('a::t').flaky).toBe(
+        true
+      );
+      expect(mergeOutcomes([t('a::t', 'skipped'), flaky('a::t')]).outcomes.get('a::t')).toEqual({
+        outcome: 'pass',
+        message: '',
+        flaky: true,
+      });
+    });
+
+    test('a failing entry under the same id decides: the test failed', () => {
+      for (const tests of [
+        [flaky('a::t'), t('a::t', 'fail', 'broken')],
+        [t('a::t', 'fail', 'broken'), flaky('a::t')],
+      ]) {
+        expect(mergeOutcomes(tests).outcomes.get('a::t')).toEqual({
+          outcome: 'fail',
+          message: 'broken',
+        });
+      }
+    });
+
+    test('the mark means nothing on a test that did not pass', () => {
+      const { outcomes } = mergeOutcomes([
+        { id: 'a::f', outcome: 'fail', message: 'm', flaky: true },
+        { id: 'a::s', outcome: 'skipped', flaky: true },
+        { id: 'a::p', outcome: 'pass', flaky: 'yes' },
+      ]);
+      expect(outcomes.get('a::f')).toEqual({ outcome: 'fail', message: 'm' });
+      expect(outcomes.get('a::s')).toEqual({ outcome: 'skipped', message: '' });
+      expect(outcomes.get('a::p')).toEqual({ outcome: 'pass', message: '' });
+    });
+  });
+
   test('ids that collide with Object.prototype members are ordinary ids', () => {
     const { outcomes, duplicateIds } = mergeOutcomes([t('constructor', 'fail', 'x')]);
     expect(outcomes.get('constructor').outcome).toBe('fail');

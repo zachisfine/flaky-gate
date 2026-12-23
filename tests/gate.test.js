@@ -603,8 +603,9 @@ describe('non-zero exit not explained by the results', () => {
 
     expect(t.core.calls.failed).toHaveLength(1);
     expect(t.core.calls.failed[0]).toMatch(
-      /test command exited 1 but no test cases were parsed from the result file/
+      /test command exited 1 but no test cases were parsed from result file ".*junit\.xml", so/
     );
+    expect(t.core.calls.failed[0]).toContain(`from result file "${t.paths.result}", so nothing`);
     expect(t.core.calls.info.join('\n')).not.toMatch(/gate passes/i);
     expect(t.core.calls.outputs['exit-code']).toBe(1);
     expectAllOutputsSet(t.core);
@@ -645,12 +646,15 @@ describe('non-zero exit not explained by the results', () => {
     await t.go();
 
     expect(t.core.calls.failed).toEqual([]);
-    expect(t.core.calls.warnings).toContain('No test cases parsed from result file.');
+    expect(t.core.calls.warnings).toContain(
+      `No test cases parsed from result file "${t.paths.result}".`
+    );
     // The pass message must not contradict the warning by claiming tests passed.
     const log = t.core.calls.info.join('\n');
     expect(log).not.toMatch(/tests? passed|\bAll\b/);
     expect(t.core.calls.info).toContain(
-      'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.'
+      `No test cases were parsed from result file "${t.paths.result}", so there is nothing ` +
+        'to fail on. Gate passes.'
     );
   });
 
@@ -3133,7 +3137,7 @@ describe('decideGate', () => {
   test('a command killed by a signal is not described with an exit code', () => {
     expect(decide({ exitCode: NO_EXIT_CODE, counts: counts(0) }).reasons).toEqual([
       'Gate failed: test command was terminated by a signal without an exit code but no test ' +
-        'cases were parsed from the result file, so nothing in the results explains the failure. ' +
+        'cases were parsed from the result files, so nothing in the results explains the failure. ' +
         'The command may have crashed, failed to build or been killed.',
     ]);
     expect(
@@ -3158,8 +3162,30 @@ describe('decideGate', () => {
     expect(decide({ exitCode: 0, counts: counts(0), failOnFlaky: true })).toEqual({
       reasons: [],
       message:
-        'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.',
+        'No test cases were parsed from the result files, so there is nothing to fail on. Gate passes.',
     });
+  });
+
+  test('a run without parsed tests names the files that were read', () => {
+    const one = { counts: counts(0), resultFiles: ['out/junit.xml'] };
+    expect(decide({ exitCode: 0, ...one }).message).toBe(
+      'No test cases were parsed from result file "out/junit.xml", so there is nothing to fail ' +
+        'on. Gate passes.'
+    );
+    expect(decide({ exitCode: 2, ...one }).reasons).toEqual([
+      'Gate failed: test command exited 2 but no test cases were parsed from result file ' +
+        '"out/junit.xml", so nothing in the results explains the failure. The command may have ' +
+        'crashed, failed to build or been killed.',
+    ]);
+
+    const seven = { counts: counts(0), resultFiles: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] };
+    expect(decide({ exitCode: 0, ...seven }).message).toBe(
+      'No test cases were parsed from the 7 result files (a, b, c, d, e and 2 more), so there ' +
+        'is nothing to fail on. Gate passes.'
+    );
+    expect(decide({ exitCode: 2, ...seven }).reasons[0]).toContain(
+      'no test cases were parsed from the 7 result files (a, b, c, d, e and 2 more), so nothing'
+    );
   });
 
   test.each([

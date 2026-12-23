@@ -141,9 +141,13 @@ function loadHistory(historyPath) {
  * created and nothing about an existing entry changes, so a skip does not keep
  * an entry from going stale either.
  *
+ * A passing test marked `flaky` failed and then passed when the test runner
+ * re-ran it within this run. Both attempts are recorded, the failure first, so
+ * that the window shows the same code giving two answers (see ./detect).
+ *
  * @param {object} history   as returned by loadHistory
  * @param {string|null} sha  commit the run tested; null when unknown
- * @param {Map<string, {outcome: string}>} outcomes  merged outcomes (./results)
+ * @param {Map<string, {outcome: string, flaky?: boolean}>} outcomes  merged outcomes (./results)
  */
 function recordRun(history, sha, outcomes) {
   // A run without any test case says nothing about any test: do not let it
@@ -151,11 +155,12 @@ function recordRun(history, sha, outcomes) {
   if (outcomes.size === 0) return history;
 
   history.runs += 1;
-  for (const [id, { outcome }] of outcomes) {
+  for (const [id, { outcome, flaky }] of outcomes) {
     if (!OUTCOMES.has(outcome)) continue;
     const entry = Object.hasOwn(history.tests, id)
       ? history.tests[id]
       : { lastRun: history.runs, outcomes: [] };
+    if (flaky && outcome === 'pass') entry.outcomes.push({ sha: sha || null, outcome: 'fail' });
     entry.outcomes.push({ sha: sha || null, outcome });
     if (entry.outcomes.length > WINDOW_SIZE) {
       entry.outcomes.splice(0, entry.outcomes.length - WINDOW_SIZE);

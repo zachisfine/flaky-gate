@@ -110,7 +110,7 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 | ---------------------- | -------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `command`              | ✅       | —                             | Test command to run, [through a shell](#the-command-runs-in-a-shell)                                                                                                  |
 | `workdir`              |          | `.`                           | Working directory for the command                                                                                                                                     |
-| `result-file`          |          | (auto)                        | Path to the JUnit XML file the command writes; it must be written by this run                                                                                         |
+| `result-file`          |          | (auto)                        | [JUnit XML files the command writes](#result-files): paths or patterns, one per line; written by this run                                                             |
 | `history-file`         |          | `.flaky-gate-history.json`    | Recent outcomes per test. [Must be kept between runs](#persisting-state-between-runs) for flaky tests to be recognised                                                |
 | `quarantine-file`      |          | `.flaky-gate-quarantine.json` | Tests whose failures do not block the gate                                                                                                                            |
 | `min-runs`             |          | `3`                           | Recorded runs of a test (this run included) needed before its pass/fail flips can class it as flaky. Whole number of at least 1; above 20 the flip rule is off        |
@@ -120,7 +120,38 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 | `result-format`        |          | `junit`                       | Result file format. Only `junit` is supported; any other value fails the step                                                                                         |
 | `github-token`         |          | `''`                          | Token for posting PR report comments. Not passed on to the test command                                                                                               |
 
-`history-file` and `quarantine-file` are resolved against the directory the action runs in (the repository root in a normal job), not against `workdir`.
+`history-file`, `quarantine-file` and the entries of `result-file` are resolved against the directory the action runs in (the repository root in a normal job), not against `workdir`. Only the auto-detected result locations are looked up under `workdir`.
+
+### Result files
+
+`result-file` takes one path or pattern per line. Every file named is read and the results are merged into one run:
+
+```yaml
+- uses: zachisfine/flaky-gate@v1
+  with:
+    command: mvn -B verify
+    result-file: |
+      **/target/surefire-reports/TEST-*.xml
+      **/target/failsafe-reports/TEST-*.xml
+```
+
+In a pattern, `*` matches any run of characters within one path segment, `?` matches one character, and `**` as a whole segment matches any number of directories (including none). There are no other wildcards: braces, brackets and `!` are ordinary characters. `**` does not descend into `node_modules`, into directories whose name starts with a dot, or through symbolic links, and a name that starts with a dot is matched only by a segment that starts with a dot. A pattern that would have to search more than 20000 directories, or more than 256 levels deep, fails the step: make it more specific.
+
+Every entry must name at least one file written by this run. A file matched by a pattern but left over from an earlier run is left out, with a warning, as long as the same entry also matches a fresh file.
+
+Without `result-file` these locations under `workdir` are all looked at, and every file in them that this run wrote is read:
+
+| Location                             | Written by                           |
+| ------------------------------------ | ------------------------------------ |
+| `junit.xml`                          | jest-junit, gotestsum, many others   |
+| `test-results/junit.xml`             |                                      |
+| `results.xml`                        |                                      |
+| `surefire-reports/TEST-*.xml`        |                                      |
+| `target/surefire-reports/TEST-*.xml` | Maven Surefire (one file per class)  |
+| `target/failsafe-reports/TEST-*.xml` | Maven Failsafe                       |
+| `build/test-results/*/TEST-*.xml`    | Gradle (`build/test-results/<task>`) |
+
+Results in several locations are merged, like the files of a `result-file` list: a run that writes both Surefire and Failsafe reports is gated on both, and a failing test in either one fails the step. A location that holds only files left over from an earlier run is ignored as long as another one has results from this run. Reports of multi-module builds are below the module directories and are not found by auto-detection: name them in `result-file`, for example `**/target/surefire-reports/TEST-*.xml`.
 
 ### The command runs in a shell
 
@@ -152,9 +183,12 @@ Besides blocking test failures (and flaky or quarantined failures when `fail-on-
 - **The command cannot be started** — for example `workdir` does not exist or is not a directory. A `workdir` that is there but cannot be inspected is reported with the underlying error (`the working directory "<workdir>" could not be inspected: EACCES: permission denied ...`) rather than as missing.
 - **The command has more than one line on Windows** — `cmd.exe` would silently run only the first line, so nothing is run.
 - **The command exits non-zero and no failing test explains it** — no test cases were parsed, or every parsed test passed. This is what a crash, a compile error, a timeout or an out-of-memory kill looks like.
-- **The result file is missing** — the configured `result-file` does not exist or is a directory (it must name the JUnit XML file itself, not the folder it is written to), or auto-detection finds none of `junit.xml`, `test-results/junit.xml`, `results.xml`, `surefire-reports/TEST-*.xml` under `workdir`.
-- **The result file cannot be read** — for example a report written by a container as another user. The error names the path and the underlying cause instead of reporting the file as missing: `Could not read result file "<path>" ...: EACCES: permission denied ...` when the file itself is unreadable, or `Could not read result directory "<dir>" ...: EACCES: permission denied ...` when a report directory searched by auto-detection cannot be listed. If another auto-detected location does hold a result file, the unreadable location is still named: in the error when that file is stale, and in a warning when it is fresh and the gate goes on to use it.
-- **The result file is stale** — it was not written by this run of the command (unchanged since before the command started, or dated before it). Stale results are never recorded in the history.
+- **A result file is missing** — an entry of `result-file` does not exist, is a directory (it must name the JUnit XML file itself, or a pattern for the files, not the folder they are written to) or is a pattern that matches no file, or auto-detection finds nothing in any of [its locations](#result-files) under `workdir`.
+- **A result file is not a usable JUnit XML report** — it is empty, cut short, not well-formed XML, in an encoding that cannot be decoded, or its root element is not `<testsuites>` or `<testsuite>`. The error names the file and what is wrong with it (`Result file "<path>" is not a usable JUnit XML report: malformed XML: ...`). Nothing from such a run is recorded, even when other result files are fine: a report that cannot be read in full is never taken as "no failures".
+- **A result file is larger than 256 MiB** (268435456 bytes).
+- **A `result-file` pattern is too broad** — see [Result files](#result-files).
+- **The result file cannot be read** — for example a report written by a container as another user. The error names the path and the underlying cause instead of reporting the file as missing: `Could not read result file "<path>" ...: EACCES: permission denied ...` when the file itself is unreadable, or `Could not read result directory "<dir>" ...: EACCES: permission denied ...` when a directory that had to be searched cannot be listed. A file or plain path named in `result-file` that cannot be inspected always fails the step. A directory that a `result-file` pattern could not list fails the step only when that pattern matched no file from this run; when it did, the gate uses what it found and a warning names the directory that was not searched (a `**` pattern is not defeated by an unrelated directory owned by another user). If another auto-detected location does hold a result file, the unreadable location is still named: in the error when that file is stale, and in a warning when it is fresh and the gate goes on to use it.
+- **The result file is stale** — it was not written by this run of the command (unchanged since before the command started, or dated before it), and the entry or location names no fresh file either. Stale results are never recorded in the history.
 - **`result-format` is not supported.**
 - **`min-runs` or `quarantine-threshold` is not a whole number of at least 1** — the step fails before the command runs instead of quietly using a different rule.
 - **The history or quarantine file cannot be written.**
@@ -306,14 +340,15 @@ jobs:
 
 ## Language support
 
-flaky-gate works with any framework that emits JUnit XML:
+flaky-gate works with any framework that emits JUnit XML. Reports in the shape written by jest-junit, pytest, Maven Surefire, Gradle, gotestsum, go-junit-report, mocha-junit-reporter and PHPUnit (nested suites) are part of the test suite:
 
 | Language              | Framework     | Command                                                |
 | --------------------- | ------------- | ------------------------------------------------------ |
 | JavaScript/TypeScript | Jest          | `jest --reporters=jest-junit`                          |
 | Python                | pytest        | `pytest --junitxml=junit.xml`                          |
 | Go                    | go-test       | `go test -v ./... 2>&1 \| go-junit-report > junit.xml` |
-| Java                  | Maven         | `mvn test` (surefire reports)                          |
+| Java                  | Maven         | `mvn test` (`target/surefire-reports`, auto-detected)  |
+| Java/Kotlin           | Gradle        | `gradle test` (`build/test-results`, auto-detected)    |
 | Ruby                  | RSpec         | `rspec --format j`                                     |
 | Rust                  | cargo-nextest | `cargo nextest run`                                    |
 
@@ -325,10 +360,25 @@ Pure bookkeeping — no ML, no guessing, and the failure message is never part o
 
 ### What is recorded
 
-For every test that passed or failed in a run, the history file gets one entry: the outcome and the commit the run tested ([when that is known](#which-commit-a-run-is-recorded-under)). A JUnit `<failure>` and an `<error>` are both a fail. Per test only the last **20** outcomes are kept (the window), so old results age out by themselves, and a test that has not passed or failed in the last 50 recorded runs (for example because it was deleted, renamed or skipped all that time) is dropped from the file.
+For every test that passed or failed in a run, the history file gets one entry: the outcome and the commit the run tested ([when that is known](#which-commit-a-run-is-recorded-under)). A JUnit `<failure>` and an `<error>` are both a fail, and a test case that has one is a fail even when it also carries `<skipped>`. Per test only the last **20** outcomes are kept (the window), so old results age out by themselves, and a test that has not passed or failed in the last 50 recorded runs (for example because it was deleted, renamed or skipped all that time) is dropped from the file.
 
-- **Skipped tests** record nothing: a skip creates no entry, adds no outcome and never blocks, whatever the test did before. A skip does not count as running either, so a test skipped for 50 recorded runs in a row loses its history and starts again without any when it is re-enabled (its next failure blocks).
-- **A test id that appears more than once in one result file** (retries, parameterised cases with the same name) counts once for that run, as failed if any of its entries failed. Passing and failing within a single run is deliberately _not_ treated as evidence of flakiness: reporters reuse one id for different cases, and a retry plugin that reruns a failing test would otherwise excuse a real failure. A warning lists the duplicated ids.
+- **Skipped tests** record nothing. A test case is skipped when it has a `<skipped>` child, or a `status` attribute of `skipped`, `notrun`, `disabled` or `ignored` in any letter case (`status="notrun"` is what GoogleTest writes for a disabled test, for example); any other `status` value is not looked at, and a `<failure>` or `<error>` child makes the test a fail whatever `status` says. A skip is not an outcome: a skip creates no entry, adds no outcome and never blocks, whatever the test did before. A skip does not count as running either, so a test skipped for 50 recorded runs in a row loses its history and starts again without any when it is re-enabled (its next failure blocks).
+- **A test id that appears more than once in the results of one run**, in one file or across files (retries, parameterised cases with the same name, the same report written to two places), counts once for that run, as failed if any of its entries failed. Two entries with one id that pass and fail within a single run are deliberately _not_ treated as evidence of flakiness: reporters reuse one id for different cases, and one of those cases may simply be broken. A warning lists the duplicated ids.
+- **A test the reporter re-ran until it passed** is the exception, because there the report itself says that one test gave two answers: Maven Surefire with `rerunFailingTestsCount` writes `<flakyFailure>` / `<flakyError>` inside a test case that failed first and passed on a re-run. Such a test passes for this run and is recorded as a fail followed by a pass on the same commit, which is [evidence of flakiness](#which-failures-block) from then on. A test whose re-runs all failed (`<failure>` plus `<rerunFailure>` / `<rerunError>`) is an ordinary fail.
+- **A failure that belongs to no test case** is recorded as a failing test of its own, so that the run cannot read as green: an `<error>` or `<failure>` directly inside a `<testsuite>` (a failed `beforeAll` hook, fixture or collection step) gets the id `<suite>::(suite error)` or `<suite>::(suite failure)`, and a suite whose `errors` / `failures` counters are above zero while none of its test cases failed gets `<suite>::(suite failures)`.
+
+### Test ids
+
+A test is identified by `<context>::<name>`, where the name is the `name` attribute of the `<testcase>` and the context is the first of these that is present and not empty:
+
+1. the `classname` attribute of the `<testcase>`;
+2. the `class` attribute of the `<testcase>`;
+3. its `suite` attribute;
+4. the names of the enclosing suites, outermost first, joined by `>` with a space on each side: a test `t` in suite `B` inside suite `A` is `A > B::t` (so two tests with the same name in different suites stay apart);
+5. the `file` attribute of the `<testcase>`;
+6. the `file` attribute of the nearest enclosing suite that has one.
+
+A test with none of them is identified by its name alone. A test case without a name is `(unnamed)` in its context. Outcomes are read from the direct children of a `<testcase>` only: text inside `<system-out>`, CDATA sections, comments or attribute values never changes an outcome or adds a test.
 
 ### Which failures block
 
@@ -381,16 +431,18 @@ Two things follow for the events in the first row:
 
 ### Failure messages
 
-The report shows one line per failure: the first non-empty line of the `<failure>` or `<error>` text, cut to 200 characters, with the parts that vary from run to run replaced by placeholders:
+The report shows one line per failure. It is the first line of the `message` attribute of the `<failure>` or `<error>` element; when that attribute is missing, empty or only repeats the outcome (`Failed`, `Error`), it is the first non-empty line of the element's text, passing over `go test` framing lines (`=== RUN`, `--- FAIL`) and a heading that only repeats the test's name: a line that is exactly the name, or `<class>::<name>` with a class written without white space, alone on the line or followed only by the test's data in parentheses up to the end of the line (`CartTest::testTotal with data set #1 (100, 90)`, as PHPUnit writes it). A line that says anything more is the message. An element with neither shows its `type`. Only the first 2000 characters of the line are looked at. The parts that vary from run to run are replaced by placeholders, in the order of this table, and the result is cut to 200 characters (never inside a placeholder: one that does not fit is left out whole, a quoted one together with its quotes):
 
-| Placeholder | Replaces                                                             |
-| ----------- | -------------------------------------------------------------------- |
-| `<N>`       | A number with a unit: durations and sizes (`500ms`, `1.5 s`, `12MB`) |
-| `<ADDR>`    | A hexadecimal address (`0x7fff1234`)                                 |
-| `<TMP>`     | A path under `/tmp/`                                                 |
-| `"<STR>"`   | Every double-quoted string, including expected and actual values     |
-| `<TS>`      | An ISO timestamp                                                     |
-| `<NUM>`     | Every other number                                                   |
+| Placeholder | Replaces                                                                                                                                    |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<TS>`      | A timestamp with date and time (`2026-12-22T10:30:00.123Z`, `2026-12-22 10:30:00,123+01:00`)                                                |
+| `<UUID>`    | A UUID                                                                                                                                      |
+| `<ADDR>`    | A hexadecimal address (`0x7fff1234`)                                                                                                        |
+| `<TMP>`     | A path with a temporary directory in it: `/tmp`, `/var/tmp`, `/var/folders/...`, `C:\Users\me\AppData\Local\Temp\...`, the runner's `_temp` |
+| `"<STR>"`   | Every quoted value, including expected and actual ones. The quotes are kept: `"<STR>"`, `'<STR>'` or `` `<STR>` ``                          |
+| `<N>`       | A number with a unit of time or size as a whole word (`500ms`, `1.5 s`, `5 seconds`, `12MB`); `404 status` is not one                       |
+| `<HEX>`     | An id or hash: at least 7 hexadecimal characters with both digits and letters (`3f9a2c1`, `deadbeef01-77ab`)                                |
+| `<NUM>`     | Every other number                                                                                                                          |
 
 So `Expected "alice" to equal "bob" at row 42` is shown as `Expected "<STR>" to equal "<STR>" at row <NUM>`: the line identifies the kind of failure, and the values are in the test command's own output in the step log. The message is display only and never part of a decision.
 
@@ -413,7 +465,7 @@ Quarantined tests still run and are still reported; their failures just do not b
 }
 ```
 
-You can add entries by hand; only the id is needed, in the form shown in the report (`<classname>::<name>`).
+You can add entries by hand; only the id is needed, in the form shown in the report (see [Test ids](#test-ids)).
 
 With `update-quarantine: 'true'` (the default) the action maintains the file after each run:
 

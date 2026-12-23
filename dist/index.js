@@ -29533,8 +29533,9 @@ module.exports = { classifyRun, flakyEvidence, countFlips, mixedCommit, describe
  *
  * The gate fails closed. Anything that prevents it from trusting the results
  * (the command could not be started, no result file, a result file this run
- * did not write, an unsupported format, a non-zero exit that no failing test
- * explains) fails the step instead of passing it.
+ * did not write, a result file that is not a well-formed report, an
+ * unsupported format, a non-zero exit that no failing test explains) fails the
+ * step instead of passing it.
  *
  * Nothing here loads the @actions/* toolkit: `run` receives it as an argument
  * so the logic can be exercised with fakes. src/index.js wires in the real one.
@@ -29544,7 +29545,8 @@ const childProcess = __nccwpck_require__(5317);
 const fs = __nccwpck_require__(9896);
 const path = __nccwpck_require__(6928);
 
-const { parseJunit } = __nccwpck_require__(9409);
+const { parseJunit, JunitError } = __nccwpck_require__(9409);
+const { expandGlob, hasMagic, GlobError } = __nccwpck_require__(199);
 const { mergeOutcomes, countOutcomes } = __nccwpck_require__(7727);
 const { loadHistory, recordRun, saveHistory, WINDOW_SIZE } = __nccwpck_require__(5053);
 const {
@@ -29556,7 +29558,10 @@ const {
 const { classifyRun } = __nccwpck_require__(6974);
 const { buildReport } = __nccwpck_require__(8959);
 
-/** Parsers by `result-format` value. Only formats listed here are accepted. */
+/**
+ * Parsers by `result-format` value. Only formats listed here are accepted.
+ * A parser takes the bytes of one result file and returns { tests }.
+ */
 const RESULT_PARSERS = { junit: parseJunit };
 
 /** Most pass/fail flips a full history window can hold. */
@@ -29565,13 +29570,27 @@ const MAX_FLIPS = WINDOW_SIZE - 1;
 /** Value of the `exit-code` output when the command produced no exit code. */
 const NO_EXIT_CODE = -1;
 
-/** Locations searched, relative to `workdir`, when `result-file` is not set. */
+/**
+ * Locations searched, relative to `workdir`, when `result-file` is not set.
+ * Every file in them that this run wrote is read, in this order.
+ */
 const AUTO_DETECT_PATTERNS = [
   'junit.xml',
   'test-results/junit.xml',
   'results.xml',
   'surefire-reports/TEST-*.xml',
+  // Maven: one file per test class.
+  'target/surefire-reports/TEST-*.xml',
+  'target/failsafe-reports/TEST-*.xml',
+  // Gradle: build/test-results/<task>/TEST-<class>.xml
+  'build/test-results/*/TEST-*.xml',
 ];
+
+/**
+ * Largest result file that is read. The whole file is held in memory while it
+ * is parsed, so a runaway report is refused instead of exhausting the runner.
+ */
+const MAX_RESULT_FILE_BYTES = 256 * 1024 * 1024;
 
 /**
  * Slack for comparing a file's modification time with the wall clock: file
@@ -29844,41 +29863,62 @@ function checkWorkdir(workdir) {
   }
 }
 
+/** Entries of a directory, sorted by name; none when it is absent or unreadable. */
 function listDir(dir, problems) {
   try {
-    return fs.readdirSync(dir).sort();
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   } catch (e) {
     noteProblem(problems, 'directory', dir, e);
     return [];
   }
 }
 
+/** The entries of the `result-file` input: one path or pattern per line. */
+function resultFileEntries(resultFile) {
+  return String(resultFile || '')
+    .split(/\r\n|\r|\n/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 /**
- * Paths that may hold the results: the configured file, or the auto-detect list.
+ * Where the results may be: one group per entry of `result-file`, or one per
+ * auto-detect location when the input is empty. A group is
+ * { pattern, isPattern, files, problems }: the entry as written, whether it
+ * has wildcards, the paths it stands for (the path itself for a plain entry,
+ * whether or not it exists), and the directories that exist but could not be
+ * listed while its pattern was expanded.
+ * Those directories are also added to `problems`, if given.
+ */
+function resultGroups({ resultFile, workdir }, problems) {
+  const entries = resultFileEntries(resultFile);
+  const explicit = entries.length > 0;
+  const root = explicit ? '' : path.resolve(workdir);
+
+  try {
+    return (explicit ? entries : AUTO_DETECT_PATTERNS).map((pattern) => {
+      const isPattern = hasMagic(pattern);
+      const plain = explicit ? pattern : path.join(root, pattern);
+      const unlisted = [];
+      const options = { listDir: (dir) => listDir(dir, unlisted), root };
+      const files = isPattern ? expandGlob(pattern, options) : [plain];
+      if (problems) problems.push(...unlisted);
+      return { pattern, isPattern, files, problems: unlisted };
+    });
+  } catch (e) {
+    if (e instanceof GlobError) throw new GateError(`Input "result-file": ${e.message}.`);
+    throw e;
+  }
+}
+
+/**
+ * Paths that may hold the results: the configured files, or the auto-detect list.
  * Directories that exist but could not be listed are added to `problems`, if given.
  */
-function resultFileCandidates({ resultFile, workdir }, problems) {
-  if (resultFile) return [resultFile];
-
-  const candidates = [];
-  for (const pattern of AUTO_DETECT_PATTERNS) {
-    const dir = path.resolve(workdir, path.dirname(pattern));
-    const base = path.basename(pattern);
-    if (base.includes('*')) {
-      const matcher = new RegExp(
-        `^${base
-          .split('*')
-          .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
-          .join('.*')}$`
-      );
-      for (const name of listDir(dir, problems)) {
-        if (matcher.test(name)) candidates.push(path.join(dir, name));
-      }
-    } else {
-      candidates.push(path.join(dir, base));
-    }
-  }
-  return candidates;
+function resultFileCandidates(inputs, problems) {
+  return [...new Set(resultGroups(inputs, problems).flatMap((group) => group.files))];
 }
 
 /** Record what the candidate files look like before the command runs. */
@@ -29902,73 +29942,193 @@ function describeProblem({ kind, file, error }) {
   return `result ${kind} "${file}": ${errorMessage(error)}`;
 }
 
-/**
- * Find the result file written by this run. Throws a GateError when there is
- * none, when a candidate location could not be inspected and no result file
- * was found elsewhere, or when the only files present predate the command.
- * Every error names the locations that could not be inspected.
- *
- * Returns { file, problems }: the result file, and the candidate locations
- * that could not be inspected while it was found elsewhere.
- */
-function locateResultFile(inputs, snapshot, startedAt, exitCode) {
-  const problems = [];
-  const existing = resultFileCandidates(inputs, problems)
-    .map((file) => ({ file, stat: statFile(file, problems) }))
-    .filter(({ stat }) => stat);
-
-  if (existing.length === 0) {
-    if (problems.length > 0) {
-      // Something may well be there: say what went wrong instead of "not found".
-      const [{ kind, file, error }, ...others] = problems;
-      throw new GateError(
-        `Could not read result ${kind} "${file}" (test command ${describeExit(exitCode)}): ` +
-          errorMessage(error) +
-          others.map((p) => `. Also could not read ${describeProblem(p)}`).join('')
-      );
-    }
-    if (inputs.resultFile && isDirectory(inputs.resultFile)) {
-      throw new GateError(
-        `Result file "${inputs.resultFile}" is a directory, not a file (test command ${describeExit(exitCode)}). ` +
-          'Set "result-file" to the JUnit XML file the command writes.'
-      );
-    }
-    throw new GateError(
-      inputs.resultFile
-        ? `Result file "${inputs.resultFile}" does not exist (test command ${describeExit(exitCode)}). ` +
-            'Check the "result-file" input and that the command writes its results there.'
-        : `No JUnit XML result file found in "${inputs.workdir}" (test command ${describeExit(exitCode)}; ` +
-            `looked for ${AUTO_DETECT_PATTERNS.join(', ')}). Set the "result-file" input.`
+/** The error for an entry of `result-file` that names nothing this run could use. */
+function missingResultError({ pattern, isPattern }, exitCode) {
+  const exit = describeExit(exitCode);
+  if (isPattern) {
+    return new GateError(
+      `Result file pattern "${pattern}" matched no files (test command ${exit}). ` +
+        'Check the "result-file" input and that the command writes its results there.'
     );
   }
-
-  const fresh = existing.find(({ file, stat }) => !isStale(stat, snapshot.get(file), startedAt));
-  if (!fresh) {
-    const { file, stat } = existing[0];
-    throw new GateError(
-      `Result file "${file}" is stale: it was not written by this run of the test command ` +
-        `(last modified ${new Date(stat.mtimeMs).toISOString()}, command started ` +
-        `${new Date(startedAt).toISOString()} and ${describeExit(exitCode)}). ` +
-        'Refusing to gate on results from an earlier run.' +
-        // The results of this run may be in a place that could not be searched.
-        (problems.length > 0
-          ? ' The results of this run may be elsewhere: ' +
-            problems.map((p) => `could not read ${describeProblem(p)}`).join('; ') +
-            '.'
-          : '')
+  if (isDirectory(pattern)) {
+    return new GateError(
+      `Result file "${pattern}" is a directory, not a file (test command ${exit}). ` +
+        'Set "result-file" to the JUnit XML file the command writes.'
     );
   }
-  return { file: fresh.file, problems };
+  return new GateError(
+    `Result file "${pattern}" does not exist (test command ${exit}). ` +
+      'Check the "result-file" input and that the command writes its results there.'
+  );
 }
 
-function parseResultFile(resultFile, parse) {
-  let text;
-  try {
-    text = fs.readFileSync(resultFile, 'utf8');
-  } catch (e) {
-    throw new GateError(`Could not read result file "${resultFile}": ${errorMessage(e)}`);
+function staleResultError({ file, stat }, startedAt, exitCode, problems) {
+  return new GateError(
+    `Result file "${file}" is stale: it was not written by this run of the test command ` +
+      `(last modified ${new Date(stat.mtimeMs).toISOString()}, command started ` +
+      `${new Date(startedAt).toISOString()} and ${describeExit(exitCode)}). ` +
+      'Refusing to gate on results from an earlier run.' +
+      // The results of this run may be in a place that could not be searched.
+      (problems.length > 0
+        ? ' The results of this run may be elsewhere: ' +
+          problems.map((p) => `could not read ${describeProblem(p)}`).join('; ') +
+          '.'
+        : '')
+  );
+}
+
+/** The entries of `list` without repeats of the same file, however its path is written. */
+function uniqueFiles(list) {
+  const seen = new Set();
+  return list.filter(({ file }) => {
+    const key = path.resolve(file);
+    return !seen.has(key) && seen.add(key);
+  });
+}
+
+/** The error for locations that could not be inspected; the first one leads. */
+function unreadableError(problems, exitCode) {
+  const [{ kind, file, error }, ...others] = uniqueFiles(problems);
+  return new GateError(
+    `Could not read result ${kind} "${file}" (test command ${describeExit(exitCode)}): ` +
+      errorMessage(error) +
+      others.map((p) => `. Also could not read ${describeProblem(p)}`).join('')
+  );
+}
+
+/**
+ * Find the result files written by this run.
+ *
+ * With `result-file` set, every entry must name at least one file this run
+ * wrote: a plain path that is missing or stale, or a pattern that matches
+ * nothing fresh, is an error. So is a file that could not be inspected, and a
+ * directory that could not be listed while expanding a pattern that then
+ * matched nothing fresh: the results may be in there. A pattern can search a
+ * whole tree, so a directory it could not list is not an error when the same
+ * pattern did find results of this run; it is returned in `problems`. A
+ * pattern may also match files from an earlier run next to fresh ones; those
+ * are left out and returned as `skipped`.
+ *
+ * Without it, the fresh files of every auto-detect location are used: a run
+ * that wrote results to two of them (Surefire and Failsafe reports, say) is
+ * gated on both. Throws when there is none, when a location could not be
+ * inspected and no result file was found elsewhere, or when the only files
+ * present predate the command.
+ *
+ * Every error names the locations that could not be inspected.
+ *
+ * Returns { files, skipped, problems }: the result files as { file, stat },
+ * the stale files that were left out of a location or pattern that also holds
+ * fresh ones, and the locations that could not be inspected while results were
+ * found all the same.
+ */
+function locateResultFiles(inputs, snapshot, startedAt, exitCode) {
+  const problems = [];
+  const explicit = resultFileEntries(inputs.resultFile).length > 0;
+
+  // Every directory is listed before any file is looked at, and each file is
+  // looked at once however many entries name it.
+  const groups = resultGroups(inputs, problems);
+  const stats = new Map();
+  const statOnce = (file) => {
+    if (!stats.has(file)) stats.set(file, statFile(file, problems));
+    return stats.get(file);
+  };
+  const isFresh = ({ file, stat }) => !isStale(stat, snapshot.get(file), startedAt);
+  const located = groups.map((group) => {
+    const existing = group.files
+      .map((file) => ({ file, stat: statOnce(file) }))
+      .filter(({ stat }) => stat);
+    return {
+      ...group,
+      existing,
+      fresh: existing.filter(isFresh),
+      stale: existing.filter((entry) => !isFresh(entry)),
+    };
+  });
+  const existing = uniqueFiles(located.flatMap((group) => group.existing));
+  const fresh = (list) => uniqueFiles(list.flatMap((group) => group.fresh));
+  const stale = (list) => uniqueFiles(list.flatMap((group) => group.stale));
+
+  if (explicit) {
+    // Results may well be in a place that could not be searched: say what went
+    // wrong instead of "not found". Nothing is assumed about a file the user
+    // named, or about a directory when the entry that searched it came back
+    // without results of this run.
+    const fatal = [
+      ...problems.filter(({ kind }) => kind === 'file'),
+      ...located.filter((group) => group.fresh.length === 0).flatMap((group) => group.problems),
+    ];
+    if (fatal.length > 0) throw unreadableError([...fatal, ...problems], exitCode);
+
+    for (const group of located) {
+      if (group.existing.length === 0) throw missingResultError(group, exitCode);
+      if (group.fresh.length === 0) {
+        throw staleResultError(group.existing[0], startedAt, exitCode, problems);
+      }
+    }
+    return { files: fresh(located), skipped: stale(located), problems: uniqueFiles(problems) };
   }
-  return parse(text).tests;
+
+  if (existing.length === 0) {
+    if (problems.length > 0) throw unreadableError(problems, exitCode);
+    throw new GateError(
+      `No JUnit XML result file found in "${inputs.workdir}" (test command ${describeExit(exitCode)}; ` +
+        `looked for ${AUTO_DETECT_PATTERNS.join(', ')}). Set the "result-file" input.`
+    );
+  }
+  const used = located.filter((group) => group.fresh.length > 0);
+  if (used.length === 0) throw staleResultError(existing[0], startedAt, exitCode, problems);
+  return { files: fresh(used), skipped: stale(used), problems: uniqueFiles(problems) };
+}
+
+/**
+ * Read and parse one result file. A file that cannot be read, is too large or
+ * is not a well-formed report is a GateError: the gate does not guess at
+ * results it could not read in full.
+ */
+function parseResultFile({ file, stat }, parse) {
+  if (stat.size > MAX_RESULT_FILE_BYTES) {
+    throw new GateError(
+      `Result file "${file}" is too large to read (${stat.size} bytes; the limit is ` +
+        `${MAX_RESULT_FILE_BYTES} bytes).`
+    );
+  }
+  let bytes;
+  try {
+    bytes = fs.readFileSync(file);
+  } catch (e) {
+    throw new GateError(`Could not read result file "${file}": ${errorMessage(e)}`);
+  }
+  try {
+    return parse(bytes).tests;
+  } catch (e) {
+    if (e instanceof JunitError) {
+      throw new GateError(
+        `Result file "${file}" is not a usable JUnit XML report: ${e.message}. ` +
+          'It may have been cut short or written in another format; the gate does not guess ' +
+          'at results it cannot read in full.'
+      );
+    }
+    throw e;
+  }
+}
+
+/** At most five names, for a one-line message. */
+function listSome(names) {
+  const shown = names.slice(0, 5).join(', ');
+  return names.length > 5 ? `${shown} and ${names.length - 5} more` : shown;
+}
+
+/**
+ * The files the results of this run were read from, for a message:
+ * `result file "a.xml"`, or `the 3 result files (a.xml, b.xml, c.xml)`.
+ */
+function describeResultFiles(files) {
+  if (files.length === 0) return 'the result files';
+  if (files.length === 1) return `result file "${files[0]}"`;
+  return `the ${files.length} result files (${listSome(files)})`;
 }
 
 // --- Gate decision ---------------------------------------------------------
@@ -29979,15 +30139,16 @@ function plural(count, noun) {
 
 /** At most five test ids, for a one-line message. */
 function listIds(items) {
-  const ids = items.map((item) => item.testId);
-  const shown = ids.slice(0, 5).join(', ');
-  return ids.length > 5 ? `${shown} and ${ids.length - 5} more` : shown;
+  return listSome(items.map((item) => item.testId));
 }
 
 /** Pass message for a run without failing tests; says only what the results show. */
-function passMessage(counts) {
+function passMessage(counts, resultFiles) {
   if (counts.total === 0) {
-    return 'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.';
+    return (
+      `No test cases were parsed from ${describeResultFiles(resultFiles)}, so there is nothing ` +
+      'to fail on. Gate passes.'
+    );
   }
   if (counts.passed === counts.total) {
     return `All ${counts.total} parsed test(s) passed. Gate passes.`;
@@ -30008,10 +30169,12 @@ function passMessage(counts) {
  * @param {{blocking: object[], flaky: object[], quarantined: object[]}} args.classification
  *   the failing tests of this run (see ./detect)
  * @param {boolean} args.failOnFlaky
+ * @param {string[]} [args.resultFiles]  the files the results were read from,
+ *   named when no test case was parsed from them
  * @returns {{ reasons: string[], message: string }} `reasons` lists why the gate
  *   fails (empty when it passes) and `message` describes a pass.
  */
-function decideGate({ exitCode, counts, classification, failOnFlaky }) {
+function decideGate({ exitCode, counts, classification, failOnFlaky, resultFiles = [] }) {
   const { blocking, flaky, quarantined } = classification;
   const excused = flaky.length + quarantined.length;
   const reasons = [];
@@ -30035,7 +30198,7 @@ function decideGate({ exitCode, counts, classification, failOnFlaky }) {
   if (exitCode !== 0 && counts.failed === 0) {
     const parsed =
       counts.total === 0
-        ? 'no test cases were parsed from the result file'
+        ? `no test cases were parsed from ${describeResultFiles(resultFiles)}`
         : `none of the ${counts.total} parsed test(s) failed or errored`;
     reasons.push(
       `Gate failed: test command ${describeExit(exitCode)} but ${parsed}, so nothing in the results ` +
@@ -30044,7 +30207,7 @@ function decideGate({ exitCode, counts, classification, failOnFlaky }) {
   }
 
   if (reasons.length > 0) return { reasons, message: '' };
-  if (counts.failed === 0) return { reasons, message: passMessage(counts) };
+  if (counts.failed === 0) return { reasons, message: passMessage(counts, resultFiles) };
 
   // Every failing test is flaky or quarantined, and fail-on-flaky is off.
   return {
@@ -30168,18 +30331,36 @@ async function gate(deps, outputs) {
   core.info(`Test command ${describeExit(exitCode)}.`);
 
   // --- 2. Locate and parse the results this run wrote ---
-  const { file: resultFile, problems } = locateResultFile(inputs, snapshot, startedAt, exitCode);
-  for (const problem of problems) {
+  const located = locateResultFiles(inputs, snapshot, startedAt, exitCode);
+  const resultFiles = located.files.map(({ file }) => file);
+  const single = resultFiles.length === 1;
+  for (const problem of located.problems) {
     core.warning(
       `Could not read ${describeProblem(problem)}. Results there, if any, are not part of ` +
-        `this gate; it uses "${resultFile}".`
+        `this gate; it uses ${single ? `"${resultFiles[0]}"` : `${resultFiles.length} other result files`}.`
     );
   }
-  const tests = parseResultFile(resultFile, parse);
-  if (tests.length === 0) {
-    core.warning('No test cases parsed from result file.');
+  if (located.skipped.length > 0) {
+    core.warning(
+      `${plural(located.skipped.length, 'result file')} not written by this run of the test command ` +
+        `(left over from an earlier run) and not part of this gate: ` +
+        `${listSome(located.skipped.map(({ file }) => file))}.`
+    );
   }
-  core.info(`Parsed ${tests.length} tests from ${resultFile}`);
+  // Appended in place: one run can read thousands of files, and copying what
+  // was read so far for each of them would make the cost quadratic.
+  const tests = [];
+  for (const resultFile of located.files) {
+    for (const test of parseResultFile(resultFile, parse)) tests.push(test);
+  }
+  if (tests.length === 0) {
+    core.warning(`No test cases parsed from ${describeResultFiles(resultFiles)}.`);
+  }
+  core.info(
+    single
+      ? `Parsed ${tests.length} tests from ${resultFiles[0]}`
+      : `Parsed ${tests.length} tests from ${resultFiles.length} result files: ${listSome(resultFiles)}`
+  );
 
   // One outcome per test id; everything below looks only at these tests.
   const { outcomes, duplicateIds } = mergeOutcomes(tests);
@@ -30191,6 +30372,13 @@ async function gate(deps, outputs) {
     );
   }
   const counts = countOutcomes(outcomes);
+  const retried = [...outcomes].filter(([, merged]) => merged.flaky).map(([id]) => id);
+  if (retried.length > 0) {
+    core.info(
+      `${plural(retried.length, 'test')} failed and then passed when re-run within this run; ` +
+        `each is recorded as a failure followed by a pass: ${listSome(retried)}.`
+    );
+  }
 
   // --- 3. Record this run and classify the tests that failed in it ---
   const loadedHistory = loadHistory(inputs.historyPath);
@@ -30228,6 +30416,7 @@ async function gate(deps, outputs) {
     counts,
     classification,
     failOnFlaky: inputs.failOnFlaky,
+    resultFiles,
   });
 
   // --- 5. Persist state; a failed write fails the step but not the other write ---
@@ -30323,8 +30512,213 @@ module.exports = {
   resultFileCandidates,
   COMMAND_STDIO,
   NO_EXIT_CODE,
+  MAX_RESULT_FILE_BYTES,
   SUPPORTED_FORMATS: Object.keys(RESULT_PARSERS),
 };
+
+
+/***/ },
+
+/***/ 199
+(module, __unused_webpack_exports, __nccwpck_require__) {
+
+"use strict";
+
+
+/**
+ * Minimal file name pattern expansion for the `result-file` input and the
+ * auto-detected report locations. Dependency-free.
+ *
+ * A pattern is a path whose segments may contain
+ *
+ *   `*`   any run of characters within one path segment,
+ *   `?`   one character within one path segment,
+ *   `**`  as a whole segment: any number of directories, including none.
+ *
+ * A name that starts with a dot is only matched by a segment that starts with
+ * a dot. `**` does not descend into `node_modules`, into directories whose
+ * name starts with a dot, or through symbolic links, so a broad pattern cannot
+ * wander into dependency trees or loop.
+ *
+ * Reading directories is left to the caller (`listDir`), which also decides
+ * what an unreadable directory means.
+ */
+
+const path = __nccwpck_require__(6928);
+
+/**
+ * Directories searched for one pattern before it is rejected as too broad.
+ * Only directories that are there count: a path made by appending a plain
+ * segment of the pattern (`<dir>/target`) that turns out not to exist, or to
+ * be empty, is not a directory the pattern had to search.
+ */
+const MAX_DIRECTORIES = 20000;
+
+/** How many directory levels `**` goes down before the pattern is rejected. */
+const MAX_DEPTH = 256;
+
+/** The pattern would have to search too many directories, or too deep. */
+class GlobError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'GlobError';
+  }
+}
+
+/** True when `pattern` contains a wildcard, i.e. is not a plain path. */
+function hasMagic(pattern) {
+  return /[*?]/.test(pattern);
+}
+
+/** Matcher for one path segment with `*` / `?` in it. */
+function segmentMatcher(segment) {
+  const source = segment
+    // Several stars in a row match the same names as one.
+    .replace(/\*+/g, '*')
+    .split('')
+    .map((char) => {
+      if (char === '*') return '[^/\\\\]*';
+      if (char === '?') return '[^/\\\\]';
+      return char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    })
+    .join('');
+  const matchesDotFiles = segment.startsWith('.');
+  const re = new RegExp(`^${source}$`);
+  return (name) => (matchesDotFiles || !name.startsWith('.')) && re.test(name);
+}
+
+function isSearchable(name) {
+  return name !== 'node_modules' && !name.startsWith('.');
+}
+
+/**
+ * Split a pattern into the literal directory it starts with and the segments
+ * after it, the first of which has a wildcard.
+ */
+function splitPattern(pattern, platform) {
+  const normalized = platform === 'win32' ? pattern.replace(/\\/g, '/') : pattern;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const root = pathApi.parse(normalized).root;
+  const segments = normalized.slice(root.length).split('/').filter(Boolean);
+
+  const firstMagic = segments.findIndex(hasMagic);
+  const literal = segments.slice(0, firstMagic);
+  const rest = [];
+  for (const segment of segments.slice(firstMagic)) {
+    // "**/**" is "**"; "a**" is an ordinary segment.
+    if (segment === '**' && rest[rest.length - 1] === '**') continue;
+    rest.push(segment);
+  }
+  // A trailing "**" means everything below.
+  if (rest[rest.length - 1] === '**') rest.push('*');
+  return { base: literal.length > 0 || root ? pathApi.join(root, ...literal) : '', rest };
+}
+
+/**
+ * Expand `pattern` into the paths it matches, sorted within each directory.
+ *
+ * The last segment matches anything that is not a directory; whether a match
+ * is a readable regular file is for the caller to check. When the pattern ends
+ * in plain segments after a wildcard (`reports/<any>/junit.xml`), those are appended to
+ * every matching directory without checking that the result exists.
+ *
+ * @param {string} pattern  must contain a wildcard (see hasMagic)
+ * @param {object} options
+ * @param {(dir: string) => Array<{name: string, isDirectory(): boolean, isSymbolicLink(): boolean}>} options.listDir
+ *   entries of a directory, in the order wanted; an empty list for a directory
+ *   that does not exist or cannot be read. It is called at most once for a
+ *   path, and also for paths that were not found in any listing (a plain
+ *   segment appended to a directory)
+ * @param {string} [options.root]      directory the pattern is relative to; it
+ *   is taken literally, wildcards in it mean nothing
+ * @param {string} [options.platform]  defaults to process.platform
+ * @returns {string[]} matching paths: `root` joined with the match, or, without
+ *   a root, the match written the way the pattern is (relative stays relative)
+ * @throws {GlobError} when the pattern is too broad to search: more than
+ *   MAX_DIRECTORIES directories, or `**` going more than MAX_DEPTH levels down
+ */
+function expandGlob(pattern, { listDir, root = '', platform = process.platform }) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const { base, rest } = splitPattern(pattern, platform);
+  const start = root ? pathApi.join(root, base) : base;
+  const matchers = rest.map((segment) =>
+    segment === '**' || !hasMagic(segment) ? null : segmentMatcher(segment)
+  );
+
+  const matches = new Set();
+  // Each directory is read once, however many parts of the pattern look at it.
+  const listings = new Map();
+  // The directories that count towards MAX_DIRECTORIES.
+  const searched = new Set();
+  const tooMany = () =>
+    new GlobError(
+      `the pattern "${pattern}" is too broad: it searches more than ${MAX_DIRECTORIES} directories`
+    );
+  /**
+   * The entries of `dir`. `exists` says that the directory was found in the
+   * listing of its parent; otherwise the path was put together from the
+   * pattern, and it only counts as searched when there is something in it.
+   */
+  const list = (dir, exists) => {
+    const counts = exists && !searched.has(dir);
+    if (counts && searched.size >= MAX_DIRECTORIES) throw tooMany();
+    if (!listings.has(dir)) listings.set(dir, listDir(dir === '' ? '.' : dir));
+    const entries = listings.get(dir);
+    if (counts || (entries.length > 0 && !searched.has(dir))) {
+      if (searched.size >= MAX_DIRECTORIES) throw tooMany();
+      searched.add(dir);
+    }
+    return entries;
+  };
+  const join = (dir, name) => (dir === '' ? name : pathApi.join(dir, name));
+
+  // A directory is expanded once for each position in the pattern, however
+  // many ways several "**" find to get there.
+  const visited = rest.map(() => new Set());
+
+  const walk = (dir, index, depth, exists) => {
+    if (visited[index].has(dir)) return;
+    visited[index].add(dir);
+    const segment = rest[index];
+    const last = index === rest.length - 1;
+
+    if (segment === '**') {
+      if (depth > MAX_DEPTH) {
+        throw new GlobError(
+          `the pattern "${pattern}" is too broad: it reaches directories nested more than ${MAX_DEPTH} levels deep`
+        );
+      }
+      walk(dir, index + 1, depth, exists);
+      for (const entry of list(dir, exists)) {
+        if (entry.isDirectory() && isSearchable(entry.name)) {
+          walk(join(dir, entry.name), index, depth + 1, true);
+        }
+      }
+      return;
+    }
+
+    const matchesName = matchers[index];
+    if (!matchesName) {
+      if (last) matches.add(join(dir, segment));
+      else walk(join(dir, segment), index + 1, depth, false);
+      return;
+    }
+    for (const entry of list(dir, exists)) {
+      if (!matchesName(entry.name)) continue;
+      if (last) {
+        if (!entry.isDirectory()) matches.add(join(dir, entry.name));
+      } else if (entry.isDirectory() || entry.isSymbolicLink()) {
+        walk(join(dir, entry.name), index + 1, depth, true);
+      }
+    }
+  };
+
+  // The starting directory is searched whether or not anything is in it.
+  walk(start, 0, 0, true);
+  return [...matches];
+}
+
+module.exports = { expandGlob, hasMagic, GlobError, MAX_DIRECTORIES, MAX_DEPTH };
 
 
 /***/ },
@@ -30476,9 +30870,13 @@ function loadHistory(historyPath) {
  * created and nothing about an existing entry changes, so a skip does not keep
  * an entry from going stale either.
  *
+ * A passing test marked `flaky` failed and then passed when the test runner
+ * re-ran it within this run. Both attempts are recorded, the failure first, so
+ * that the window shows the same code giving two answers (see ./detect).
+ *
  * @param {object} history   as returned by loadHistory
  * @param {string|null} sha  commit the run tested; null when unknown
- * @param {Map<string, {outcome: string}>} outcomes  merged outcomes (./results)
+ * @param {Map<string, {outcome: string, flaky?: boolean}>} outcomes  merged outcomes (./results)
  */
 function recordRun(history, sha, outcomes) {
   // A run without any test case says nothing about any test: do not let it
@@ -30486,11 +30884,12 @@ function recordRun(history, sha, outcomes) {
   if (outcomes.size === 0) return history;
 
   history.runs += 1;
-  for (const [id, { outcome }] of outcomes) {
+  for (const [id, { outcome, flaky }] of outcomes) {
     if (!OUTCOMES.has(outcome)) continue;
     const entry = Object.hasOwn(history.tests, id)
       ? history.tests[id]
       : { lastRun: history.runs, outcomes: [] };
+    if (flaky && outcome === 'pass') entry.outcomes.push({ sha: sha || null, outcome: 'fail' });
     entry.outcomes.push({ sha: sha || null, outcome });
     if (entry.outcomes.length > WINDOW_SIZE) {
       entry.outcomes.splice(0, entry.outcomes.length - WINDOW_SIZE);
@@ -30550,109 +30949,478 @@ module.exports = {
 /***/ },
 
 /***/ 9409
+(module, __unused_webpack_exports, __nccwpck_require__) {
+
+"use strict";
+
+
+/**
+ * JUnit XML report reader.
+ *
+ * The report is parsed into a tree by ./xml (a small dependency-free XML
+ * reader) and the tree is walked here. Because the walk looks at elements, not
+ * at text, nothing inside a CDATA section, a comment or an attribute value can
+ * change an outcome, cut an element short or create a test.
+ *
+ * What is read:
+ *
+ *   - `<testsuites>` or `<testsuite>` as the root, with suites nested to any
+ *     depth (PHPUnit, mocha);
+ *   - every `<testcase>`, whose outcome comes from its direct children:
+ *     `<failure>`, `<error>`, `<skipped>`, and the elements Maven Surefire
+ *     writes when it re-runs failing tests (`<flakyFailure>`, `<flakyError>`,
+ *     `<rerunFailure>`, `<rerunError>`);
+ *   - `<error>` / `<failure>` directly inside a suite (a failed hook, fixture
+ *     or collection step), and the `errors` / `failures` counters of a suite.
+ *     Either one yields a failing record of its own when no test case accounts
+ *     for it, so that a run in which something failed is never read as green.
+ *
+ * A document that is not well-formed XML, or whose root is not a JUnit
+ * element, is rejected with a JunitError.
+ */
+
+const { parseXml, decodeXmlBytes, XmlError } = __nccwpck_require__(5940);
+const { normalizeMessage } = __nccwpck_require__(1690);
+
+/** How much of a failure body is searched for the message line. */
+const MAX_BODY_LENGTH = 64 * 1024;
+
+/** Separator between the names of nested suites in a test id. */
+const SUITE_SEPARATOR = ' > ';
+
+/** `status` values of a `<testcase>`, in lower case, that mean the test did not run. */
+const SKIPPED_STATUSES = new Set(['skipped', 'notrun', 'disabled', 'ignored']);
+
+/** `message` attribute values that only repeat the outcome and say nothing about the cause. */
+const GENERIC_MESSAGES = new Set(['failed', 'failure', 'fail', 'error', 'test failed']);
+
+/**
+ * Lines `go test` prints around the output of a test. gotestsum copies them
+ * into the failure body, where the first one would otherwise be taken for the
+ * message.
+ */
+const GO_FRAMING_RE = /^(?:=== (?:RUN|PAUSE|CONT|NAME)\b|--- (?:FAIL|PASS|SKIP)\b|(?:FAIL|PASS)$)/;
+
+/** The report cannot be used: it is not well-formed XML or not a JUnit report. */
+class JunitError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'JunitError';
+  }
+}
+
+function trimmed(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** A counter attribute (`errors="2"`) as a number; anything that is not a whole number is 0. */
+function counter(value) {
+  const text = trimmed(value);
+  return /^\d{1,15}$/.test(text) ? Number(text) : 0;
+}
+
+function firstChild(element, ...names) {
+  return element.children.find((child) => names.includes(child.name)) || null;
+}
+
+function nonBlankLines(text) {
+  return text
+    .split(/\r\n|\r|\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+/**
+ * A test for lines that only name the test `testName`: exactly its name, or
+ * `<class>::<name>` where the class is a single word (no white space; it may
+ * be namespaced), optionally followed by a description of the test's data set
+ * in parentheses that runs to the end of the line. A sentence that merely
+ * mentions the test (`Error in K::t`, `K::t (mock) was not called`) is not a
+ * heading.
+ *
+ * The class can itself contain `::<name>`, so the name can occur in a line
+ * many times. Only one occurrence can be the heading's, and where it is
+ * follows from the first white space of the line, so a line is looked at once,
+ * whatever is in it.
+ */
+function headingTest(testName) {
+  if (!testName) return () => false;
+  const qualified = `::${testName}`;
+  // The class has no white space in it: the first white space of a heading is
+  // the first one of the name or, for a name without any, the one before the data.
+  const spaceInName = qualified.search(/\s/);
+  const beforeSpace = spaceInName === -1 ? qualified.length : spaceInName;
+
+  return (line) => {
+    if (line === testName) return true;
+    const firstSpace = line.search(/\s/);
+
+    // "<class>::<name>" and nothing else.
+    const atEnd = line.length - qualified.length;
+    if (atEnd > 0 && (firstSpace === -1 || firstSpace >= atEnd) && line.endsWith(qualified)) {
+      return true;
+    }
+
+    // "<class>::<name> (<data>)".
+    const at = firstSpace - beforeSpace;
+    return (
+      at > 0 &&
+      line.endsWith(')') &&
+      line.startsWith(qualified, at) &&
+      line.startsWith(' (', at + qualified.length)
+    );
+  };
+}
+
+/**
+ * The line that says why a test failed: the `message` attribute unless it is
+ * empty or only repeats the outcome, otherwise the first line of the element
+ * body that is neither test-runner framing nor the name of the test itself
+ * (PHPUnit starts the body with `Class::test`, followed for a test with a data
+ * provider by the data in parentheses, which the `name` attribute leaves out;
+ * see headingTest for exactly what counts as such a heading).
+ *
+ * @param {object} element   the <failure> / <error> element
+ * @param {string} [testName]  name of the test the element belongs to
+ */
+function failureMessage(element, testName) {
+  const attributeLines = nonBlankLines(trimmed(element.attrs.message));
+  const fromAttribute = attributeLines.length > 0 ? attributeLines[0] : '';
+  if (fromAttribute && !GENERIC_MESSAGES.has(fromAttribute.toLowerCase())) return fromAttribute;
+
+  const bodyLines = nonBlankLines(element.text.slice(0, MAX_BODY_LENGTH));
+  const namesTest = headingTest(testName);
+  const isHeading = (line) => GO_FRAMING_RE.test(line) || namesTest(line);
+  return bodyLines.find((line) => !isHeading(line)) || bodyLines[0] || fromAttribute;
+}
+
+/** Message and type of a `<failure>` / `<error>` element, self-closing or not. */
+function failureDetail(element, fallbackType, testName) {
+  return {
+    message: normalizeMessage(failureMessage(element, testName)),
+    failureType: trimmed(element.attrs.type) || fallbackType,
+  };
+}
+
+/**
+ * Identity of a test: `<context>::<name>`. The context is the first of these
+ * that is not empty: the `classname`, `class` and `suite` attributes of the
+ * test case, the names of the enclosing suites, the `file` attribute of the
+ * test case and that of the nearest enclosing suite that has one. Two tests
+ * with the same name in different suites or files therefore get different ids.
+ */
+function testId(testcase, suite) {
+  const { attrs } = testcase;
+  const name = trimmed(attrs.name) || '(unnamed)';
+  const context =
+    trimmed(attrs.classname) ||
+    trimmed(attrs.class) ||
+    trimmed(attrs.suite) ||
+    suite.label ||
+    trimmed(attrs.file) ||
+    suite.file;
+  return context ? `${context}::${name}` : name;
+}
+
+function isSkipped(testcase) {
+  return (
+    firstChild(testcase, 'skipped') !== null ||
+    SKIPPED_STATUSES.has(trimmed(testcase.attrs.status).toLowerCase())
+  );
+}
+
+/**
+ * One record for a `<testcase>`.
+ *
+ * A `<failure>` or `<error>` child decides first, whatever else is there. A
+ * test that Surefire re-ran and that passed in the end has only
+ * `<flakyFailure>` / `<flakyError>` children: it passed, and it is marked
+ * `flaky` because the same code both failed and passed in this run. Re-run
+ * elements without a final verdict (`<rerunFailure>` / `<rerunError>` alone)
+ * are taken as a failure.
+ */
+function readTestcase(testcase, suite) {
+  const id = testId(testcase, suite);
+  const name = trimmed(testcase.attrs.name);
+
+  const failure = firstChild(testcase, 'failure');
+  if (failure) return { id, outcome: 'fail', ...failureDetail(failure, 'failure', name) };
+
+  const error = firstChild(testcase, 'error');
+  if (error) return { id, outcome: 'error', ...failureDetail(error, 'error', name) };
+
+  const rerun = firstChild(testcase, 'rerunFailure', 'rerunError');
+  if (rerun) {
+    const isError = rerun.name === 'rerunError';
+    return {
+      id,
+      outcome: isError ? 'error' : 'fail',
+      ...failureDetail(rerun, isError ? 'error' : 'failure', name),
+    };
+  }
+
+  if (isSkipped(testcase)) return { id, outcome: 'skipped', message: '', failureType: '' };
+
+  const record = { id, outcome: 'pass', message: '', failureType: '' };
+  if (firstChild(testcase, 'flakyFailure', 'flakyError')) record.flaky = true;
+  return record;
+}
+
+/** A failing record for something a suite reports that no test case carries. */
+function suiteRecord(suite, what, detail) {
+  return { id: `${suite.label || '(suite)'}::(${what})`, outcome: 'error', ...detail };
+}
+
+/**
+ * Walk a `<testsuite>` (or the `<testsuites>` root), appending its records to
+ * `tests`. Returns the number of failing records found in it and below it.
+ */
+function readSuite(element, parent, tests) {
+  const name = element.name === 'testsuite' ? trimmed(element.attrs.name) : '';
+  const suite = {
+    label: [parent.label, name].filter(Boolean).join(SUITE_SEPARATOR),
+    file: trimmed(element.attrs.file) || parent.file,
+  };
+
+  let failing = 0;
+  for (const child of element.children) {
+    if (child.name === 'testcase') {
+      const record = readTestcase(child, suite);
+      if (record.outcome === 'fail' || record.outcome === 'error') failing += 1;
+      tests.push(record);
+    } else if (child.name === 'testsuite') {
+      failing += readSuite(child, suite, tests);
+    } else if (child.name === 'error' || child.name === 'failure') {
+      failing += 1;
+      tests.push(suiteRecord(suite, `suite ${child.name}`, failureDetail(child, child.name)));
+    }
+  }
+
+  // The suite counts failures that none of its test cases shows: do not let
+  // the run read as green.
+  const declared = counter(element.attrs.errors) + counter(element.attrs.failures);
+  if (declared > 0 && failing === 0) {
+    failing = 1;
+    tests.push(
+      suiteRecord(suite, 'suite failures', {
+        message: normalizeMessage(
+          `the suite reports ${counter(element.attrs.failures)} failure(s) and ` +
+            `${counter(element.attrs.errors)} error(s), but none of its test cases failed`
+        ),
+        failureType: 'suite',
+      })
+    );
+  }
+  return failing;
+}
+
+/**
+ * Parse a JUnit XML report into test records.
+ *
+ * @param {string|Uint8Array} report  the report as text, or as the bytes of
+ *   the file (decoded according to its byte order mark or XML declaration)
+ * @returns {{ tests: Array<{
+ *   id: string,
+ *   outcome: 'pass'|'fail'|'error'|'skipped',
+ *   message: string,
+ *   failureType: string,
+ *   flaky?: true
+ * }> }}
+ *   One record per `<testcase>`, in document order, plus one per failure that
+ *   a suite reports outside its test cases. The same id can appear more than
+ *   once; ./results merges them. `message` (normalized, see ./message) and
+ *   `failureType` describe a failure and are empty otherwise; they are for the
+ *   report only. `flaky` is present on a passing test that failed and was
+ *   re-run successfully within this run.
+ * @throws {JunitError} when the report is empty, not well-formed XML, or not a
+ *   JUnit report
+ */
+function parseJunit(report) {
+  let root;
+  try {
+    const text = typeof report === 'string' ? report : decodeXmlBytes(report);
+    if (!/\S/.test(text)) throw new JunitError('the file is empty');
+    root = parseXml(text);
+  } catch (e) {
+    if (e instanceof XmlError) throw new JunitError(`malformed XML: ${e.message}`);
+    throw e;
+  }
+  if (root.name !== 'testsuites' && root.name !== 'testsuite') {
+    throw new JunitError(
+      `the root element is <${root.name.slice(0, 60)}>, expected <testsuites> or <testsuite>`
+    );
+  }
+
+  const tests = [];
+  readSuite(root, { label: '', file: '' }, tests);
+  return { tests };
+}
+
+module.exports = { parseJunit, normalizeMessage, JunitError };
+
+
+/***/ },
+
+/***/ 1690
 (module) {
 
 "use strict";
 
 
 /**
- * JUnit XML report parser — dependency-free. Node (the action runs on
- * Node 24) has no built-in DOMParser, so we use a small regex-based parser
- * for the xunit schema we care about.
+ * Failure message normalization.
  *
- * Handles the standard <testsuite>/<testsuites> with <testcase> children
- * including <failure>, <error>, and <skipped> elements.
+ * A failure message is shown in the report. To make the same failure read the
+ * same from run to run, the parts that usually change between runs
+ * (timestamps, ids, addresses, temporary paths, quoted values, durations,
+ * numbers) are replaced by placeholders and the result is cut to a fixed
+ * length.
+ *
+ * The input comes from test output, so its size is not trusted: only the first
+ * MAX_INPUT_LENGTH characters are looked at, and that cut is made before any
+ * pattern runs.
  */
 
-function decodeEntities(text) {
-  return text
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
-    .replace(/&amp;/g, '&');
+/** Characters of the raw message that are examined. */
+const MAX_INPUT_LENGTH = 2000;
+
+/** Longest message returned. */
+const MAX_MESSAGE_LENGTH = 200;
+
+const TIMESTAMP_RE = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g;
+
+const UUID_RE = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
+
+const ADDRESS_RE = /\b0[xX][0-9a-fA-F]+\b/g;
+
+/** A run of characters that can make up a path. */
+const PATH_TOKEN_RE = /[^\s"'`<>()[\]{},;=|]+/g;
+
+/** Directory names that mark a path as temporary, compared in lower case. */
+const TEMP_SEGMENTS = new Set(['tmp', 'temp', '_temp', 'tmpdir']);
+
+const DOUBLE_QUOTED_RE = /"[^"]*"/g;
+/** Not an apostrophe inside a word (don't, it's) and not a possessive (tests'). */
+const SINGLE_QUOTED_RE = /(?<![\p{L}\p{N}_])'[^']*'(?![\p{L}\p{N}_])/gu;
+const BACKTICK_QUOTED_RE = /`[^`]*`/g;
+
+/** A number followed by a unit of time or size, as a whole word. */
+const QUANTITY_RE =
+  /(?<![\w.])\d+(?:\.\d+)?\s?(?:ns|us|µs|μs|ms|s|secs?|seconds?|mins?|minutes?|hours?|[kKMGT]i?[bB]|bytes?)\b/g;
+
+/** Runs of hexadecimal digits, possibly joined by hyphens (ids, hashes). */
+const HEX_GROUPS_RE = /\b[0-9a-fA-F]+(?:-[0-9a-fA-F]+)*\b/g;
+
+/** Shortest run of hexadecimal digits taken for an id or a hash. */
+const MIN_HEX_LENGTH = 7;
+
+const NUMBER_RE = /\d+(?:\.\d+)*/g;
+
+/** Every placeholder as it is written into a message, the quoted ones with their quotes. */
+const PLACEHOLDER_RE = /"<STR>"|'<STR>'|`<STR>`|<(?:TS|UUID|ADDR|TMP|N|HEX|NUM)>/g;
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
 }
 
-function normalizeMessage(msg) {
-  return (msg || '')
-    .replace(/\d+(\.\d+)?\s?(ms|s|MB|KB|GB)/g, '<N>')
-    .replace(/0x[0-9a-fA-F]+/g, '<ADDR>')
-    .replace(/\/tmp\/[^\s"'<>]+/g, '<TMP>')
-    .replace(/"[^"]*"/g, '"<STR>"')
-    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?/g, '<TS>')
-    .replace(/\d+/g, '<NUM>')
-    .trim()
-    .slice(0, 200);
+/** The first `max` UTF-16 units of `text`, without ending in half of a surrogate pair. */
+function cut(text, max) {
+  if (text.length <= max) return text;
+  const end = isHighSurrogate(text.charCodeAt(max - 1)) ? max - 1 : max;
+  return text.slice(0, end);
 }
 
 /**
- * Parse JUnit XML text into normalized test records.
- * Returns { tests: Array<{id, outcome, message, failureType}> }, one record per
- * <testcase> element (the same id can appear more than once).
- * Outcome: 'pass' | 'fail' | 'error' | 'skipped'
- * `message` and `failureType` describe a failure for the report only; no
- * decision depends on them.
+ * True for a path below a temporary directory: /tmp, /var/tmp, the macOS
+ * /var/folders tree, a Windows `Temp` directory, the runner's `_temp`.
  */
-function parseJunit(xmlText) {
-  const tests = [];
-
-  // Match each <testcase ...>...</testcase> or self-closing <testcase .../>
-  const testCaseRe = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
-  let match;
-
-  while ((match = testCaseRe.exec(xmlText)) !== null) {
-    const attrsStr = match[1];
-    const body = match[2] || '';
-
-    const attrs = parseAttributes(attrsStr);
-    const name = attrs.name || '(unnamed)';
-    const classname = attrs.classname || attrs['class'] || attrs.suite || '';
-    const id = classname ? `${classname}::${name}` : name;
-
-    let outcome = 'pass';
-    let message = '';
-    let failureType = '';
-
-    if (/<skipped\b/.test(body) || attrs.status === 'skipped') {
-      outcome = 'skipped';
-    } else if (/<failure\b/.test(body)) {
-      outcome = 'fail';
-      const m = body.match(/<failure\b([^>]*)>([\s\S]*?)(?:<\/failure>|\/>)/);
-      if (m) {
-        message = normalizeMessage(
-          decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || '')
-        );
-        failureType = parseAttributes(m[1]).type || 'failure';
-      }
-    } else if (/<error\b/.test(body)) {
-      outcome = 'error';
-      const m = body.match(/<error\b([^>]*)>([\s\S]*?)(?:<\/error>|\/>)/);
-      if (m) {
-        message = normalizeMessage(
-          decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || '')
-        );
-        failureType = parseAttributes(m[1]).type || 'error';
-      }
-    }
-
-    tests.push({ id, outcome, message, failureType });
-  }
-
-  return { tests };
+function isTempPath(token) {
+  if (!/[\\/]/.test(token) || token.includes('://')) return false;
+  const segments = token.toLowerCase().split(/[\\/]+/);
+  return segments.some(
+    (segment, i) =>
+      TEMP_SEGMENTS.has(segment) || (segment === 'var' && segments[i + 1] === 'folders')
+  );
 }
 
-function parseAttributes(str) {
-  const attrs = {};
-  const re = /(\w[\w.-]*)\s*=\s*"([^"]*)"/g;
-  let m;
-  while ((m = re.exec(str)) !== null) {
-    attrs[m[1]] = decodeEntities(m[2]);
-  }
-  return attrs;
+function replaceTempPaths(text) {
+  return text.replace(PATH_TOKEN_RE, (token) => {
+    // Punctuation that ends a sentence is not part of the path.
+    const trailing = /[.:!?]+$/.exec(token);
+    const body = trailing ? token.slice(0, trailing.index) : token;
+    return isTempPath(body) ? `<TMP>${trailing ? trailing[0] : ''}` : token;
+  });
 }
 
-module.exports = { parseJunit, normalizeMessage };
+/** An id or a hash: a long run of hexadecimal digits with both digits and letters in it. */
+function looksLikeHexId(group) {
+  return group.length >= MIN_HEX_LENGTH && /\d/.test(group) && /[a-fA-F]/.test(group);
+}
+
+/**
+ * Where to cut `text` so that at most `max` characters are left and no
+ * placeholder is cut in two: `max`, or the start of the placeholder that
+ * reaches across it.
+ */
+function cutPoint(text, max) {
+  for (const match of text.matchAll(PLACEHOLDER_RE)) {
+    if (match.index >= max) break;
+    if (match.index + match[0].length > max) return match.index;
+  }
+  return max;
+}
+
+function replaceHexIds(text) {
+  return text.replace(HEX_GROUPS_RE, (match) =>
+    match.split('-').some(looksLikeHexId) ? '<HEX>' : match
+  );
+}
+
+/**
+ * Normalize a failure message.
+ *
+ * The rules run in this order, so that an earlier, more specific one sees its
+ * text before a later one can take it apart:
+ *
+ *   1. white space is collapsed,
+ *   2. timestamps                       -> <TS>
+ *   3. UUIDs                            -> <UUID>
+ *   4. 0x... addresses                  -> <ADDR>
+ *   5. paths in a temporary directory   -> <TMP>
+ *   6. quoted values                    -> "<STR>", '<STR>', `<STR>`
+ *   7. durations and sizes (5 ms, 2 GB) -> <N>
+ *   8. hex ids and hashes               -> <HEX>
+ *   9. remaining numbers                -> <NUM>
+ *
+ * and the result is cut to MAX_MESSAGE_LENGTH characters, never in the middle
+ * of a placeholder (a quoted one includes its quotes) or of a surrogate pair,
+ * and without trailing white space.
+ *
+ * @param {unknown} message
+ * @returns {string}
+ */
+function normalizeMessage(message) {
+  if (message === null || message === undefined) return '';
+  const bounded = cut(String(message), MAX_INPUT_LENGTH);
+
+  let text = bounded.replace(/\s+/g, ' ').trim();
+  text = text.replace(TIMESTAMP_RE, '<TS>');
+  text = text.replace(UUID_RE, '<UUID>');
+  text = text.replace(ADDRESS_RE, '<ADDR>');
+  text = replaceTempPaths(text);
+  text = text.replace(DOUBLE_QUOTED_RE, '"<STR>"');
+  text = text.replace(SINGLE_QUOTED_RE, "'<STR>'");
+  text = text.replace(BACKTICK_QUOTED_RE, '`<STR>`');
+  text = text.replace(QUANTITY_RE, '<N>');
+  text = replaceHexIds(text);
+  text = text.replace(NUMBER_RE, '<NUM>');
+
+  if (text.length <= MAX_MESSAGE_LENGTH) return text;
+  // A placeholder that does not fit is left out as a whole.
+  return cut(text, cutPoint(text, MAX_MESSAGE_LENGTH)).trimEnd();
+}
+
+module.exports = { normalizeMessage, MAX_INPUT_LENGTH, MAX_MESSAGE_LENGTH };
 
 
 /***/ },
@@ -31014,20 +31782,25 @@ module.exports = { buildReport };
 /**
  * One outcome per test id for a run.
  *
- * A result file can contain the same test id more than once: parameterized
- * cases that share a name, a suite reported twice, or a reporter that emits
- * every retry. The gate works with a single outcome per id per run:
+ * The results of one run can contain the same test id more than once, in one
+ * result file or across several: parameterized cases that share a name, a
+ * suite reported twice, a report written to two places, or a reporter that
+ * emits every retry. The gate works with a single outcome per id per run:
  *
  *   - any failing instance (`fail` or `error`) makes the test `fail`,
  *   - otherwise any passing instance makes it `pass`,
  *   - otherwise every instance was skipped and it is `skipped`.
  *
  * A pass and a failure under one id in the same run is NOT taken as evidence of
- * flakiness. The result file cannot tell a retried test from several different
+ * flakiness. The results cannot tell a retried test from several different
  * parameter cases that share an id, and in the second case one of them is
  * simply broken. Treating the mix as flaky would hide that, so fail wins and
  * the test is judged like any other failing test. Retries become evidence when
- * they are separate runs of the action on the same commit (see ./detect).
+ * they are separate runs of the action on the same commit (see ./detect), or
+ * when the reporter itself says that it re-ran a failing test and that the
+ * re-run passed (Maven Surefire's flakyFailure / flakyError): such a test is
+ * a pass for this run and carries `flaky: true`, which ./history records as a
+ * failure followed by a pass.
  */
 
 function isFailing(outcome) {
@@ -31035,10 +31808,12 @@ function isFailing(outcome) {
 }
 
 /**
- * @param {Array<{id: string, outcome: string, message?: string, failureType?: string}>} tests
- * @returns {{ outcomes: Map<string, {outcome: 'pass'|'fail'|'skipped', message: string}>, duplicateIds: string[] }}
+ * @param {Array<{id: string, outcome: string, message?: string, failureType?: string, flaky?: boolean}>} tests
+ * @returns {{ outcomes: Map<string, {outcome: 'pass'|'fail'|'skipped', message: string, flaky?: true}>, duplicateIds: string[] }}
  *   `outcomes` keeps the order in which ids first appear; `message` is the
  *   detail of the first failing instance (empty when the test did not fail).
+ *   `flaky` is present only on a test that passed and that the reporter marks
+ *   as having failed before a successful re-run.
  */
 function mergeOutcomes(tests) {
   const outcomes = new Map();
@@ -31048,10 +31823,11 @@ function mergeOutcomes(tests) {
     const failing = isFailing(test.outcome);
     const outcome = failing ? 'fail' : test.outcome === 'pass' ? 'pass' : 'skipped';
     const message = failing ? test.message || test.failureType || '' : '';
+    const flaky = outcome === 'pass' && test.flaky === true;
 
     const merged = outcomes.get(test.id);
     if (!merged) {
-      outcomes.set(test.id, { outcome, message });
+      outcomes.set(test.id, flaky ? { outcome, message, flaky } : { outcome, message });
       continue;
     }
     duplicates.add(test.id);
@@ -31059,8 +31835,11 @@ function mergeOutcomes(tests) {
     if (outcome === 'fail') {
       merged.outcome = 'fail';
       merged.message = message;
+      // A failing entry under the same id decides: the test failed.
+      delete merged.flaky;
     } else if (outcome === 'pass') {
       merged.outcome = 'pass';
+      if (flaky) merged.flaky = true;
     }
   }
 
@@ -31079,6 +31858,429 @@ function countOutcomes(outcomes) {
 }
 
 module.exports = { mergeOutcomes, countOutcomes };
+
+
+/***/ },
+
+/***/ 5940
+(module) {
+
+"use strict";
+
+
+/**
+ * A small XML reader for test reports. Node has no built-in XML parser, and the
+ * part of XML that JUnit-style reports use is small enough to read directly:
+ *
+ *   - elements with single- or double-quoted attributes, self-closing or not,
+ *   - character data and CDATA sections,
+ *   - comments, processing instructions and a DOCTYPE, which are skipped,
+ *   - the five predefined entities and decimal / hexadecimal character
+ *     references,
+ *   - a leading byte order mark.
+ *
+ * The reader makes one pass over the text. Every construct is consumed once and
+ * an unterminated one ends the parse with an error, so the running time is
+ * linear in the size of the input whatever it contains.
+ *
+ * It checks well-formedness as far as the structure goes (one root element,
+ * balanced and properly nested tags, quoted attribute values, terminated
+ * comments and CDATA sections) and throws an XmlError otherwise. It is
+ * deliberately lenient about details that do not affect the structure: names
+ * are not validated, DTD-defined entities are left as written, and a character
+ * XML does not allow is replaced by U+FFFD instead of being rejected.
+ */
+
+/** Deepest element nesting accepted; real reports nest a handful of levels. */
+const MAX_DEPTH = 200;
+
+const REPLACEMENT = '\uFFFD';
+
+const NAMED_ENTITIES = Object.freeze({ lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" });
+
+/**
+ * Characters XML 1.0 does not allow in a document: C0 controls other than tab,
+ * line feed and carriage return, U+FFFE, U+FFFF and (with the `u` flag, which
+ * reads a well-formed pair as one character) unpaired surrogates.
+ */
+const INVALID_CHARS = '\\0-\\x08\\x0B\\x0C\\x0E-\\x1F\\uD800-\\uDFFF\\uFFFE\\uFFFF';
+const INVALID_CHAR_RE = new RegExp(`[${INVALID_CHARS}]`, 'gu');
+
+/** One reference, or one character that is not allowed. Each match is decided in a single pass. */
+const REFERENCE_RE = new RegExp(
+  `&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|(lt|gt|amp|quot|apos));|[${INVALID_CHARS}]`,
+  'gu'
+);
+
+/**
+ * A malformed document. When the position is known, `message` ends with the
+ * line and column of the problem.
+ */
+class XmlError extends Error {
+  constructor(message, text, offset) {
+    const position = text === undefined ? null : locate(text, offset);
+    super(position ? `${message} (line ${position.line}, column ${position.column})` : message);
+    this.name = 'XmlError';
+    this.line = position ? position.line : null;
+    this.column = position ? position.column : null;
+  }
+}
+
+/** Longest name quoted in an error message; the rest of a longer one is cut. */
+const MAX_SHOWN_NAME = 60;
+
+/** A tag or attribute name from the document, shortened for an error message. */
+function shown(name) {
+  return name.length > MAX_SHOWN_NAME ? `${name.slice(0, MAX_SHOWN_NAME)}...` : name;
+}
+
+/** 1-based line and column of `offset`. Only computed when an error is raised. */
+function locate(text, offset) {
+  let line = 1;
+  let lineStart = 0;
+  for (let i = text.indexOf('\n'); i !== -1 && i < offset; i = text.indexOf('\n', i + 1)) {
+    line += 1;
+    lineStart = i + 1;
+  }
+  return { line, column: offset - lineStart + 1 };
+}
+
+function isValidCodePoint(code) {
+  if (code === 0x9 || code === 0xa || code === 0xd) return true;
+  if (code >= 0x20 && code <= 0xd7ff) return true;
+  if (code >= 0xe000 && code <= 0xfffd) return true;
+  return code >= 0x10000 && code <= 0x10ffff;
+}
+
+/**
+ * Decode character data or an attribute value: predefined entities and numeric
+ * character references are replaced, exactly once (`&amp;lt;` becomes `&lt;`).
+ * A reference to a character XML does not allow (`&#0;`, a surrogate, a value
+ * past U+10FFFF) and a raw character of that kind become U+FFFD. Anything else
+ * that starts with `&` is left as written.
+ */
+function decodeText(raw) {
+  if (raw === '') return raw;
+  return raw.replace(REFERENCE_RE, (match, decimal, hex, named) => {
+    if (named) return NAMED_ENTITIES[named];
+    if (decimal === undefined && hex === undefined) return REPLACEMENT;
+    // An absurdly long digit run parses to Infinity, which is not a valid code point.
+    const code = decimal !== undefined ? parseInt(decimal, 10) : parseInt(hex, 16);
+    return isValidCodePoint(code) ? String.fromCodePoint(code) : REPLACEMENT;
+  });
+}
+
+/** CDATA content is literal text: nothing is decoded, only invalid characters are replaced. */
+function cleanLiteral(raw) {
+  return raw.replace(INVALID_CHAR_RE, REPLACEMENT);
+}
+
+/**
+ * Attribute values: a literal tab or line break counts as a space (XML
+ * attribute-value normalization); one written as a character reference is kept.
+ */
+function decodeAttribute(raw) {
+  return decodeText(raw.replace(/[\t\n\r]/g, ' '));
+}
+
+const TAB = 0x9;
+const LF = 0xa;
+const CR = 0xd;
+const SPACE = 0x20;
+const DOUBLE_QUOTE = 0x22;
+const SINGLE_QUOTE = 0x27;
+const SLASH = 0x2f;
+const LESS_THAN = 0x3c;
+const EQUALS = 0x3d;
+const GREATER_THAN = 0x3e;
+const OPEN_BRACKET = 0x5b;
+const CLOSE_BRACKET = 0x5d;
+const BOM = 0xfeff;
+
+function isSpace(code) {
+  return code === SPACE || code === TAB || code === LF || code === CR;
+}
+
+function isQuote(code) {
+  return code === DOUBLE_QUOTE || code === SINGLE_QUOTE;
+}
+
+/** Characters that end a tag or attribute name. */
+function endsName(code) {
+  return (
+    isSpace(code) ||
+    isQuote(code) ||
+    code === SLASH ||
+    code === GREATER_THAN ||
+    code === EQUALS ||
+    code === LESS_THAN
+  );
+}
+
+function skipSpaces(text, from) {
+  let i = from;
+  while (i < text.length && isSpace(text.charCodeAt(i))) i += 1;
+  return i;
+}
+
+function nameEnd(text, from) {
+  let i = from;
+  while (i < text.length && !endsName(text.charCodeAt(i))) i += 1;
+  return i;
+}
+
+/** Index just past the construct that starts at `start` and ends with `terminator`. */
+function skipPast(text, start, from, terminator, what) {
+  const end = text.indexOf(terminator, from);
+  if (end === -1) throw new XmlError(`Unterminated ${what}`, text, start);
+  return end + terminator.length;
+}
+
+/**
+ * Index just past a `<!DOCTYPE ...>` (or any other `<!...>` declaration): the
+ * first `>` that is outside quotes and outside an internal subset in brackets.
+ */
+function skipDeclaration(text, start) {
+  let depth = 0;
+  for (let i = start + 2; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (isQuote(code)) {
+      const close = text.indexOf(text[i], i + 1);
+      if (close === -1) break;
+      i = close;
+    } else if (code === OPEN_BRACKET) depth += 1;
+    else if (code === CLOSE_BRACKET) depth -= 1;
+    else if (code === GREATER_THAN && depth <= 0) return i + 1;
+  }
+  throw new XmlError('Unterminated declaration', text, start);
+}
+
+/**
+ * Read the start tag at `start` (which points at its `<`).
+ * @returns {{ element: object, selfClosing: boolean, next: number }}
+ */
+function readStartTag(text, start) {
+  const nameStop = nameEnd(text, start + 1);
+  const name = text.slice(start + 1, nameStop);
+  if (name === '') {
+    throw new XmlError('Unexpected "<" (it must be written as &lt; in text)', text, start);
+  }
+
+  const attrs = Object.create(null);
+  let i = nameStop;
+  for (;;) {
+    i = skipSpaces(text, i);
+    if (i >= text.length) throw new XmlError(`Unterminated <${shown(name)}> tag`, text, start);
+
+    const code = text.charCodeAt(i);
+    if (code === GREATER_THAN) {
+      return { element: newElement(name, attrs, start), selfClosing: false, next: i + 1 };
+    }
+    if (code === SLASH) {
+      if (text.charCodeAt(i + 1) !== GREATER_THAN) {
+        throw new XmlError(`Expected ">" after "/" in the <${shown(name)}> tag`, text, i);
+      }
+      return { element: newElement(name, attrs, start), selfClosing: true, next: i + 2 };
+    }
+
+    const attrStop = nameEnd(text, i);
+    const attrName = text.slice(i, attrStop);
+    if (attrName === '') throw new XmlError(`Malformed <${shown(name)}> tag`, text, i);
+
+    i = skipSpaces(text, attrStop);
+    // The input ends inside the tag: say so, the attribute is not the problem.
+    if (i >= text.length) throw new XmlError(`Unterminated <${shown(name)}> tag`, text, start);
+    if (text.charCodeAt(i) !== EQUALS) {
+      throw new XmlError(
+        `Attribute "${shown(attrName)}" of <${shown(name)}> has no value`,
+        text,
+        attrStop
+      );
+    }
+    i = skipSpaces(text, i + 1);
+    if (i >= text.length) throw new XmlError(`Unterminated <${shown(name)}> tag`, text, start);
+    if (!isQuote(text.charCodeAt(i))) {
+      throw new XmlError(
+        `The value of attribute "${shown(attrName)}" of <${shown(name)}> is not quoted`,
+        text,
+        i
+      );
+    }
+    const close = text.indexOf(text[i], i + 1);
+    if (close === -1) {
+      throw new XmlError(
+        `Unterminated value of attribute "${shown(attrName)}" of <${shown(name)}>`,
+        text,
+        i
+      );
+    }
+    if (attrName in attrs) {
+      throw new XmlError(
+        `Attribute "${shown(attrName)}" appears twice in the <${shown(name)}> tag`,
+        text,
+        start
+      );
+    }
+    attrs[attrName] = decodeAttribute(text.slice(i + 1, close));
+    i = close + 1;
+  }
+}
+
+function newElement(name, attrs, offset) {
+  return { name, attrs, children: [], text: '', offset };
+}
+
+/**
+ * Parse an XML document into a tree.
+ *
+ * @param {string} text  the document; a leading byte order mark is ignored
+ * @param {{ maxDepth?: number }} [options]
+ * @returns {{ name: string, attrs: Object<string, string>, children: object[], text: string }}
+ *   the root element. `attrs` has no prototype, `children` holds the child
+ *   elements in document order and `text` is the element's own character data
+ *   (text and CDATA directly inside it, decoded), without that of its children.
+ * @throws {XmlError} when the document is not well-formed
+ */
+function parseXml(text, { maxDepth = MAX_DEPTH } = {}) {
+  if (typeof text !== 'string') throw new TypeError('parseXml expects a string');
+
+  const stack = [];
+  let root = null;
+  let pos = text.charCodeAt(0) === BOM ? 1 : 0;
+
+  const current = () => stack[stack.length - 1];
+
+  while (pos < text.length) {
+    const lt = text.indexOf('<', pos);
+    const textEnd = lt === -1 ? text.length : lt;
+
+    if (textEnd > pos) {
+      const raw = text.slice(pos, textEnd);
+      if (stack.length > 0) current().text += decodeText(raw);
+      else if (/\S/.test(raw)) {
+        throw new XmlError(
+          root
+            ? 'Unexpected text after the root element'
+            : 'Unexpected text before the root element',
+          text,
+          pos + raw.search(/\S/)
+        );
+      }
+    }
+    if (lt === -1) break;
+
+    if (text.startsWith('<!--', lt)) {
+      pos = skipPast(text, lt, lt + 4, '-->', 'comment');
+    } else if (text.startsWith('<![CDATA[', lt)) {
+      if (stack.length === 0) {
+        throw new XmlError('CDATA section outside the root element', text, lt);
+      }
+      pos = skipPast(text, lt, lt + 9, ']]>', 'CDATA section');
+      current().text += cleanLiteral(text.slice(lt + 9, pos - 3));
+    } else if (text.startsWith('<?', lt)) {
+      pos = skipPast(text, lt, lt + 2, '?>', 'processing instruction');
+    } else if (text.startsWith('<!', lt)) {
+      pos = skipDeclaration(text, lt);
+    } else if (text.charCodeAt(lt + 1) === SLASH) {
+      const gt = text.indexOf('>', lt + 2);
+      if (gt === -1) throw new XmlError('Unterminated end tag', text, lt);
+      const name = text.slice(lt + 2, gt).trim();
+      const open = current();
+      if (!open) throw new XmlError(`Unexpected </${shown(name)}>: no element is open`, text, lt);
+      if (open.name !== name) {
+        const opened = locate(text, open.offset);
+        throw new XmlError(
+          `Unexpected </${shown(name)}>: <${shown(open.name)}> (opened at line ${opened.line}) is not closed`,
+          text,
+          lt
+        );
+      }
+      stack.pop();
+      pos = gt + 1;
+    } else {
+      const { element, selfClosing, next } = readStartTag(text, lt);
+      if (stack.length > 0) current().children.push(element);
+      else if (root) throw new XmlError('More than one root element', text, lt);
+      else root = element;
+
+      if (!selfClosing) {
+        if (stack.length >= maxDepth) {
+          throw new XmlError(`Elements are nested more than ${maxDepth} levels deep`, text, lt);
+        }
+        stack.push(element);
+      }
+      pos = next;
+    }
+  }
+
+  if (stack.length > 0) {
+    const open = current();
+    const opened = locate(text, open.offset);
+    throw new XmlError(
+      `Unexpected end of file: <${shown(open.name)}> (opened at line ${opened.line}) is not closed`,
+      text,
+      text.length
+    );
+  }
+  if (!root) throw new XmlError('No root element', text, text.length);
+  return root;
+}
+
+// --- Bytes to text -----------------------------------------------------------
+
+/** How much of the file is searched for the XML declaration. */
+const DECLARATION_BYTES = 256;
+
+function startsWithBytes(bytes, prefix) {
+  return prefix.every((byte, i) => bytes[i] === byte);
+}
+
+/**
+ * The encoding of an XML file: from its byte order mark, else from the shape
+ * of its first characters (UTF-16 without a mark), else from the `encoding`
+ * of the XML declaration, else UTF-8.
+ */
+function detectEncoding(bytes) {
+  if (startsWithBytes(bytes, [0xef, 0xbb, 0xbf])) return 'utf-8';
+  if (startsWithBytes(bytes, [0xff, 0xfe])) return 'utf-16le';
+  if (startsWithBytes(bytes, [0xfe, 0xff])) return 'utf-16be';
+  if (startsWithBytes(bytes, [LESS_THAN, 0x00])) return 'utf-16le';
+  if (startsWithBytes(bytes, [0x00, LESS_THAN])) return 'utf-16be';
+
+  const head = Buffer.from(bytes.subarray(0, DECLARATION_BYTES)).toString('latin1');
+  const declared = /^\s*<\?xml\s[^>]*?\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(head);
+  const label = declared ? (declared[1] || declared[2] || '').trim().toLowerCase() : '';
+  // The bytes are not UTF-16 (checked above), whatever the declaration says.
+  return label === '' || label.startsWith('utf-16') ? 'utf-8' : label;
+}
+
+/**
+ * Decode the bytes of an XML file. Bytes that are not valid in the encoding
+ * become U+FFFD; the byte order mark, if any, is removed.
+ *
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ * @throws {XmlError} when the file declares an encoding this runtime does not know
+ */
+function decodeXmlBytes(bytes) {
+  const encoding = detectEncoding(bytes);
+  let decoder;
+  try {
+    decoder = new TextDecoder(encoding);
+  } catch {
+    throw new XmlError(`Unsupported encoding "${shown(encoding)}" in the XML declaration`);
+  }
+  return decoder.decode(bytes);
+}
+
+module.exports = {
+  MAX_DEPTH,
+  XmlError,
+  parseXml,
+  decodeText,
+  decodeXmlBytes,
+  detectEncoding,
+};
 
 
 /***/ },

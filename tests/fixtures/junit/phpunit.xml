@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="" tests="7" assertions="8" errors="1" warnings="0" failures="2" skipped="1" time="0.027">
+    <testsuite name="unit" tests="7" assertions="8" errors="1" warnings="0" failures="2" skipped="1" time="0.027">
+      <testsuite name="Tests\Unit\CartTest" file="/app/tests/Unit/CartTest.php" tests="5" assertions="5" errors="0" warnings="0" failures="2" skipped="0" time="0.016">
+        <testcase name="testAdd" class="Tests\Unit\CartTest" classname="Tests.Unit.CartTest" file="/app/tests/Unit/CartTest.php" line="12" assertions="1" time="0.004"/>
+        <testsuite name="Tests\Unit\CartTest::testTotal" tests="2" assertions="2" errors="0" warnings="0" failures="1" skipped="0" time="0.006">
+          <testcase name="testTotal with data set &quot;empty&quot;" class="Tests\Unit\CartTest" classname="Tests.Unit.CartTest" file="/app/tests/Unit/CartTest.php" line="20" assertions="1" time="0.003"/>
+          <testcase name="testTotal with data set &quot;taxed&quot;" class="Tests\Unit\CartTest" classname="Tests.Unit.CartTest" file="/app/tests/Unit/CartTest.php" line="20" assertions="1" time="0.003">
+            <failure type="PHPUnit\Framework\ExpectationFailedException">Tests\Unit\CartTest::testTotal with data set "taxed"
+Failed asserting that 41 matches expected 42.
+
+/app/tests/Unit/CartTest.php:24
+</failure>
+          </testcase>
+        </testsuite>
+        <testsuite name="Tests\Unit\CartTest::testDiscount" tests="2" assertions="2" errors="0" warnings="0" failures="1" skipped="0" time="0.006">
+          <testcase name="testDiscount with data set #0" class="Tests\Unit\CartTest" classname="Tests.Unit.CartTest" file="/app/tests/Unit/CartTest.php" line="31" assertions="1" time="0.003"/>
+          <testcase name="testDiscount with data set #1" class="Tests\Unit\CartTest" classname="Tests.Unit.CartTest" file="/app/tests/Unit/CartTest.php" line="31" assertions="1" time="0.003">
+            <failure type="PHPUnit\Framework\ExpectationFailedException">Tests\Unit\CartTest::testDiscount with data set #1 (100, 'SAVE10', 90)
+Failed asserting that false is true.
+
+/app/tests/Unit/CartTest.php:35
+</failure>
+          </testcase>
+        </testsuite>
+      </testsuite>
+      <testsuite name="Tests\Unit\MoneyTest" file="/app/tests/Unit/MoneyTest.php" tests="2" assertions="3" errors="1" warnings="0" failures="0" skipped="1" time="0.011">
+        <testcase name="testAdd" class="Tests\Unit\MoneyTest" classname="Tests.Unit.MoneyTest" file="/app/tests/Unit/MoneyTest.php" line="9" assertions="3" time="0.010">
+          <error type="DivisionByZeroError">Tests\Unit\MoneyTest::testAdd
+DivisionByZeroError: Division by zero
+
+/app/src/Money.php:31
+</error>
+        </testcase>
+        <testcase name="testRound" class="Tests\Unit\MoneyTest" classname="Tests.Unit.MoneyTest" file="/app/tests/Unit/MoneyTest.php" line="18" assertions="0" time="0.001">
+          <skipped/>
+        </testcase>
+      </testsuite>
+    </testsuite>
+  </testsuite>
+</testsuites>

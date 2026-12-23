@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="4" failures="1" errors="0" time="1.207">
+  <testsuite name="cart" errors="0" failures="1" skipped="1" timestamp="2026-03-04T10:11:12" time="0.611" tests="3">
+    <testcase classname="cart adds an item" name="cart adds an item" time="0.004">
+    </testcase>
+    <testcase classname="cart totals &gt; 0 after adding" name="cart totals &gt; 0 after adding" time="0.012">
+      <failure>Error: expect(received).toBe(expected) // Object.is equality
+
+Expected: 42
+Received: 41
+    at Object.&lt;anonymous&gt; (/home/runner/work/shop/shop/tests/cart.test.js:17:23)</failure>
+    </testcase>
+    <testcase classname="cart applies coupons" name="cart applies coupons" time="0">
+      <skipped/>
+    </testcase>
+  </testsuite>
+  <testsuite name="format" errors="0" failures="0" skipped="0" timestamp="2026-03-04T10:11:13" time="0.201" tests="1">
+    <testcase classname="format renders &lt;br/&gt; tags" name="format renders &lt;br/&gt; tags" time="0.002">
+      <system-out><![CDATA[log: <failure> was expected here, </testcase> too]]></system-out>
+    </testcase>
+  </testsuite>
+</testsuites>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.RetryTest" time="1.5" tests="3" errors="0" skipped="0" failures="1">
+  <testcase name="passesOnSecondTry" classname="com.example.RetryTest" time="0.2">
+    <flakyFailure message="expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError">
+      <stackTrace><![CDATA[org.opentest4j.AssertionFailedError: expected: <true> but was: <false>]]></stackTrace>
+      <system-out><![CDATA[attempt 1]]></system-out>
+    </flakyFailure>
+  </testcase>
+  <testcase name="errorsThenPasses" classname="com.example.RetryTest" time="0.2">
+    <flakyError message="connection reset" type="java.net.SocketException">java.net.SocketException: connection reset</flakyError>
+  </testcase>
+  <testcase name="failsEveryTime" classname="com.example.RetryTest" time="0.3">
+    <failure message="always broken" type="java.lang.AssertionError">java.lang.AssertionError: always broken</failure>
+    <rerunFailure message="always broken" type="java.lang.AssertionError">java.lang.AssertionError: always broken</rerunFailure>
+    <rerunFailure message="always broken" type="java.lang.AssertionError">java.lang.AssertionError: always broken</rerunFailure>
+  </testcase>
+</testsuite>

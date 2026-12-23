@@ -10,7 +10,7 @@ inputs:
     required: false
     default: '.'
   result-file:
-    description: 'Path to the JUnit XML result file the command writes (auto-detected if not set). The file must be written by this run: a missing file, or one left over from an earlier run, fails the step.'
+    description: 'JUnit XML result files the command writes: one path or pattern per line (* and ? within a name, ** for any number of directories), resolved against the directory the action runs in. All files are read and merged. Auto-detected under workdir if not set (junit.xml, test-results/junit.xml, results.xml, Maven surefire/failsafe reports, Gradle build/test-results). Every entry must name a file written by this run: a missing file, one left over from an earlier run, or one that is not a well-formed JUnit XML report fails the step.'
     required: false
     default: ''
   history-file:
