@@ -395,6 +395,9 @@ describe('output of the test command', () => {
 });
 
 describe('command that cannot be started', () => {
+  // No bash here, so the shell is sh on every machine that runs the tests.
+  const NO_BASH_PATH = '/nonexistent-flaky-gate-bin';
+
   test('fails the step with a message naming the command, and sets outputs', async () => {
     // A leftover, all-passing result file must not be used.
     const t = setup({
@@ -424,7 +427,7 @@ describe('command that cannot be started', () => {
     const spawn = () => {
       throw new Error('spawn EACCES');
     };
-    await run({ core, spawn, github: {}, env: { PATH: '/usr/bin' }, platform: 'linux' });
+    await run({ core, spawn, github: {}, env: { PATH: NO_BASH_PATH }, platform: 'linux' });
 
     expect(core.calls.failed).toEqual([
       `Test command could not be started: "run-tests --all" (workdir: ${tmp}, shell: sh): spawn EACCES`,
@@ -447,7 +450,7 @@ describe('command that cannot be started', () => {
     'a working directory that %s is named as the cause and nothing is started',
     async (_, make) => {
       const workdir = make();
-      const t = setup({ inputs: { workdir }, command: () => 0 });
+      const t = setup({ inputs: { workdir }, env: { PATH: NO_BASH_PATH }, command: () => 0 });
       await t.go();
 
       expect(t.spawn.calls).toEqual([]);
