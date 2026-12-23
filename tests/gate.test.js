@@ -3222,3 +3222,79 @@ describe('decideGate', () => {
     expect(decide({ exitCode: 0, counts: parsed })).toEqual({ reasons: [], message });
   });
 });
+
+describe('text from the results in the log', () => {
+  // A test name with a line break in it, followed by what the runner would
+  // read as a command if it started a line of the log.
+  const FORGED = '::error file=README.md,line=1::forged annotation';
+  const NAME = `evil&#10;${FORGED}&#13;&#10;##[error]forged too`;
+  const ID = `suite::evil\n${FORGED}\r\n##[error]forged too`;
+
+  /** Every line the action wrote, whatever it was written with. */
+  function loggedLines(core) {
+    return [...core.calls.info, ...core.calls.warnings, ...core.calls.failed].flatMap((message) =>
+      String(message).split(/\r\n|\r|\n/)
+    );
+  }
+
+  function expectNoForgedLine(core) {
+    const lines = loggedLines(core);
+    expect(lines.join('\n')).toContain('forged annotation');
+    for (const line of lines) expect(line).not.toMatch(/^\s*(::|##\[)/);
+  }
+
+  test('a failing test cannot write a workflow command through its name', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: NAME, outcome: 'fail', message: `x\n${FORGED}` }]);
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.outputs['deterministic-failures']).toBe(1);
+    expectNoForgedLine(t.core);
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).not.toMatch(/[\r\n]/);
+    // The report is the only message of more than one line.
+    const multiLine = t.core.calls.info.filter((message) => /[\r\n]/.test(message));
+    expect(multiLine).toEqual([t.core.calls.state.report]);
+  });
+
+  test('a test added to the quarantine is named on one line', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: NAME, outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    writeHistory(t.paths.history, { [ID]: 'PFPFP' });
+    await t.go();
+
+    expect(Object.keys(readJson(t.paths.quarantine).quarantined)).toEqual([ID]);
+    const line = t.core.calls.info.find((message) => message.startsWith('Quarantined 1 flaky'));
+    expect(line).toBe(`Quarantined 1 flaky test: suite::evil ${FORGED} ##[error]forged too.`);
+    expectNoForgedLine(t.core);
+  });
+
+  test('a test released from the quarantine is named on one line', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: NAME }]);
+        return 0;
+      },
+    });
+    writeHistory(t.paths.history, { [ID]: 'P'.repeat(30) });
+    saveQuarantine(t.paths.quarantine, {
+      version: 1,
+      quarantined: { [ID]: { reason: 'manual', addedAt: '2026-01-01T00:00:00.000Z' } },
+      detected: {},
+    });
+    await t.go();
+
+    const line = t.core.calls.info.find((message) => message.startsWith('Released 1 test'));
+    expect(line).toContain(`: suite::evil ${FORGED} ##[error]forged too.`);
+    expect(line).not.toMatch(/[\r\n]/);
+    expectNoForgedLine(t.core);
+  });
+});

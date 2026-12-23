@@ -387,6 +387,33 @@ describe('action entry point', () => {
   });
 });
 
+describe('text from the results', () => {
+  // A test whose name has a line break followed by what the runner would read
+  // as a command, and whose failure message is markdown and HTML.
+  const HOSTILE =
+    '<testsuite><testcase classname="s" name="evil&#10;::error file=README.md,line=1::forged annotation">' +
+    '<failure type="E">oops | &lt;img src=x&gt; @octocat `[a](https://example.test)</failure>' +
+    '</testcase></testsuite>';
+
+  test('cannot write workflow commands to the log or markup to the report', () => {
+    const r = runAction({ command: testCommand('hostile.js', HOSTILE, 1) });
+
+    expect(r.status).toBe(1);
+    expect(r.outputs['deterministic-failures']).toBe('1');
+    expect(r.log).toContain('forged annotation');
+    const commands = r.log.split(/\r?\n/).filter((line) => /^\s*(::|##\[)/.test(line));
+    // The one command in the log is the gate's own error, on one line.
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatch(/^::error::Gate failed: 1 test failed in this run/);
+
+    const summary = fs.readFileSync(r.files.summary, 'utf8');
+    expect(summary).toContain(
+      '- `s::evil ::error file=README.md,line=1::forged annotation`: ' +
+        "`oops | <img src=x> @octocat '[a](https://example.test)`"
+    );
+  });
+});
+
 describe('output of the command', () => {
   test('stdout and stderr reach the log unchanged, between the start and end lines', () => {
     const noisy = script(

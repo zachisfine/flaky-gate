@@ -5,13 +5,16 @@
 
 const { run } = require('./gate');
 
-// The @actions/* toolkit packages are ESM-only, so they cannot be require()d
-// from this CommonJS module. They are loaded with import() instead; the
-// webpackMode hint makes ncc inline them so dist stays a single file.
+// @actions/core is ESM-only, so it cannot be require()d from this CommonJS
+// module. It is loaded with import() instead; the webpackMode hint makes ncc
+// inline it so dist stays a single file.
 async function loadToolkit() {
   return {
     core: await import(/* webpackMode: "eager" */ '@actions/core'),
-    github: await import(/* webpackMode: "eager" */ '@actions/github'),
+    // The two facts about the run that the gate uses, as the runner provides them.
+    github: {
+      context: { sha: process.env.GITHUB_SHA, eventName: process.env.GITHUB_EVENT_NAME },
+    },
   };
 }
 

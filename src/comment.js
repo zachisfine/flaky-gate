@@ -1,0 +1,371 @@
+'use strict';
+
+/**
+ * The PR comment: the report of the main step, kept in one comment per pull
+ * request that is updated in place on every run.
+ *
+ * It is posted only when all of these hold: the `github-token` input is set
+ * (no other token is ever used), the event carries a pull request, and the
+ * main step saved a report. Anything else is a logged skip.
+ *
+ * Nothing here can fail the job: every problem (network, HTTP status, a
+ * malformed event payload, a missing variable) ends in a warning.
+ *
+ * Nothing here loads the toolkit or touches the process: `postReport` receives
+ * `core`, `fetch` and the environment, so it can be exercised with fakes.
+ * src/post.js wires in the real ones.
+ */
+
+const fs = require('fs');
+
+const { logValue } = require('./sanitize');
+
+/**
+ * First line of the comment, invisible when rendered. A comment that starts
+ * with it is the one this action updates.
+ */
+const MARKER = '<!-- flaky-gate:report -->';
+
+/**
+ * Longest comment body sent. GitHub rejects a body of more than 65536
+ * characters; the difference leaves room for any way of counting them.
+ */
+const MAX_BODY_LENGTH = 65000;
+
+const DEFAULT_API_URL = 'https://api.github.com';
+const API_VERSION = '2022-11-28';
+const USER_AGENT = 'flaky-gate';
+
+/** Comments requested per page, and the most pages read to find the comment. */
+const PER_PAGE = 100;
+const MAX_PAGES = 50;
+
+/** A request that takes longer is abandoned, so the post step cannot hang the job. */
+const REQUEST_TIMEOUT_MS = 15000;
+
+const PERMISSIONS_HINT =
+  'Give the job "permissions: pull-requests: write" (or "issues: write") and pass a token ' +
+  'that has it.';
+const FORK_HINT =
+  'For a pull request from a fork (and for Dependabot pull requests) the GITHUB_TOKEN of a ' +
+  '"pull_request" run is read-only whatever the workflow asks for, so the comment cannot be ' +
+  'posted there.';
+const SUMMARY_HINT = 'The report is in the job summary.';
+
+/** A response of the API that is not a success. */
+class ApiError extends Error {
+  constructor(method, status, apiMessage, rateLimited) {
+    super(`${method} request failed with HTTP ${status}${apiMessage ? `: ${apiMessage}` : ''}`);
+    this.name = 'ApiError';
+    this.status = status;
+    this.apiMessage = apiMessage;
+    this.rateLimited = rateLimited;
+  }
+}
+
+function errorMessage(e) {
+  return e && e.message ? e.message : String(e);
+}
+
+/**
+ * The base URL of the REST API: GITHUB_API_URL, which the runner sets to the
+ * API of the instance the job belongs to (GitHub Enterprise Server, GHE.com),
+ * or api.github.com when it is not set. The token is only ever sent there.
+ */
+function apiBaseUrl(env) {
+  const raw = String(env.GITHUB_API_URL || '').trim() || DEFAULT_API_URL;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`GITHUB_API_URL is not a URL: "${logValue(raw)}"`);
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error(`GITHUB_API_URL is not an http(s) URL: "${logValue(raw)}"`);
+  }
+  return raw.replace(/\/+$/, '');
+}
+
+/** The event payload at GITHUB_EVENT_PATH; an empty object when there is none. */
+function readEventPayload(env, readFile) {
+  const file = env.GITHUB_EVENT_PATH;
+  if (!file) return {};
+  let text;
+  try {
+    text = readFile(file, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return {};
+    throw new Error(`could not read the event payload (GITHUB_EVENT_PATH): ${errorMessage(e)}`, {
+      cause: e,
+    });
+  }
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch (e) {
+    throw new Error(`the event payload (GITHUB_EVENT_PATH) is not valid JSON: ${errorMessage(e)}`, {
+      cause: e,
+    });
+  }
+  return payload !== null && typeof payload === 'object' ? payload : {};
+}
+
+/**
+ * Owner and name of the repository of the run: GITHUB_REPOSITORY, or the
+ * repository of the event payload when that is not set.
+ */
+function repository(env, payload) {
+  const slug = String(env.GITHUB_REPOSITORY || '').trim();
+  if (slug) {
+    const parts = slug.split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      throw new Error(`GITHUB_REPOSITORY is not "owner/name": "${logValue(slug)}"`);
+    }
+    return { owner: parts[0], repo: parts[1] };
+  }
+  const repo = payload.repository;
+  if (repo && repo.owner && typeof repo.owner.login === 'string' && typeof repo.name === 'string') {
+    return { owner: repo.owner.login, repo: repo.name };
+  }
+  throw new Error('GITHUB_REPOSITORY is not set and the event payload names no repository');
+}
+
+/** True when the pull request's branch is known to be in another repository. */
+function isFromFork(pullRequest) {
+  const head = pullRequest.head && pullRequest.head.repo && pullRequest.head.repo.full_name;
+  const base = pullRequest.base && pullRequest.base.repo && pullRequest.base.repo.full_name;
+  return Boolean(head && base && head !== base);
+}
+
+/** A link to the run, whose page shows the job summary; '' when the run is not known. */
+function runUrl(env, { owner, repo }) {
+  const server = String(env.GITHUB_SERVER_URL || '').replace(/\/+$/, '');
+  const runId = String(env.GITHUB_RUN_ID || '');
+  if (!/^https?:\/\/[^\s<>()[\]]+$/.test(server) || !/^\d+$/.test(runId)) return '';
+  return `${server}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}`;
+}
+
+/**
+ * The comment body: the marker and the report, in at most `limit` characters.
+ * A report that does not fit is cut at the end of a line (so no code span or
+ * table row is cut in two) and followed by a notice that says where the rest
+ * is. The marker is the first line either way.
+ */
+function buildBody(report, { summaryUrl = '', limit = MAX_BODY_LENGTH } = {}) {
+  const head = `${MARKER}\n`;
+  const text = String(report).trim();
+  if (head.length + text.length <= limit) return head + text;
+
+  const where = summaryUrl ? `[job summary](${summaryUrl})` : 'job summary';
+  const notice =
+    '\n\n---\n' +
+    `**This report was truncated** because it is too long for a comment. The ${where} has all of it.`;
+  const room = Math.max(0, limit - head.length - notice.length);
+  let kept = text.slice(0, room);
+  const lastBreak = kept.lastIndexOf('\n');
+  // Without a line break to cut at, nothing of a line that long is kept.
+  kept = lastBreak === -1 ? '' : kept.slice(0, lastBreak);
+  return head + kept.trimEnd() + notice;
+}
+
+/** What the API said went wrong, on one line; '' when the response says nothing. */
+async function readApiMessage(response) {
+  let text;
+  try {
+    text = await response.text();
+  } catch {
+    return '';
+  }
+  try {
+    const data = JSON.parse(text);
+    if (data && typeof data.message === 'string') return logValue(data.message);
+  } catch {
+    // Not JSON (an HTML error page of a proxy, say): the status has to do.
+  }
+  return '';
+}
+
+function isRateLimited(response, apiMessage) {
+  const remaining = response.headers && response.headers.get('x-ratelimit-remaining');
+  return remaining === '0' || /rate limit/i.test(apiMessage);
+}
+
+/**
+ * One request to the REST API. Resolves with the response; rejects with an
+ * ApiError for a response that is not a success, and with the error of
+ * `fetch` when there was no response (network failure, timeout).
+ */
+async function apiRequest({ fetch, token }, method, url, body) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'X-GitHub-Api-Version': API_VERSION,
+    'User-Agent': USER_AGENT,
+  };
+  const init = { method, headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    const apiMessage = await readApiMessage(response);
+    throw new ApiError(method, response.status, apiMessage, isRateLimited(response, apiMessage));
+  }
+  return response;
+}
+
+/**
+ * The id of the comment this action posted on the pull request earlier, or
+ * null. Reads the comments page by page until one starts with the marker.
+ */
+async function findReportComment(api, commentsUrl) {
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const response = await apiRequest(
+      api,
+      'GET',
+      `${commentsUrl}?per_page=${PER_PAGE}&page=${page}`
+    );
+    let comments;
+    try {
+      comments = await response.json();
+    } catch (e) {
+      throw new Error(`the list of comments returned by the API is not JSON: ${errorMessage(e)}`, {
+        cause: e,
+      });
+    }
+    if (!Array.isArray(comments)) {
+      throw new Error('the list of comments returned by the API is not a list');
+    }
+    const found = comments.find(
+      (comment) =>
+        comment &&
+        typeof comment.body === 'string' &&
+        comment.body.startsWith(MARKER) &&
+        Number.isSafeInteger(comment.id)
+    );
+    if (found) return found.id;
+    if (comments.length < PER_PAGE) return null;
+  }
+  return null;
+}
+
+/**
+ * Create the comment, or update the one that is there.
+ * Resolves with 'created' or 'updated'.
+ */
+async function upsertComment(api, { baseUrl, owner, repo, number }, body) {
+  const repoUrl = `${baseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const commentsUrl = `${repoUrl}/issues/${number}/comments`;
+
+  const existing = await findReportComment(api, commentsUrl);
+  if (existing !== null) {
+    try {
+      await apiRequest(api, 'PATCH', `${repoUrl}/issues/comments/${existing}`, { body });
+      return 'updated';
+    } catch (e) {
+      // Deleted since it was listed: post a new one.
+      if (!(e instanceof ApiError && e.status === 404)) throw e;
+    }
+  }
+  await apiRequest(api, 'POST', commentsUrl, { body });
+  return 'created';
+}
+
+/**
+ * What went wrong, with the underlying cause when the error names one: the
+ * "fetch failed" of a request that got no response says why only there
+ * (ECONNREFUSED, ENOTFOUND, a certificate error, ...).
+ */
+function failureReason(error) {
+  const message = errorMessage(error);
+  const cause = error && error.cause;
+  const detail = cause ? String(cause.code || cause.message || '') : '';
+  return detail && !message.includes(detail) ? `${message} (${detail})` : message;
+}
+
+/** The one warning for a comment that could not be posted. */
+function failureWarning(error, { fromFork }) {
+  if (error instanceof ApiError && error.status === 403 && !error.rateLimited) {
+    const said = error.apiMessage ? `HTTP 403: ${error.apiMessage}` : 'HTTP 403';
+    const lead = fromFork
+      ? 'This pull request comes from a fork, and the token may not write to it'
+      : 'The token may not write to this pull request';
+    return (
+      `Could not post the report as a PR comment. ${lead} (${said}). ` +
+      `${PERMISSIONS_HINT} ${FORK_HINT} ${SUMMARY_HINT}`
+    );
+  }
+  return `Could not post the report as a PR comment: ${logValue(failureReason(error))}. ${SUMMARY_HINT}`;
+}
+
+/**
+ * Post the report saved by the main step as a PR comment.
+ *
+ * @param {object} deps
+ * @param {object} deps.core    @actions/core (getInput, getState, setSecret, info, warning)
+ * @param {Function} deps.fetch the Fetch API function used for every request
+ * @param {object} deps.env     environment of the action (GITHUB_API_URL,
+ *   GITHUB_REPOSITORY, GITHUB_EVENT_PATH, GITHUB_SERVER_URL, GITHUB_RUN_ID);
+ *   GITHUB_TOKEN is never read from it
+ * @param {Function} [deps.readFile] reads the event payload; defaults to fs.readFileSync
+ * @returns {Promise<'no-token'|'not-a-pull-request'|'no-report'|'created'|'updated'|'failed'>}
+ *   what happened. Never rejects.
+ */
+async function postReport({ core, fetch, env, readFile = fs.readFileSync }) {
+  let fromFork = false;
+  try {
+    // Only the token given to the action is used: a GITHUB_TOKEN that the job
+    // exports for another tool was not granted to this one.
+    const token = String(core.getInput('github-token') || '').trim();
+    if (!token) {
+      core.info('No github-token input; skipping the PR comment.');
+      return 'no-token';
+    }
+    core.setSecret(token);
+
+    const payload = readEventPayload(env, readFile);
+    const pullRequest = payload.pull_request;
+    if (pullRequest === null || typeof pullRequest !== 'object') {
+      core.info('Not a pull request event; skipping the PR comment.');
+      return 'not-a-pull-request';
+    }
+
+    const report = String(core.getState('report') || '').trim();
+    if (!report) {
+      core.info('The main step did not produce a report; skipping the PR comment.');
+      return 'no-report';
+    }
+
+    const number = pullRequest.number;
+    if (!Number.isSafeInteger(number) || number < 1) {
+      throw new Error('the event payload has no pull request number');
+    }
+    fromFork = isFromFork(pullRequest);
+    const target = { baseUrl: apiBaseUrl(env), ...repository(env, payload), number };
+    const body = buildBody(report, { summaryUrl: runUrl(env, target) });
+
+    const outcome = await upsertComment({ fetch, token }, target, body);
+    core.info(
+      outcome === 'updated'
+        ? `Updated the flaky-gate report comment on pull request #${number}.`
+        : `Posted the flaky-gate report as a comment on pull request #${number}.`
+    );
+    return outcome;
+  } catch (e) {
+    core.warning(failureWarning(e, { fromFork }));
+    return 'failed';
+  }
+}
+
+module.exports = {
+  postReport,
+  buildBody,
+  apiBaseUrl,
+  MARKER,
+  MAX_BODY_LENGTH,
+  API_VERSION,
+  PER_PAGE,
+  MAX_PAGES,
+};

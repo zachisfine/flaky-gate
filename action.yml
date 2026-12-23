@@ -42,7 +42,7 @@ inputs:
     required: false
     default: 'junit'
   github-token:
-    description: 'Token for posting the PR report comment. It is not passed on to the test command.'
+    description: 'Token for keeping the report in a comment on the pull request, for example secrets.GITHUB_TOKEN; it needs the pull-requests: write permission (or issues: write). Only this input is used: without it no comment is posted, also when the job has a GITHUB_TOKEN in its environment. The comment is posted on pull request events only, in one comment that later runs update, and a failure to post it (as with the read-only token of a pull request from a fork) is a warning that never fails the job. The token is not passed on to the test command.'
     required: false
     default: ''
 

@@ -1,0 +1,701 @@
+'use strict';
+
+/**
+ * Unit tests for the PR comment, driven through `postReport` with a fake
+ * toolkit, a fake fetch that plays the GitHub REST API, and a fake event
+ * payload. No request leaves the process.
+ */
+
+const {
+  postReport,
+  buildBody,
+  apiBaseUrl,
+  MARKER,
+  MAX_BODY_LENGTH,
+  API_VERSION,
+  PER_PAGE,
+  MAX_PAGES,
+} = require('../src/comment');
+
+const TOKEN = 'ghs_unit_test_token';
+const REPORT = '## Flaky Gate Report\n\n| Metric | Value |\n| --- | --- |\n| Passed | 3 |';
+const EVENT_PATH = '/runner/_temp/event.json';
+
+function makeCore({ inputs = {}, state = {} } = {}) {
+  const calls = { info: [], warnings: [], secrets: [], failed: [] };
+  return {
+    calls,
+    getInput: (name) => (inputs[name] === undefined ? '' : String(inputs[name])),
+    getState: (name) => (state[name] === undefined ? '' : String(state[name])),
+    setSecret: (value) => calls.secrets.push(value),
+    info: (message) => calls.info.push(message),
+    warning: (message) => calls.warnings.push(message),
+    setFailed: (message) => calls.failed.push(message),
+  };
+}
+
+function response(status, body, headers = {}) {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => headers[name.toLowerCase()] ?? null },
+    text: async () => text,
+    json: async () => JSON.parse(text),
+  };
+}
+
+/**
+ * A fetch that answers from `routes`: a function from the request to a
+ * response (or a thrown error). Every request is recorded.
+ */
+function fakeFetch(route) {
+  const fetch = async (url, init) => {
+    const request = {
+      url,
+      method: init.method,
+      headers: init.headers,
+      body: init.body === undefined ? undefined : JSON.parse(init.body),
+      signal: init.signal,
+    };
+    fetch.requests.push(request);
+    return route(request);
+  };
+  fetch.requests = [];
+  return fetch;
+}
+
+/** The API of a pull request that has `comments`; created and updated bodies are kept. */
+function fakeApi(comments = []) {
+  const api = { comments: comments.map((c) => ({ ...c })), nextId: 9000 };
+  api.fetch = fakeFetch(({ url, method, body }) => {
+    const { pathname, searchParams } = new URL(url);
+    if (method === 'GET' && /\/issues\/\d+\/comments$/.test(pathname)) {
+      const perPage = Number(searchParams.get('per_page'));
+      const page = Number(searchParams.get('page'));
+      return response(200, api.comments.slice((page - 1) * perPage, page * perPage));
+    }
+    if (method === 'POST' && /\/issues\/\d+\/comments$/.test(pathname)) {
+      const created = { id: (api.nextId += 1), body: body.body };
+      api.comments.push(created);
+      return response(201, created);
+    }
+    const patch = method === 'PATCH' && pathname.match(/\/issues\/comments\/(\d+)$/);
+    if (patch) {
+      const comment = api.comments.find((c) => c.id === Number(patch[1]));
+      if (!comment) return response(404, { message: 'Not Found' });
+      comment.body = body.body;
+      return response(200, comment);
+    }
+    return response(500, { message: `unexpected ${method} ${pathname}` });
+  });
+  return api;
+}
+
+const PULL_REQUEST = {
+  number: 7,
+  head: { repo: { full_name: 'octo/widgets' } },
+  base: { repo: { full_name: 'octo/widgets' } },
+};
+const FORK_PULL_REQUEST = {
+  number: 7,
+  head: { repo: { full_name: 'contributor/widgets' } },
+  base: { repo: { full_name: 'octo/widgets' } },
+};
+
+/** Everything `postReport` needs, for a pull request run with a token and a report. */
+function setup({
+  inputs = { 'github-token': TOKEN },
+  state = { report: REPORT },
+  payload = { pull_request: PULL_REQUEST },
+  env = {},
+  fetch = fakeApi().fetch,
+} = {}) {
+  const core = makeCore({ inputs, state });
+  const readFile = (file) => {
+    if (file !== EVENT_PATH || payload === null) {
+      throw Object.assign(new Error(`ENOENT: no such file, open '${file}'`), { code: 'ENOENT' });
+    }
+    return typeof payload === 'string' ? payload : JSON.stringify(payload);
+  };
+  const fullEnv = {
+    GITHUB_REPOSITORY: 'octo/widgets',
+    GITHUB_EVENT_PATH: EVENT_PATH,
+    GITHUB_API_URL: 'https://api.github.com',
+    GITHUB_SERVER_URL: 'https://github.com',
+    GITHUB_RUN_ID: '42',
+    ...env,
+  };
+  return {
+    core,
+    fetch,
+    go: () => postReport({ core, fetch, env: fullEnv, readFile }),
+  };
+}
+
+describe('when the comment is skipped', () => {
+  test('without a github-token input nothing is requested', async () => {
+    const t = setup({ inputs: {} });
+
+    await expect(t.go()).resolves.toBe('no-token');
+    expect(t.fetch.requests).toEqual([]);
+    expect(t.core.calls.info).toEqual(['No github-token input; skipping the PR comment.']);
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test('a GITHUB_TOKEN in the environment is never used in place of the input', async () => {
+    const t = setup({
+      inputs: {},
+      env: { GITHUB_TOKEN: 'ghs_ambient_token', GH_TOKEN: 'ghs_other_ambient_token' },
+    });
+
+    await expect(t.go()).resolves.toBe('no-token');
+    expect(t.fetch.requests).toEqual([]);
+  });
+
+  test('the input wins over a GITHUB_TOKEN in the environment', async () => {
+    const t = setup({ env: { GITHUB_TOKEN: 'ghs_ambient_token' } });
+
+    await expect(t.go()).resolves.toBe('created');
+    for (const request of t.fetch.requests) {
+      expect(request.headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    }
+  });
+
+  test.each([
+    ['a push event', { ref: 'refs/heads/main' }],
+    ['an event without a payload file', null],
+    ['a payload whose pull_request is null', { pull_request: null }],
+    ['a payload that is not an object', '"text"'],
+  ])('on %s nothing is requested', async (_, payload) => {
+    const t = setup({ payload });
+
+    await expect(t.go()).resolves.toBe('not-a-pull-request');
+    expect(t.fetch.requests).toEqual([]);
+    expect(t.core.calls.info).toEqual(['Not a pull request event; skipping the PR comment.']);
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test('without GITHUB_EVENT_PATH the run is not a pull request run', async () => {
+    const t = setup({ env: { GITHUB_EVENT_PATH: '' } });
+
+    await expect(t.go()).resolves.toBe('not-a-pull-request');
+    expect(t.fetch.requests).toEqual([]);
+  });
+
+  test.each([[{}], [{ report: '' }], [{ report: '  \n ' }]])(
+    'when the main step saved no report (%j) no comment is posted',
+    async (state) => {
+      const t = setup({ state });
+
+      await expect(t.go()).resolves.toBe('no-report');
+      expect(t.fetch.requests).toEqual([]);
+      expect(t.core.calls.info).toEqual([
+        'The main step did not produce a report; skipping the PR comment.',
+      ]);
+      expect(t.core.calls.warnings).toEqual([]);
+    }
+  );
+});
+
+describe('posting the comment', () => {
+  test('the first run creates a comment that starts with the marker and holds the report', async () => {
+    const api = fakeApi([{ id: 1, body: 'looks good to me' }]);
+    const t = setup({ fetch: api.fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(api.fetch.requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      `GET https://api.github.com/repos/octo/widgets/issues/7/comments?per_page=${PER_PAGE}&page=1`,
+      'POST https://api.github.com/repos/octo/widgets/issues/7/comments',
+    ]);
+    expect(api.comments).toHaveLength(2);
+    expect(api.comments[1].body).toBe(`${MARKER}\n${REPORT}`);
+    expect(t.core.calls.info).toEqual([
+      'Posted the flaky-gate report as a comment on pull request #7.',
+    ]);
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test('a later run updates that comment instead of adding another', async () => {
+    const api = fakeApi();
+    await setup({ fetch: api.fetch }).go();
+    const second = setup({ fetch: api.fetch, state: { report: '## Flaky Gate Report\n\nsecond' } });
+
+    await expect(second.go()).resolves.toBe('updated');
+    await expect(setup({ fetch: api.fetch }).go()).resolves.toBe('updated');
+
+    expect(api.comments).toHaveLength(1);
+    expect(api.comments[0].body).toBe(`${MARKER}\n${REPORT}`);
+    expect(api.fetch.requests.filter((r) => r.method === 'POST')).toHaveLength(1);
+    expect(api.fetch.requests.filter((r) => r.method === 'PATCH')).toHaveLength(2);
+    expect(second.core.calls.info).toEqual([
+      'Updated the flaky-gate report comment on pull request #7.',
+    ]);
+  });
+
+  test('only a comment that starts with the marker is taken for the report', async () => {
+    const api = fakeApi([
+      { id: 1, body: `quoting it: ${MARKER}` },
+      { id: 2, body: null },
+      { id: 3, body: `${MARKER}\nold report` },
+      { id: 4, body: `${MARKER}\nnewer copy` },
+    ]);
+    const t = setup({ fetch: api.fetch });
+
+    await expect(t.go()).resolves.toBe('updated');
+    expect(api.comments.map((c) => c.body)).toEqual([
+      `quoting it: ${MARKER}`,
+      null,
+      `${MARKER}\n${REPORT}`,
+      `${MARKER}\nnewer copy`,
+    ]);
+  });
+
+  test('the comment is found on a later page of a busy pull request', async () => {
+    const others = Array.from({ length: 2 * PER_PAGE + 5 }, (_, i) => ({
+      id: i + 1,
+      body: `comment ${i}`,
+    }));
+    others[2 * PER_PAGE + 2] = { id: 777, body: `${MARKER}\nold` };
+    const api = fakeApi(others);
+    const t = setup({ fetch: api.fetch });
+
+    await expect(t.go()).resolves.toBe('updated');
+    expect(api.fetch.requests.map((r) => `${r.method} ${new URL(r.url).search}`)).toEqual([
+      `GET ?per_page=${PER_PAGE}&page=1`,
+      `GET ?per_page=${PER_PAGE}&page=2`,
+      `GET ?per_page=${PER_PAGE}&page=3`,
+      'PATCH ',
+    ]);
+    expect(api.fetch.requests[3].url).toBe(
+      'https://api.github.com/repos/octo/widgets/issues/comments/777'
+    );
+    expect(api.comments).toHaveLength(others.length);
+  });
+
+  test('a full last page is followed by one more request before a comment is created', async () => {
+    const api = fakeApi(Array.from({ length: PER_PAGE }, (_, i) => ({ id: i + 1, body: 'x' })));
+    const t = setup({ fetch: api.fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(api.fetch.requests.map((r) => r.method)).toEqual(['GET', 'GET', 'POST']);
+  });
+
+  test('the search for the comment stops after a fixed number of pages', async () => {
+    const fetch = fakeFetch(({ method }) =>
+      method === 'GET'
+        ? response(
+            200,
+            Array.from({ length: PER_PAGE }, (_, i) => ({ id: i + 1, body: 'x' }))
+          )
+        : response(201, { id: 1 })
+    );
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(fetch.requests.filter((r) => r.method === 'GET')).toHaveLength(MAX_PAGES);
+  });
+
+  test('a comment deleted between the listing and the update is posted again', async () => {
+    const api = fakeApi([{ id: 3, body: `${MARKER}\nold` }]);
+    const inner = api.fetch;
+    const fetch = fakeFetch((request) => {
+      if (request.method === 'PATCH') api.comments.length = 0;
+      return inner(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: request.body === undefined ? undefined : JSON.stringify(request.body),
+      });
+    });
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(fetch.requests.map((r) => r.method)).toEqual(['GET', 'PATCH', 'POST']);
+    expect(api.comments).toHaveLength(1);
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test('every request carries the token, the API version and a time limit', async () => {
+    const api = fakeApi([{ id: 3, body: `${MARKER}\nold` }]);
+    const t = setup({ fetch: api.fetch });
+    await t.go();
+
+    expect(api.fetch.requests).toHaveLength(2);
+    for (const request of api.fetch.requests) {
+      expect(request.headers).toMatchObject({
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${TOKEN}`,
+        'X-GitHub-Api-Version': API_VERSION,
+        'User-Agent': 'flaky-gate',
+      });
+      expect(request.signal).toBeInstanceOf(AbortSignal);
+    }
+    expect(api.fetch.requests[0].headers['Content-Type']).toBeUndefined();
+    expect(api.fetch.requests[1].headers['Content-Type']).toBe('application/json');
+    expect(api.fetch.requests[1].body).toEqual({ body: `${MARKER}\n${REPORT}` });
+  });
+
+  test('the token is registered as a secret and appears in no message', async () => {
+    const t = setup({
+      fetch: fakeFetch(() => response(401, { message: 'Bad credentials' })),
+    });
+    await t.go();
+
+    expect(t.core.calls.secrets).toEqual([TOKEN]);
+    expect(JSON.stringify([t.core.calls.info, t.core.calls.warnings])).not.toContain(
+      TOKEN.slice(4)
+    );
+  });
+
+  test('a successful response without a JSON body still counts as posted', async () => {
+    const fetch = fakeFetch(({ method }) =>
+      method === 'GET' ? response(200, []) : response(201, '<html>not json</html>')
+    );
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+});
+
+describe('the API that is used', () => {
+  test.each([
+    ['https://ghe.example.com/api/v3', 'https://ghe.example.com/api/v3'],
+    ['https://ghe.example.com/api/v3/', 'https://ghe.example.com/api/v3'],
+    ['https://api.octocorp.ghe.com', 'https://api.octocorp.ghe.com'],
+    ['http://ghes.internal:8080/api/v3', 'http://ghes.internal:8080/api/v3'],
+  ])('with GITHUB_API_URL=%s every request goes to that instance', async (apiUrl, base) => {
+    const api = fakeApi();
+    const t = setup({ fetch: api.fetch, env: { GITHUB_API_URL: apiUrl } });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(api.fetch.requests.map((r) => r.url)).toEqual([
+      `${base}/repos/octo/widgets/issues/7/comments?per_page=${PER_PAGE}&page=1`,
+      `${base}/repos/octo/widgets/issues/7/comments`,
+    ]);
+    for (const request of api.fetch.requests) expect(request.url).not.toContain('api.github.com');
+  });
+
+  test('without GITHUB_API_URL the public API is used', () => {
+    expect(apiBaseUrl({})).toBe('https://api.github.com');
+    expect(apiBaseUrl({ GITHUB_API_URL: '  ' })).toBe('https://api.github.com');
+  });
+
+  test.each([['not a url'], ['file:///etc/passwd'], ['ftp://ghe.example.com']])(
+    'a GITHUB_API_URL that is not an http(s) URL (%s) is a warning, and the token is not sent',
+    async (apiUrl) => {
+      const t = setup({ env: { GITHUB_API_URL: apiUrl } });
+
+      await expect(t.go()).resolves.toBe('failed');
+      expect(t.fetch.requests).toEqual([]);
+      expect(t.core.calls.warnings).toHaveLength(1);
+      expect(t.core.calls.warnings[0]).toMatch(/GITHUB_API_URL is not an? (http\(s\) )?URL/);
+    }
+  );
+
+  test('the repository comes from GITHUB_REPOSITORY', async () => {
+    const api = fakeApi();
+    const t = setup({ fetch: api.fetch, env: { GITHUB_REPOSITORY: 'other-org/other.repo' } });
+
+    await t.go();
+    expect(api.fetch.requests[0].url).toContain('/repos/other-org/other.repo/issues/7/comments');
+  });
+
+  test('without GITHUB_REPOSITORY the repository of the event is used', async () => {
+    const api = fakeApi();
+    const t = setup({
+      fetch: api.fetch,
+      env: { GITHUB_REPOSITORY: '' },
+      payload: {
+        pull_request: PULL_REQUEST,
+        repository: { name: 'widgets', owner: { login: 'octo' } },
+      },
+    });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(api.fetch.requests[0].url).toContain('/repos/octo/widgets/issues/7/comments');
+  });
+});
+
+describe('a report that is too long for a comment', () => {
+  const line = `- \`suite::test\`: \`${'x'.repeat(180)}\``;
+  const long = ['## Flaky Gate Report', '', ...Array.from({ length: 500 }, () => line)].join('\n');
+
+  test('is cut at a line end, keeps the marker and says where the rest is', async () => {
+    const api = fakeApi();
+    const t = setup({ fetch: api.fetch, state: { report: long } });
+
+    await expect(t.go()).resolves.toBe('created');
+    const body = api.comments[0].body;
+    expect(long.length).toBeGreaterThan(65536);
+    expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
+    expect(body.length).toBeGreaterThan(MAX_BODY_LENGTH - 2 * line.length);
+    expect(body.startsWith(`${MARKER}\n## Flaky Gate Report\n`)).toBe(true);
+    expect(body).toContain('**This report was truncated** because it is too long for a comment.');
+    expect(body.endsWith('has all of it.')).toBe(true);
+    expect(body).toContain('[job summary](https://github.com/octo/widgets/actions/runs/42)');
+
+    // Only whole lines of the report were kept.
+    const kept = body.slice(MARKER.length + 1, body.indexOf('\n\n---\n'));
+    expect(long.startsWith(kept)).toBe(true);
+    expect(kept.endsWith(line)).toBe(true);
+  });
+
+  test('the limit is below what the API accepts', () => {
+    expect(MAX_BODY_LENGTH).toBeLessThan(65536);
+  });
+
+  test('a report at the limit is sent whole', () => {
+    const fits = 'x'.repeat(MAX_BODY_LENGTH - MARKER.length - 1);
+    expect(buildBody(fits)).toBe(`${MARKER}\n${fits}`);
+    expect(buildBody(`${fits}y`)).toHaveLength(
+      buildBody(`${fits}y`).indexOf('has all of it.') + 14
+    );
+    expect(buildBody(`${fits}y`).length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
+  });
+
+  test('a single line that is too long is dropped, never cut in the middle', () => {
+    const body = buildBody('x'.repeat(100000));
+    expect(body.startsWith(`${MARKER}\n\n\n---\n**This report was truncated**`)).toBe(true);
+    expect(body).not.toContain('xx');
+  });
+
+  test('without a known run the notice has no link', () => {
+    const body = buildBody(long, { limit: 2000 });
+    expect(body.length).toBeLessThanOrEqual(2000);
+    expect(body).toContain('The job summary has all of it.');
+    expect(body).not.toContain('](');
+  });
+
+  test.each([
+    [{ GITHUB_RUN_ID: '' }],
+    [{ GITHUB_RUN_ID: '42) [x](https://example.test' }],
+    [{ GITHUB_SERVER_URL: 'javascript:alert(1)' }],
+    [{ GITHUB_SERVER_URL: 'https://github.com/) [x](https://example.test' }],
+  ])('a run that cannot be linked safely (%j) is not linked', async (env) => {
+    const api = fakeApi();
+    const t = setup({ fetch: api.fetch, state: { report: long }, env });
+
+    await t.go();
+    expect(api.comments[0].body).toContain('The job summary has all of it.');
+    expect(api.comments[0].body).not.toContain('](');
+  });
+});
+
+describe('when the comment cannot be posted', () => {
+  const FORBIDDEN = { message: 'Resource not accessible by integration' };
+
+  test('a read-only token gets one warning that names the permission to grant', async () => {
+    const fetch = fakeFetch(({ method }) =>
+      method === 'GET' ? response(200, []) : response(403, FORBIDDEN)
+    );
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    const warning = t.core.calls.warnings[0];
+    expect(warning).toContain('Could not post the report as a PR comment.');
+    expect(warning).toContain('The token may not write to this pull request');
+    expect(warning).toContain('HTTP 403: Resource not accessible by integration');
+    expect(warning).toContain('pull-requests: write');
+    expect(warning).toContain('issues: write');
+    expect(warning).toMatch(/from a fork .* read-only/);
+    expect(warning).toContain('The report is in the job summary.');
+    expect(t.core.calls.failed).toEqual([]);
+  });
+
+  test('on a pull request from a fork the warning says so', async () => {
+    const t = setup({
+      payload: { pull_request: FORK_PULL_REQUEST },
+      fetch: fakeFetch(() => response(403, FORBIDDEN)),
+    });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.fetch.requests).toHaveLength(1);
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain(
+      'This pull request comes from a fork, and the token may not write to it'
+    );
+    expect(t.core.calls.warnings[0]).toContain('pull-requests: write');
+  });
+
+  test.each([
+    [
+      'the primary rate limit',
+      { message: 'API rate limit exceeded' },
+      { 'x-ratelimit-remaining': '0' },
+    ],
+    ['a secondary rate limit', { message: 'You have exceeded a secondary rate limit.' }, {}],
+  ])('a 403 for %s is not blamed on permissions', async (_, body, headers) => {
+    const t = setup({ fetch: fakeFetch(() => response(403, body, headers)) });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain(`GET request failed with HTTP 403: ${body.message}`);
+    expect(t.core.calls.warnings[0]).not.toContain('pull-requests: write');
+  });
+
+  test.each([
+    [401, { message: 'Bad credentials' }, 'GET request failed with HTTP 401: Bad credentials'],
+    [404, { message: 'Not Found' }, 'GET request failed with HTTP 404: Not Found'],
+    [502, '<html>Bad Gateway</html>', 'GET request failed with HTTP 502. '],
+    [500, { error: 'no message field' }, 'GET request failed with HTTP 500. '],
+  ])('HTTP %i is one warning with what the API said', async (status, body, expected) => {
+    const t = setup({ fetch: fakeFetch(() => response(status, body)) });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain(
+      `Could not post the report as a PR comment: ${expected}`
+    );
+    expect(t.core.calls.warnings[0]).toContain('The report is in the job summary.');
+    expect(t.core.calls.failed).toEqual([]);
+  });
+
+  test('a failure of the create request is reported as such', async () => {
+    const fetch = fakeFetch(({ method }) =>
+      method === 'GET'
+        ? response(200, [])
+        : response(422, { message: 'Validation Failed: body is too long' })
+    );
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toEqual([
+      'Could not post the report as a PR comment: POST request failed with HTTP 422: ' +
+        'Validation Failed: body is too long. The report is in the job summary.',
+    ]);
+  });
+
+  test('a failed update that is not "gone" does not fall back to a second comment', async () => {
+    const fetch = fakeFetch(({ method }) =>
+      method === 'GET'
+        ? response(200, [{ id: 3, body: `${MARKER}\nold` }])
+        : response(500, { message: 'Server Error' })
+    );
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(fetch.requests.map((r) => r.method)).toEqual(['GET', 'PATCH']);
+    expect(t.core.calls.warnings).toHaveLength(1);
+  });
+
+  test('an API message cannot forge a log line or flood the log', async () => {
+    const message = `oops\n::error file=README.md::forged\r\n${'x'.repeat(5000)}`;
+    const t = setup({ fetch: fakeFetch(() => response(500, { message })) });
+
+    await t.go();
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).not.toMatch(/[\r\n]/);
+    expect(t.core.calls.warnings[0].length).toBeLessThan(800);
+  });
+
+  test.each([
+    ['a network error', new TypeError('fetch failed')],
+    [
+      'a timeout',
+      Object.assign(new Error('The operation was aborted due to timeout'), {
+        name: 'TimeoutError',
+      }),
+    ],
+    ['a thrown value that is not an error', 'socket hang up'],
+  ])('%s is a warning, not a failure', async (_, thrown) => {
+    const t = setup({
+      fetch: fakeFetch(() => {
+        throw thrown;
+      }),
+    });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain(thrown.message || thrown);
+    expect(t.core.calls.failed).toEqual([]);
+  });
+
+  test('a request without a response is reported with its underlying cause', async () => {
+    const cause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9'), {
+      code: 'ECONNREFUSED',
+    });
+    const t = setup({
+      fetch: fakeFetch(() => {
+        throw new TypeError('fetch failed', { cause });
+      }),
+    });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toEqual([
+      'Could not post the report as a PR comment: fetch failed (ECONNREFUSED). ' +
+        'The report is in the job summary.',
+    ]);
+  });
+
+  test.each([
+    ['is not JSON', '<html>login</html>', 'the list of comments returned by the API is not JSON'],
+    ['is not a list', { message: 'ok' }, 'the list of comments returned by the API is not a list'],
+  ])('a list of comments that %s is a warning', async (_, body, expected) => {
+    const t = setup({ fetch: fakeFetch(() => response(200, body)) });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.fetch.requests).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain(expected);
+  });
+
+  test('an event payload that is not valid JSON is a warning', async () => {
+    const t = setup({ payload: '{"pull_request": ' });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.fetch.requests).toEqual([]);
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain(
+      'the event payload (GITHUB_EVENT_PATH) is not valid JSON'
+    );
+  });
+
+  test('an event payload that cannot be read is a warning', async () => {
+    const core = makeCore({ inputs: { 'github-token': TOKEN }, state: { report: REPORT } });
+    const fetch = fakeFetch(() => response(200, []));
+    const readFile = () => {
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    };
+
+    await expect(
+      postReport({ core, fetch, env: { GITHUB_EVENT_PATH: EVENT_PATH }, readFile })
+    ).resolves.toBe('failed');
+    expect(fetch.requests).toEqual([]);
+    expect(core.calls.warnings[0]).toContain('could not read the event payload');
+  });
+
+  test.each([
+    ['no number', { pull_request: { title: 'x' } }],
+    ['a number that is not one', { pull_request: { number: '7/../../x' } }],
+    ['a negative number', { pull_request: { number: -1 } }],
+  ])('a pull request with %s is a warning and nothing is requested', async (_, payload) => {
+    const t = setup({ payload });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.fetch.requests).toEqual([]);
+    expect(t.core.calls.warnings[0]).toContain('the event payload has no pull request number');
+  });
+
+  test.each([
+    [{ GITHUB_REPOSITORY: '' }, 'GITHUB_REPOSITORY is not set'],
+    [{ GITHUB_REPOSITORY: 'no-slash' }, 'GITHUB_REPOSITORY is not "owner/name"'],
+    [{ GITHUB_REPOSITORY: 'a/b/c' }, 'GITHUB_REPOSITORY is not "owner/name"'],
+  ])('a repository that is not known (%j) is a warning', async (env, expected) => {
+    const t = setup({ env });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.fetch.requests).toEqual([]);
+    expect(t.core.calls.warnings[0]).toContain(expected);
+  });
+
+  test('a repository name cannot change the path of the request', async () => {
+    const api = fakeApi();
+    const t = setup({ fetch: api.fetch, env: { GITHUB_REPOSITORY: 'octo/..?x=#y' } });
+
+    await t.go();
+    expect(new URL(api.fetch.requests[0].url).pathname).toBe(
+      '/repos/octo/..%3Fx%3D%23y/issues/7/comments'
+    );
+  });
+});

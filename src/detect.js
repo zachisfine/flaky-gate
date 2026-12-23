@@ -79,9 +79,17 @@ function flakyEvidence(outcomes, { minRuns, quarantineThreshold }) {
   return null;
 }
 
+/**
+ * The evidence in words, for the report and the quarantine file. The commit is
+ * read from the history file, so only its letters and digits are shown: a
+ * crafted value cannot add markup to the report.
+ */
 function describeEvidence(evidence) {
   if (evidence.kind === 'same-commit') {
-    return `passed and failed on the same commit (${evidence.sha.slice(0, 12)})`;
+    const sha = String(evidence.sha ?? '')
+      .replace(/[^0-9A-Za-z]/g, '')
+      .slice(0, 12);
+    return `passed and failed on the same commit (${sha})`;
   }
   return `${evidence.flips} pass/fail flips in the last ${evidence.runs} runs`;
 }

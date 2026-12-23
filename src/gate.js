@@ -34,6 +34,7 @@ const {
 const { classifyRun } = require('./detect');
 const { buildReport } = require('./report');
 const { resolveInputPath } = require('./paths');
+const { logValue, logSafe } = require('./sanitize');
 
 /**
  * Parsers by `result-format` value. Only formats listed here are accepted.
@@ -648,9 +649,19 @@ function parseResultFile({ file, stat }, parse) {
   }
 }
 
-/** At most five names, for a one-line message. */
+/** Longest test id or file name written into a one-line message. */
+const MAX_LOGGED_NAME = 1024;
+
+/**
+ * At most five names, for a one-line message. A name (a test id, a file name)
+ * is not written by the workflow author: each is put on one line and cut to a
+ * fixed length, so that none can start a log line of its own.
+ */
 function listSome(names) {
-  const shown = names.slice(0, 5).join(', ');
+  const shown = names
+    .slice(0, 5)
+    .map((name) => logValue(name, MAX_LOGGED_NAME))
+    .join(', ');
   return names.length > 5 ? `${shown} and ${names.length - 5} more` : shown;
 }
 
@@ -770,7 +781,10 @@ function emitReport({ core, env }, report) {
     }
   }
   core.saveState('report', report);
-  core.info(report);
+  // No line of the report can start with a workflow command: every value in it
+  // that comes from the results is inside a code span on a line of its own
+  // making. logSafe guards the log all the same.
+  core.info(logSafe(report));
 }
 
 const NO_QUARANTINE_CHANGES = Object.freeze({ added: [], released: [], expired: [] });
@@ -797,20 +811,25 @@ function persistQuarantine(inputs, quarantine, update) {
   return { quarantine: update.next, changes: { added, released, expired } };
 }
 
+/** Test ids for a one-line log message, each on one line and of bounded length. */
+function joinIds(ids) {
+  return ids.map((id) => logValue(id, MAX_LOGGED_NAME)).join(', ');
+}
+
 function logQuarantineChanges(core, { added, released, expired }) {
   if (added.length > 0) {
-    core.info(`Quarantined ${plural(added.length, 'flaky test')}: ${added.join(', ')}.`);
+    core.info(`Quarantined ${plural(added.length, 'flaky test')}: ${joinIds(added)}.`);
   }
   if (released.length > 0) {
     core.info(
       `Released ${plural(released.length, 'test')} from quarantine (the last ${WINDOW_SIZE} runs ` +
-        `passed): ${released.join(', ')}.`
+        `passed): ${joinIds(released)}.`
     );
   }
   if (expired.length > 0) {
     core.info(
       `Dropped ${plural(expired.length, 'test')} that no longer run(s) from quarantine: ` +
-        `${expired.join(', ')}.`
+        `${joinIds(expired)}.`
     );
   }
 }
@@ -900,7 +919,7 @@ async function gate(deps, outputs) {
   }
   core.info(
     single
-      ? `Parsed ${tests.length} tests from ${resultFiles[0]}`
+      ? `Parsed ${tests.length} tests from ${logValue(resultFiles[0], MAX_LOGGED_NAME)}`
       : `Parsed ${tests.length} tests from ${resultFiles.length} result files: ${listSome(resultFiles)}`
   );
 
@@ -910,7 +929,10 @@ async function gate(deps, outputs) {
     core.warning(
       `${plural(duplicateIds.length, 'test id')} appear(s) more than once in the results; each is ` +
         'counted once for this run, as failed if any of its entries failed: ' +
-        `${duplicateIds.slice(0, 5).join(', ')}${duplicateIds.length > 5 ? ', ...' : ''}.`
+        `${duplicateIds
+          .slice(0, 5)
+          .map((id) => logValue(id, MAX_LOGGED_NAME))
+          .join(', ')}${duplicateIds.length > 5 ? ', ...' : ''}.`
     );
   }
   const counts = countOutcomes(outcomes);
@@ -1012,7 +1034,8 @@ async function gate(deps, outputs) {
  *
  * @param {object} deps
  * @param {object} deps.core     @actions/core (getInput, setOutput, setFailed, ...)
- * @param {object} deps.github   @actions/github (context.sha, context.eventName)
+ * @param {object} deps.github   the run: context.sha (GITHUB_SHA) and
+ *   context.eventName (GITHUB_EVENT_NAME)
  * @param {object} [deps.env]      environment of the action; defaults to process.env
  * @param {string} [deps.platform] defaults to process.platform
  * @param {Function} [deps.now]    clock in epoch milliseconds; defaults to Date.now
