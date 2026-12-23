@@ -114,7 +114,10 @@ describe('checkDist', () => {
     expect(result.changed.map((c) => c.file)).toEqual(['dist/index.js', 'dist/index.js.map']);
     const output = lines.join('\n');
     expect(output).toMatch(/dist\/index\.js/);
-    expect(output).toMatch(/npm run build/);
+    // A plain build leaves a stale file in place, so the hint has to include the clean step.
+    expect(output).toContain(
+      'Run "npm run clean && npm run build" and commit the resulting changes in dist/.'
+    );
   });
 
   test('fails on untracked files that a plain git diff would miss', () => {
@@ -337,6 +340,7 @@ describe('command line', () => {
 
     expect(result.stderr).toMatch(/does not match a fresh build/);
     expect(result.stderr).toMatch(/M {2}dist\/index\.js/);
+    expect(result.stderr).toMatch(/npm run clean && npm run build/);
     expect(result.status).toBe(1);
   });
 
