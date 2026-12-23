@@ -634,6 +634,24 @@ describe('non-zero exit explained by failing tests', () => {
     expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'deterministic-failures': 1 });
   });
 
+  test('fails on a deterministic failure even when the command exits 0', async () => {
+    // `npm test || true`, a wrapper that swallows the status or a pipeline all
+    // reach the gate as exit 0 with the failure only in the result file.
+    const t = setup({
+      inputs: { 'min-runs': '1' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'broken', outcome: 'fail' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([
+      'Gate failed: 1 deterministic failure(s), 0 flaky test(s).',
+    ]);
+    expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 0, 'deterministic-failures': 1 });
+  });
+
   test('fail-on-flaky fails the gate when a flaky test exists', async () => {
     const t = setup({
       inputs: { 'fail-on-flaky': 'true' },
@@ -1688,6 +1706,29 @@ describe('decideGate', () => {
     expect(reasons).toHaveLength(2);
     expect(reasons[0]).toMatch(/1 deterministic failure/);
     expect(reasons[1]).toMatch(/exited 2 but none of the 1 parsed test/);
+  });
+
+  test('failing results fail the gate whatever the exit code, including 0', () => {
+    const tests = [{ id: 'a', outcome: 'fail' }];
+
+    expect(
+      decideGate({
+        exitCode: 0,
+        tests,
+        detection: { flaky: [], deterministicFailures: [{ testId: 'a' }] },
+        quarantine,
+        failOnFlaky: false,
+      }).reasons
+    ).toEqual(['Gate failed: 1 deterministic failure(s), 0 flaky test(s).']);
+
+    const flaky = { flaky: [{ testId: 'a' }], deterministicFailures: [] };
+    expect(
+      decideGate({ exitCode: 0, tests, detection: flaky, quarantine, failOnFlaky: true }).reasons
+    ).toEqual(['Gate failed: 0 deterministic failure(s), 1 flaky test(s).']);
+    // Without fail-on-flaky the same flaky result does not fail the gate.
+    expect(
+      decideGate({ exitCode: 0, tests, detection: flaky, quarantine, failOnFlaky: false }).reasons
+    ).toEqual([]);
   });
 
   test('an errored test explains a non-zero exit', () => {

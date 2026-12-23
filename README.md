@@ -148,7 +148,7 @@ Besides deterministic test failures (and flaky tests when `fail-on-flaky` is set
 - **The command has more than one line on Windows** — `cmd.exe` would silently run only the first line, so nothing is run.
 - **The command exits non-zero and no failing test explains it** — no test cases were parsed, or every parsed test passed. This is what a crash, a compile error, a timeout or an out-of-memory kill looks like.
 - **The result file is missing** — the configured `result-file` does not exist or is a directory (it must name the JUnit XML file itself, not the folder it is written to), or auto-detection finds none of `junit.xml`, `test-results/junit.xml`, `results.xml`, `surefire-reports/TEST-*.xml` under `workdir`.
-- **The result file cannot be read** — for example a report directory written by a container as another user. The error names the path and the underlying cause (`Could not read result file "<path>" ...: EACCES: permission denied ...`) instead of reporting the file as missing.
+- **The result file cannot be read** — for example a report written by a container as another user. The error names the path and the underlying cause instead of reporting the file as missing: `Could not read result file "<path>" ...: EACCES: permission denied ...` when the file itself is unreadable, or `Could not read result directory "<dir>" ...: EACCES: permission denied ...` when a report directory searched by auto-detection cannot be listed.
 - **The result file is stale** — it was not written by this run of the command (unchanged since before the command started, or dated before it). Stale results are never recorded in the history.
 - **`result-format` is not supported.**
 - **The history or quarantine file cannot be written.**
