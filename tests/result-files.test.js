@@ -502,8 +502,12 @@ describe('result-file patterns', () => {
     write('r/TEST-b.xml', '');
     write('r/other.xml', '');
     expect(
-      resultFileCandidates({ resultFile: `${inTmp('r/TEST-*.xml')}\nplain.xml`, workdir: 'x' })
-    ).toEqual([rel('r', 'TEST-a.xml'), rel('r', 'TEST-b.xml'), 'plain.xml']);
+      resultFileCandidates({
+        resultFile: `${inTmp('r/TEST-*.xml')}\nplain.xml`,
+        workdir: 'x',
+        workspace: tmp,
+      })
+    ).toEqual([rel('r', 'TEST-a.xml'), rel('r', 'TEST-b.xml'), rel('plain.xml')]);
   });
 });
 

@@ -29450,10 +29450,29 @@ function mixedCommit(outcomes) {
 }
 
 /**
+ * Throw unless both limits are whole numbers of at least 1. Anything else
+ * would not fail but quietly change the rule: a comparison with NaN is never
+ * true, so no test would ever be flaky, and a threshold of 0 is met by every
+ * failing test.
+ */
+function checkLimits({ minRuns, quarantineThreshold }) {
+  for (const [name, value] of [
+    ['minRuns', minRuns],
+    ['quarantineThreshold', quarantineThreshold],
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new RangeError(`${name} must be a whole number of at least 1, got ${String(value)}`);
+    }
+  }
+}
+
+/**
  * @param {Array<{sha: string|null, outcome: 'pass'|'fail'}>} outcomes oldest first
  * @returns {null | {kind: 'same-commit', sha: string} | {kind: 'flips', flips: number, runs: number}}
+ * @throws {RangeError} when a limit is not a whole number of at least 1
  */
 function flakyEvidence(outcomes, { minRuns, quarantineThreshold }) {
+  checkLimits({ minRuns, quarantineThreshold });
   const sha = mixedCommit(outcomes);
   if (sha) return { kind: 'same-commit', sha };
 
@@ -29491,8 +29510,10 @@ function hasOwn(object, key) {
  * }} `blocking` fails the gate, `flaky` has evidence and is not quarantined,
  *    `quarantined` was already in the quarantine file. Every failing test of
  *    the run is in exactly one list.
+ * @throws {RangeError} when a limit is not a whole number of at least 1
  */
 function classifyRun({ outcomes, history, quarantine, minRuns, quarantineThreshold }) {
+  checkLimits({ minRuns, quarantineThreshold });
   const blocking = [];
   const flaky = [];
   const quarantined = [];
@@ -29557,6 +29578,7 @@ const {
 } = __nccwpck_require__(945);
 const { classifyRun } = __nccwpck_require__(6974);
 const { buildReport } = __nccwpck_require__(8959);
+const { resolveInputPath } = __nccwpck_require__(625);
 
 /**
  * Parsers by `result-format` value. Only formats listed here are accepted.
@@ -29631,9 +29653,25 @@ class GateError extends Error {
   }
 }
 
-function parseBool(v, def) {
-  if (v === undefined || v === '') return def;
-  return ['true', '1', 'yes'].includes(String(v).toLowerCase());
+/** Spellings accepted for a boolean input, compared without regard to case. */
+const TRUE_VALUES = ['true', 'yes', 'on', '1'];
+const FALSE_VALUES = ['false', 'no', 'off', '0'];
+
+/**
+ * Read a boolean input. An empty value is the default; anything that is not
+ * one of the accepted spellings is rejected: a typo such as "ture" would
+ * otherwise quietly switch the option off.
+ */
+function readBool(core, name, fallback) {
+  const raw = (core.getInput(name) || '').trim();
+  if (raw === '') return fallback;
+  const value = raw.toLowerCase();
+  if (TRUE_VALUES.includes(value)) return true;
+  if (FALSE_VALUES.includes(value)) return false;
+  throw new GateError(
+    `Input "${name}" must be true or false (also accepted: ` +
+      `${[...TRUE_VALUES.slice(1), ...FALSE_VALUES.slice(1)].join(', ')}), got "${raw}".`
+  );
 }
 
 function errorMessage(e) {
@@ -29675,16 +29713,25 @@ function testedCommit(context) {
   return sha && EVENTS_WITH_TESTED_SHA.has(context.eventName) ? sha : null;
 }
 
-function readInputs(core) {
+/**
+ * The inputs that cannot be invalid. Path inputs are made absolute here, by
+ * the one rule in ./paths, so that nothing below depends on the directory the
+ * process happens to be in. Messages show these resolved paths, not the values
+ * as written: a message then says where a file was looked for or written. The
+ * inputs that are validated (counts, booleans) are read by `gate` once the
+ * quarantine has been loaded.
+ */
+function readInputs(core, workspace) {
+  const pathInput = (name, fallback) =>
+    resolveInputPath(workspace, (core.getInput(name) || '').trim() || fallback);
   return {
     command: core.getInput('command', { required: true }),
-    workdir: core.getInput('workdir') || '.',
+    workspace,
+    workdir: pathInput('workdir', '.'),
     resultFile: core.getInput('result-file'),
-    historyPath: core.getInput('history-file') || '.flaky-gate-history.json',
-    quarantinePath: core.getInput('quarantine-file') || '.flaky-gate-quarantine.json',
+    historyPath: pathInput('history-file', '.flaky-gate-history.json'),
+    quarantinePath: pathInput('quarantine-file', '.flaky-gate-quarantine.json'),
     resultFormat: (core.getInput('result-format') || 'junit').trim().toLowerCase(),
-    updateQuarantine: parseBool(core.getInput('update-quarantine'), true),
-    failOnFlaky: parseBool(core.getInput('fail-on-flaky'), false),
     githubToken: core.getInput('github-token'),
   };
 }
@@ -29891,19 +29938,26 @@ function resultFileEntries(resultFile) {
  * whether or not it exists), and the directories that exist but could not be
  * listed while its pattern was expanded.
  * Those directories are also added to `problems`, if given.
+ *
+ * Entries of `result-file` are resolved against the workspace like every
+ * other path input (see ./paths); the auto-detect locations are under
+ * `workdir`. Either way the paths in a group are absolute.
  */
-function resultGroups({ resultFile, workdir }, problems) {
+function resultGroups({ resultFile, workdir, workspace = process.cwd() }, problems) {
   const entries = resultFileEntries(resultFile);
   const explicit = entries.length > 0;
-  const root = explicit ? '' : path.resolve(workdir);
+  const base = explicit ? workspace : resolveInputPath(workspace, workdir);
 
   try {
     return (explicit ? entries : AUTO_DETECT_PATTERNS).map((pattern) => {
       const isPattern = hasMagic(pattern);
-      const plain = explicit ? pattern : path.join(root, pattern);
       const unlisted = [];
-      const options = { listDir: (dir) => listDir(dir, unlisted), root };
-      const files = isPattern ? expandGlob(pattern, options) : [plain];
+      const options = {
+        listDir: (dir) => listDir(dir, unlisted),
+        // An absolute pattern already says where it starts.
+        root: path.isAbsolute(pattern) ? '' : base,
+      };
+      const files = isPattern ? expandGlob(pattern, options) : [resolveInputPath(base, pattern)];
       if (problems) problems.push(...unlisted);
       return { pattern, isPattern, files, problems: unlisted };
     });
@@ -29942,24 +29996,48 @@ function describeProblem({ kind, file, error }) {
   return `result ${kind} "${file}": ${errorMessage(error)}`;
 }
 
-/** The error for an entry of `result-file` that names nothing this run could use. */
-function missingResultError({ pattern, isPattern }, exitCode) {
+/**
+ * A hint for a relative `result-file` entry that is missing where it is looked
+ * up but present under `workdir`: the path was most likely written relative to
+ * the directory the command runs in.
+ */
+function workdirHint(pattern, { workspace, workdir }) {
+  if (path.isAbsolute(pattern)) return '';
+  const underWorkdir = path.resolve(workdir, pattern);
+  // When "workdir" is the workspace this is the file just found missing.
+  if (!statFile(underWorkdir)) return '';
+  const fromWorkspace = path.relative(workspace, underWorkdir).split(path.sep).join('/');
+  return (
+    ` Relative "result-file" paths are resolved against the workspace ("${workspace}"), not ` +
+    `against "workdir": a file of that name exists under "workdir", so use "${fromWorkspace}".`
+  );
+}
+
+/**
+ * The error for an entry of `result-file` that names nothing this run could
+ * use. A plain entry is shown as the path it was resolved to, like in every
+ * other message about a result file; a pattern is not a path and is shown as
+ * written, with the directory a relative one was searched from.
+ */
+function missingResultError({ pattern, isPattern, files }, exitCode, inputs) {
+  const searched = path.isAbsolute(pattern) ? '' : ` in "${inputs.workspace}"`;
   const exit = describeExit(exitCode);
   if (isPattern) {
     return new GateError(
-      `Result file pattern "${pattern}" matched no files (test command ${exit}). ` +
+      `Result file pattern "${pattern}" matched no files${searched} (test command ${exit}). ` +
         'Check the "result-file" input and that the command writes its results there.'
     );
   }
-  if (isDirectory(pattern)) {
+  if (isDirectory(files[0])) {
     return new GateError(
-      `Result file "${pattern}" is a directory, not a file (test command ${exit}). ` +
+      `Result file "${files[0]}" is a directory, not a file (test command ${exit}). ` +
         'Set "result-file" to the JUnit XML file the command writes.'
     );
   }
   return new GateError(
-    `Result file "${pattern}" does not exist (test command ${exit}). ` +
-      'Check the "result-file" input and that the command writes its results there.'
+    `Result file "${files[0]}" does not exist (test command ${exit}). ` +
+      'Check the "result-file" input and that the command writes its results there.' +
+      workdirHint(pattern, inputs)
   );
 }
 
@@ -30063,7 +30141,7 @@ function locateResultFiles(inputs, snapshot, startedAt, exitCode) {
     if (fatal.length > 0) throw unreadableError([...fatal, ...problems], exitCode);
 
     for (const group of located) {
-      if (group.existing.length === 0) throw missingResultError(group, exitCode);
+      if (group.existing.length === 0) throw missingResultError(group, exitCode, inputs);
       if (group.fresh.length === 0) {
         throw staleResultError(group.existing[0], startedAt, exitCode, problems);
       }
@@ -30242,6 +30320,11 @@ function emitReport({ core, env }, report) {
 
 const NO_QUARANTINE_CHANGES = Object.freeze({ added: [], released: [], expired: [] });
 
+/** The error text for a state file that could not be written; names its input. */
+function writeFailure(kind, input, file, error) {
+  return `Could not write ${kind} file "${file}" (input "${input}"): ${errorMessage(error)}`;
+}
+
 /**
  * Write the quarantine changes of this run, if there are any.
  * Returns { quarantine, changes, error }: the quarantine as it now is on disk,
@@ -30279,7 +30362,7 @@ function logQuarantineChanges(core, { added, released, expired }) {
 
 async function gate(deps, outputs) {
   const { core, github, now } = deps;
-  const inputs = readInputs(core);
+  const inputs = readInputs(core, deps.workspace);
 
   if (inputs.githubToken) core.setSecret(inputs.githubToken);
 
@@ -30295,8 +30378,12 @@ async function gate(deps, outputs) {
         'Correct or delete it.'
     );
   }
+  if (loadedQuarantine.warning) core.warning(loadedQuarantine.warning);
   outputs.quarantinedCount = quarantinedCount(loadedQuarantine.quarantine);
 
+  // Validated only now: a rejected value must still report the quarantine.
+  const updateQuarantine = readBool(core, 'update-quarantine', true);
+  const failOnFlaky = readBool(core, 'fail-on-flaky', false);
   const minRuns = readCount(core, 'min-runs', 3);
   const quarantineThreshold = readCount(core, 'quarantine-threshold', 2);
   if (minRuns > WINDOW_SIZE) {
@@ -30415,13 +30502,13 @@ async function gate(deps, outputs) {
     exitCode,
     counts,
     classification,
-    failOnFlaky: inputs.failOnFlaky,
+    failOnFlaky,
     resultFiles,
   });
 
   // --- 5. Persist state; a failed write fails the step but not the other write ---
   const update =
-    inputs.updateQuarantine && !quarantineUnusable
+    updateQuarantine && !quarantineUnusable
       ? planQuarantineUpdate({
           quarantine: loadedQuarantine.quarantine,
           outcomes,
@@ -30433,7 +30520,7 @@ async function gate(deps, outputs) {
   const persisted = persistQuarantine(inputs, loadedQuarantine.quarantine, update);
   if (persisted.error) {
     reasons.push(
-      `Could not write quarantine file "${inputs.quarantinePath}": ${errorMessage(persisted.error)}`
+      writeFailure('quarantine', 'quarantine-file', inputs.quarantinePath, persisted.error)
     );
   }
   logQuarantineChanges(core, persisted.changes);
@@ -30442,7 +30529,7 @@ async function gate(deps, outputs) {
   try {
     saveHistory(inputs.historyPath, history);
   } catch (e) {
-    reasons.push(`Could not write history file "${inputs.historyPath}": ${errorMessage(e)}`);
+    reasons.push(writeFailure('history', 'history-file', inputs.historyPath, e));
   }
 
   // --- 6. Report what was decided and what was actually written ---
@@ -30453,7 +30540,7 @@ async function gate(deps, outputs) {
       classification,
       quarantineChanges: persisted.changes,
       quarantinedTotal: outputs.quarantinedCount,
-      updateQuarantine: inputs.updateQuarantine,
+      updateQuarantine,
       quarantineUnusable,
     })
   );
@@ -30475,11 +30562,13 @@ async function gate(deps, outputs) {
  * @param {string} [deps.platform] defaults to process.platform
  * @param {Function} [deps.now]    clock in epoch milliseconds; defaults to Date.now
  * @param {Function} [deps.spawn]  starts the test command; defaults to child_process.spawn
+ * @param {string} [deps.workspace] directory that relative path inputs are resolved
+ *   against (see ./paths); defaults to the directory the process runs in
  *
  * Never rejects for a gate failure: failures are reported through
  * core.setFailed, and all four outputs are set on every path.
  */
-async function run({ core, github, env, platform, now, spawn }) {
+async function run({ core, github, env, platform, now, spawn, workspace }) {
   const deps = {
     core,
     github,
@@ -30487,6 +30576,7 @@ async function run({ core, github, env, platform, now, spawn }) {
     env: env || process.env,
     platform: platform || process.platform,
     now: now || Date.now,
+    workspace: path.resolve(workspace || process.cwd()),
   };
   const outputs = {
     exitCode: NO_EXIT_CODE,
@@ -30510,6 +30600,8 @@ module.exports = {
   resolveShell,
   childEnv,
   resultFileCandidates,
+  readBool,
+  readCount,
   COMMAND_STDIO,
   NO_EXIT_CODE,
   MAX_RESULT_FILE_BYTES,
@@ -30730,7 +30822,8 @@ module.exports = { expandGlob, hasMagic, GlobError, MAX_DIRECTORIES, MAX_DEPTH }
 
 
 const fs = __nccwpck_require__(9896);
-const path = __nccwpck_require__(6928);
+
+const { isPlainObject, nameIds, writeJsonFile } = __nccwpck_require__(8607);
 
 /**
  * History store: a JSON file with a bounded window of recent outcomes per test.
@@ -30757,6 +30850,13 @@ const path = __nccwpck_require__(6928);
  * Version 1 files held lifetime counters, which cannot be turned into an
  * ordered window, so they are discarded and the history starts empty. An empty
  * history exempts nothing: every failing test blocks the gate.
+ *
+ * Test ids come from the result files and are used as keys, so `tests` is an
+ * object without a prototype: "__proto__" and "constructor" are ordinary ids.
+ *
+ * Everything in the file is bounded: WINDOW_SIZE outcomes per test, a commit id
+ * of at most 64 characters per outcome, and MAX_TESTS tests (more only when a
+ * single run holds more tests than that, see pruneHistory).
  */
 
 const VERSION = 2;
@@ -30780,44 +30880,96 @@ function emptyHistory() {
   return { version: VERSION, runs: 0, tests: Object.create(null) };
 }
 
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 function isCount(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
 /**
- * A stored commit id is shown in the report, so only plain identifiers are
- * accepted from the file; anything else is treated as "commit unknown".
+ * A stored commit id is shown in the report, so only plain identifiers of a
+ * bounded length are accepted, from the file and from the run being recorded
+ * alike; anything else is treated as "commit unknown". Applying the same rule
+ * when recording means a file this module wrote always loads without repair.
  */
 function isSha(value) {
   return typeof value === 'string' && /^[\w.-]{1,64}$/.test(value);
 }
 
-/** Keep the well-formed part of a stored entry; null when nothing is usable. */
+/**
+ * Keep the well-formed part of a stored entry; null when nothing is usable.
+ * `repaired` says that something in the entry was not as this module writes it
+ * and was left out or replaced. A window that is merely too long is not damage.
+ */
 function sanitizeEntry(entry, runs) {
   if (!isPlainObject(entry) || !Array.isArray(entry.outcomes)) return null;
-  const outcomes = entry.outcomes
-    .filter((o) => isPlainObject(o) && OUTCOMES.has(o.outcome))
-    .map((o) => ({ sha: isSha(o.sha) ? o.sha : null, outcome: o.outcome }))
-    .slice(-WINDOW_SIZE);
-  if (outcomes.length === 0) return null;
-  const lastRun = isCount(entry.lastRun) && entry.lastRun <= runs ? entry.lastRun : runs;
-  return { lastRun, outcomes };
+  const valid = entry.outcomes.filter((o) => isPlainObject(o) && OUTCOMES.has(o.outcome));
+  if (valid.length === 0) return null;
+
+  const badSha = valid.some((o) => o.sha !== null && !isSha(o.sha));
+  const lastRunValid = isCount(entry.lastRun) && entry.lastRun <= runs;
+  return {
+    entry: {
+      lastRun: lastRunValid ? entry.lastRun : runs,
+      outcomes: valid
+        .map((o) => ({ sha: isSha(o.sha) ? o.sha : null, outcome: o.outcome }))
+        .slice(-WINDOW_SIZE),
+    },
+    repaired: badSha || !lastRunValid || valid.length !== entry.outcomes.length,
+  };
+}
+
+function countEntries(count) {
+  return `${count} test ${count === 1 ? 'entry' : 'entries'}`;
+}
+
+/**
+ * Read the tests of a parsed version-2 file into `history`, keeping what is
+ * well formed. Returns one phrase for each kind of damage that was found.
+ */
+function reviveTests(data, history) {
+  const damage = [];
+  if (!isCount(data.runs)) damage.push('"runs" is not a whole number, so runs are counted from 0');
+  if (!isPlainObject(data.tests)) {
+    damage.push('"tests" is not an object keyed by test id, so no recorded outcome was read');
+    return damage;
+  }
+
+  const dropped = [];
+  let repaired = 0;
+  for (const [id, stored] of Object.entries(data.tests)) {
+    const clean = sanitizeEntry(stored, history.runs);
+    if (!clean) {
+      dropped.push(id);
+      continue;
+    }
+    history.tests[id] = clean.entry;
+    if (clean.repaired) repaired += 1;
+  }
+  if (dropped.length > 0) {
+    damage.push(
+      `${countEntries(dropped.length)} without usable outcomes dropped (${nameIds(dropped)})`
+    );
+  }
+  if (repaired > 0) {
+    damage.push(
+      `${countEntries(repaired)} with invalid outcomes, commit ids or run numbers kept ` +
+        'without the invalid parts'
+    );
+  }
+  return damage;
 }
 
 /**
  * Load the history file.
  *
- * Never throws: a file that is missing, unreadable, malformed or in an older
- * format yields an empty history, which is the strict choice (nothing is
- * exempt from the gate without recorded evidence).
+ * Never throws: a file that is missing, unreadable, not JSON or in another
+ * format version yields an empty history, which is the strict choice (nothing
+ * is exempt from the gate without recorded evidence). A file of the current
+ * version is checked value by value: what is well formed is kept, the rest is
+ * left out, and the same file always gives the same result.
  *
  * @returns {{ history: object, found: boolean, notice: string|null }}
- *   `found` is false when there is no file; `notice` explains why an existing
- *   file was not used, or is null.
+ *   `found` is false when there is no file; `notice` says what in an existing
+ *   file was not used and why, or is null when all of it was.
  */
 function loadHistory(historyPath) {
   const fresh = (found, notice) => ({ history: emptyHistory(), found, notice });
@@ -30855,13 +31007,17 @@ function loadHistory(historyPath) {
 
   const history = emptyHistory();
   history.runs = isCount(data.runs) ? data.runs : 0;
-  if (isPlainObject(data.tests)) {
-    for (const [id, entry] of Object.entries(data.tests)) {
-      const clean = sanitizeEntry(entry, history.runs);
-      if (clean) history.tests[id] = clean;
-    }
-  }
-  return { history, found: true, notice: null };
+  const damage = reviveTests(data, history);
+  pruneHistory(history);
+  return {
+    history,
+    found: true,
+    notice:
+      damage.length > 0
+        ? `History file "${historyPath}" is damaged: ${damage.join('; ')}. ` +
+          'What could be read is used, and the file is rewritten from it.'
+        : null,
+  };
 }
 
 /**
@@ -30875,7 +31031,8 @@ function loadHistory(historyPath) {
  * that the window shows the same code giving two answers (see ./detect).
  *
  * @param {object} history   as returned by loadHistory
- * @param {string|null} sha  commit the run tested; null when unknown
+ * @param {string|null} sha  commit the run tested; null when unknown, and
+ *   stored as null when it is not a commit id this module accepts (see isSha)
  * @param {Map<string, {outcome: string, flaky?: boolean}>} outcomes  merged outcomes (./results)
  */
 function recordRun(history, sha, outcomes) {
@@ -30884,13 +31041,14 @@ function recordRun(history, sha, outcomes) {
   if (outcomes.size === 0) return history;
 
   history.runs += 1;
+  const commit = isSha(sha) ? sha : null;
   for (const [id, { outcome, flaky }] of outcomes) {
     if (!OUTCOMES.has(outcome)) continue;
     const entry = Object.hasOwn(history.tests, id)
       ? history.tests[id]
       : { lastRun: history.runs, outcomes: [] };
-    if (flaky && outcome === 'pass') entry.outcomes.push({ sha: sha || null, outcome: 'fail' });
-    entry.outcomes.push({ sha: sha || null, outcome });
+    if (flaky && outcome === 'pass') entry.outcomes.push({ sha: commit, outcome: 'fail' });
+    entry.outcomes.push({ sha: commit, outcome });
     if (entry.outcomes.length > WINDOW_SIZE) {
       entry.outcomes.splice(0, entry.outcomes.length - WINDOW_SIZE);
     }
@@ -30902,7 +31060,15 @@ function recordRun(history, sha, outcomes) {
   return history;
 }
 
-/** Forget tests that no longer run and keep the file within MAX_TESTS. */
+/**
+ * Forget tests that no longer run and keep the file within MAX_TESTS.
+ *
+ * Above the limit the least recently run tests go first. A test of the latest
+ * recorded run is never dropped: a test that has just been added must be able
+ * to build up a history, however full the file is. So the file holds more than
+ * MAX_TESTS tests only when one run alone has more than that, and then exactly
+ * the tests of that run.
+ */
 function pruneHistory(history) {
   for (const [id, entry] of Object.entries(history.tests)) {
     if (history.runs - entry.lastRun >= STALE_AFTER_RUNS) delete history.tests[id];
@@ -30910,9 +31076,11 @@ function pruneHistory(history) {
 
   const ids = Object.keys(history.tests);
   if (ids.length > MAX_TESTS) {
+    const earlier = ids.filter((id) => history.tests[id].lastRun < history.runs);
+    const room = Math.max(0, MAX_TESTS - (ids.length - earlier.length));
     // Stable sort: among tests that ran equally recently, the first ones stay.
-    ids.sort((a, b) => history.tests[b].lastRun - history.tests[a].lastRun);
-    for (const id of ids.slice(MAX_TESTS)) delete history.tests[id];
+    earlier.sort((a, b) => history.tests[b].lastRun - history.tests[a].lastRun);
+    for (const id of earlier.slice(room)) delete history.tests[id];
   }
   return history;
 }
@@ -30927,9 +31095,13 @@ function isStable(history, testId) {
   );
 }
 
+/**
+ * Write the history file: atomically, with the format version, and within the
+ * bounds described at the top of this module. Throws when it cannot be written.
+ */
 function saveHistory(historyPath, history) {
-  fs.mkdirSync(path.dirname(historyPath), { recursive: true });
-  fs.writeFileSync(historyPath, JSON.stringify(history, null, 2));
+  pruneHistory(history);
+  writeJsonFile(historyPath, { version: VERSION, runs: history.runs, tests: history.tests });
 }
 
 module.exports = {
@@ -31425,6 +31597,38 @@ module.exports = { normalizeMessage, MAX_INPUT_LENGTH, MAX_MESSAGE_LENGTH };
 
 /***/ },
 
+/***/ 625
+(module, __unused_webpack_exports, __nccwpck_require__) {
+
+"use strict";
+
+
+/**
+ * How path inputs are resolved.
+ *
+ * One rule for every path the user gives (`workdir`, `history-file`,
+ * `quarantine-file` and each entry of `result-file`): an absolute path is used
+ * as it is, and a relative one is resolved against the workspace, the directory
+ * the action runs in (GITHUB_WORKSPACE in a normal job). None of them is
+ * resolved against `workdir`. This is how `path` inputs of other actions and
+ * `working-directory` itself behave, so a path can be copied between steps.
+ *
+ * Only the built-in locations that are searched when `result-file` is empty
+ * are relative to `workdir`: they are not paths the user wrote.
+ */
+
+const path = __nccwpck_require__(6928);
+
+/** The absolute path a path input stands for. Absolute values are not rewritten. */
+function resolveInputPath(workspace, value) {
+  return path.isAbsolute(value) ? value : path.resolve(workspace, value);
+}
+
+module.exports = { resolveInputPath };
+
+
+/***/ },
+
 /***/ 945
 (module, __unused_webpack_exports, __nccwpck_require__) {
 
@@ -31432,9 +31636,9 @@ module.exports = { normalizeMessage, MAX_INPUT_LENGTH, MAX_MESSAGE_LENGTH };
 
 
 const fs = __nccwpck_require__(9896);
-const path = __nccwpck_require__(6928);
 
 const { isStable } = __nccwpck_require__(5053);
+const { isPlainObject, nameIds, writeJsonFile } = __nccwpck_require__(8607);
 const { describeEvidence } = __nccwpck_require__(6974);
 
 /**
@@ -31453,8 +31657,15 @@ const { describeEvidence } = __nccwpck_require__(6974);
  * }
  *
  * Quarantined tests still run and are reported; a failure of one does not fail
- * the build unless fail-on-flaky is set. Entries can be added by hand (only the
- * test id key is required).
+ * the build unless fail-on-flaky is set. Entries can be added by hand: only the
+ * test id key is required. The value of an entry should be an object; one that
+ * is not still quarantines its test, but is reported and not kept as written.
+ *
+ * A file without "version" is read as the current version. Any other version
+ * is not read (see loadQuarantine). The version is written on every save.
+ *
+ * Test ids are used as keys, so `quarantined` is an object without a
+ * prototype: "__proto__" and "constructor" are ordinary ids.
  *
  * With update-quarantine enabled the action maintains the file:
  *   - a failing test with evidence of flakiness is added;
@@ -31472,23 +31683,28 @@ function emptyQuarantine() {
   return { version: VERSION, quarantined: Object.create(null) };
 }
 
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 /**
  * Load the quarantine file.
  *
- * Never throws: a file that is missing, unreadable or malformed yields an
- * empty quarantine, which is the strict choice (no test is exempt). Malformed
- * includes a JSON object without a "quarantined" object.
+ * Never throws: a file that is missing, unreadable, malformed or in another
+ * format version yields an empty quarantine, which is the strict choice (no
+ * test is exempt). Malformed includes a JSON object without a "quarantined"
+ * object, and a list of ids in place of that object.
  *
- * @returns {{ quarantine: object, notice: string|null }} `notice` explains why
- *   an existing file was not used, or is null. A caller that gets a notice must
- *   not save over the file: it may hold entries this function could not read.
+ * In a usable file every key of "quarantined" is a quarantined test, whatever
+ * its value. A value that is not an object cannot be kept as it is, because an
+ * entry is an object: a text is taken as the entry's reason, anything else
+ * becomes an entry without details. That is reported in `warning`.
+ *
+ * @returns {{ quarantine: object, notice: string|null, warning: string|null }}
+ *   `notice` explains why an existing file was not used, or is null. A caller
+ *   that gets a notice must not save over the file: it may hold entries this
+ *   function could not read. `warning` says which entries of a file that is
+ *   used were not objects and how they were read, or is null; it does not stop
+ *   the file from being used or saved.
  */
 function loadQuarantine(quarantinePath) {
-  const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice });
+  const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice, warning: null });
   if (!quarantinePath) return fresh(null);
 
   let text;
@@ -31512,6 +31728,14 @@ function loadQuarantine(quarantinePath) {
       `Quarantine file "${quarantinePath}" is not valid JSON; no test is treated as quarantined.`
     );
   }
+  // Entries of a format this version does not know are not guessed at. A file
+  // written by hand may leave the version out.
+  if (isPlainObject(data) && data.version !== undefined && data.version !== VERSION) {
+    return fresh(
+      `Quarantine file "${quarantinePath}" has format version ${JSON.stringify(data.version)}, ` +
+        `not ${VERSION}; no test is treated as quarantined.`
+    );
+  }
   // A file without the key is as unusable as one with the wrong shape: it is
   // what a misspelt key or ids written at the top level look like.
   if (!isPlainObject(data) || !isPlainObject(data.quarantined)) {
@@ -31522,10 +31746,32 @@ function loadQuarantine(quarantinePath) {
   }
 
   const quarantine = emptyQuarantine();
+  const misshapen = [];
   for (const [id, entry] of Object.entries(data.quarantined)) {
-    quarantine.quarantined[id] = isPlainObject(entry) ? { ...entry } : {};
+    if (isPlainObject(entry)) {
+      quarantine.quarantined[id] = { ...entry };
+      continue;
+    }
+    misshapen.push(id);
+    // A note written in place of the entry is the best reason there is.
+    quarantine.quarantined[id] =
+      typeof entry === 'string' && entry.trim() !== '' ? { reason: entry } : {};
   }
-  return { quarantine, notice: null };
+  const count = misshapen.length;
+  return {
+    quarantine,
+    notice: null,
+    warning:
+      count > 0
+        ? `Quarantine file "${quarantinePath}": ${count} ` +
+          `${count === 1 ? 'entry has' : 'entries have'} a value that is not an object ` +
+          `(${nameIds(misshapen)}). ` +
+          `${count === 1 ? 'Its test is' : 'Their tests are'} still quarantined; a text value is ` +
+          'kept as the reason, any other value is read as an entry without details, and the ' +
+          'file is written that way the next time it is saved. Write each entry as ' +
+          '"<test id>": { "reason": "..." }.'
+        : null,
+  };
 }
 
 function isQuarantined(quarantine, testId) {
@@ -31614,12 +31860,16 @@ function planQuarantineUpdate({ quarantine, outcomes, history, flaky, now }) {
   return { next, added, released, expired, changed };
 }
 
+/**
+ * Write the quarantine file: atomically, creating missing directories, and
+ * always with the format version. Throws when it cannot be written.
+ */
 function saveQuarantine(quarantinePath, quarantine) {
-  fs.mkdirSync(path.dirname(quarantinePath), { recursive: true });
-  fs.writeFileSync(quarantinePath, JSON.stringify(quarantine, null, 2));
+  writeJsonFile(quarantinePath, { version: VERSION, quarantined: quarantine.quarantined });
 }
 
 module.exports = {
+  VERSION,
   EXPIRE_AFTER_MISSED_RUNS,
   emptyQuarantine,
   loadQuarantine,
@@ -31858,6 +32108,130 @@ function countOutcomes(outcomes) {
 }
 
 module.exports = { mergeOutcomes, countOutcomes };
+
+
+/***/ },
+
+/***/ 8607
+(module, __unused_webpack_exports, __nccwpck_require__) {
+
+"use strict";
+
+
+/**
+ * What the history and quarantine stores share: writing a JSON state file so
+ * that it is either the old contents or the new ones, never a part of either,
+ * and naming test ids in a message about a file that was not as expected.
+ */
+
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Test ids named in a message about entries of a state file. */
+const MAX_NAMED_IDS = 5;
+
+/** Characters of one test id shown in such a message. */
+const MAX_NAMED_ID_LENGTH = 80;
+
+/** Ids for a message: JSON-quoted, cut short, and only the first few. */
+function nameIds(ids) {
+  const named = ids
+    .slice(0, MAX_NAMED_IDS)
+    .map((id) => JSON.stringify(id.slice(0, MAX_NAMED_ID_LENGTH)));
+  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
+}
+
+/** Name of the temporary file a state file is written to before it is renamed. */
+function temporaryPath(file) {
+  return `${file}.tmp`;
+}
+
+/** Symbolic links followed from one state file path before giving up. */
+const MAX_LINKS = 40;
+
+/**
+ * The directory a link is in, as the file system sees it: a relative link is
+ * resolved from there, which is not the directory in the path as written when
+ * that one is itself reached through a link. A directory that cannot be
+ * resolved is used as written.
+ */
+function realDirectory(dir, io) {
+  try {
+    return io.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+/**
+ * The file that writing to `file` changes: `file` itself, or what it leads to
+ * when it is a symbolic link (a state file linked into a directory that
+ * outlives the job, say). A link whose target does not exist yet is followed
+ * as well, so that the first write creates the target instead of replacing the
+ * link. Whatever cannot be resolved is left to the write to report.
+ */
+function writeTarget(file, io) {
+  let target = file;
+  for (let followed = 0; followed < MAX_LINKS; followed += 1) {
+    try {
+      return io.realpathSync(target);
+    } catch {
+      // Not there (yet), or not resolvable: see whether it is a link itself.
+    }
+    let link;
+    try {
+      link = io.readlinkSync(target);
+    } catch {
+      return target;
+    }
+    target = path.resolve(realDirectory(path.dirname(target), io), link);
+  }
+  return file;
+}
+
+/**
+ * Write `data` as JSON to `file`, creating missing parent directories.
+ *
+ * The bytes go to a temporary file next to the target, which is then renamed
+ * over it: a job that is cancelled or killed while writing leaves the previous
+ * file intact instead of a truncated one. The temporary file has a fixed name,
+ * so one left behind by a killed job is simply overwritten by the next write.
+ *
+ * When `file` is a symbolic link, the target is the file the link leads to:
+ * the temporary file is written next to that file and renamed over it, and the
+ * link stays a link. Renaming over `file` itself would replace the link with a
+ * regular file and leave the linked file with its old contents.
+ *
+ * @param {string} file
+ * @param {unknown} data  anything JSON.stringify accepts
+ * @param {object} [io]   file system functions; defaults to `fs`
+ * @throws the file system error when the directory, the temporary file or the
+ *   rename fails; the target is then unchanged and no temporary file is left.
+ *   A link to a file in a directory that does not exist fails that way too.
+ */
+function writeJsonFile(file, data, io = fs) {
+  const text = JSON.stringify(data, null, 2);
+  io.mkdirSync(path.dirname(file), { recursive: true });
+  const target = writeTarget(file, io);
+  const temporary = temporaryPath(target);
+  try {
+    io.writeFileSync(temporary, text);
+    io.renameSync(temporary, target);
+  } catch (e) {
+    try {
+      io.rmSync(temporary, { force: true });
+    } catch {
+      // The write error is the one worth reporting.
+    }
+    throw e;
+  }
+}
+
+module.exports = { MAX_NAMED_IDS, isPlainObject, nameIds, temporaryPath, writeJsonFile };
 
 
 /***/ },

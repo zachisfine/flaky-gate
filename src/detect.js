@@ -46,10 +46,29 @@ function mixedCommit(outcomes) {
 }
 
 /**
+ * Throw unless both limits are whole numbers of at least 1. Anything else
+ * would not fail but quietly change the rule: a comparison with NaN is never
+ * true, so no test would ever be flaky, and a threshold of 0 is met by every
+ * failing test.
+ */
+function checkLimits({ minRuns, quarantineThreshold }) {
+  for (const [name, value] of [
+    ['minRuns', minRuns],
+    ['quarantineThreshold', quarantineThreshold],
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new RangeError(`${name} must be a whole number of at least 1, got ${String(value)}`);
+    }
+  }
+}
+
+/**
  * @param {Array<{sha: string|null, outcome: 'pass'|'fail'}>} outcomes oldest first
  * @returns {null | {kind: 'same-commit', sha: string} | {kind: 'flips', flips: number, runs: number}}
+ * @throws {RangeError} when a limit is not a whole number of at least 1
  */
 function flakyEvidence(outcomes, { minRuns, quarantineThreshold }) {
+  checkLimits({ minRuns, quarantineThreshold });
   const sha = mixedCommit(outcomes);
   if (sha) return { kind: 'same-commit', sha };
 
@@ -87,8 +106,10 @@ function hasOwn(object, key) {
  * }} `blocking` fails the gate, `flaky` has evidence and is not quarantined,
  *    `quarantined` was already in the quarantine file. Every failing test of
  *    the run is in exactly one list.
+ * @throws {RangeError} when a limit is not a whole number of at least 1
  */
 function classifyRun({ outcomes, history, quarantine, minRuns, quarantineThreshold }) {
+  checkLimits({ minRuns, quarantineThreshold });
   const blocking = [];
   const flaky = [];
   const quarantined = [];

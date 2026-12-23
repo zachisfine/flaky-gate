@@ -106,21 +106,33 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 
 ## Inputs
 
-| Input                  | Required | Default                       | Description                                                                                                                                                           |
-| ---------------------- | -------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `command`              | ✅       | —                             | Test command to run, [through a shell](#the-command-runs-in-a-shell)                                                                                                  |
-| `workdir`              |          | `.`                           | Working directory for the command                                                                                                                                     |
-| `result-file`          |          | (auto)                        | [JUnit XML files the command writes](#result-files): paths or patterns, one per line; written by this run                                                             |
-| `history-file`         |          | `.flaky-gate-history.json`    | Recent outcomes per test. [Must be kept between runs](#persisting-state-between-runs) for flaky tests to be recognised                                                |
-| `quarantine-file`      |          | `.flaky-gate-quarantine.json` | Tests whose failures do not block the gate                                                                                                                            |
-| `min-runs`             |          | `3`                           | Recorded runs of a test (this run included) needed before its pass/fail flips can class it as flaky. Whole number of at least 1; above 20 the flip rule is off        |
-| `quarantine-threshold` |          | `2`                           | Pass/fail flips within a test's recorded window that class it as flaky. Whole number of at least 1; `1` excuses every plain regression, above 19 the flip rule is off |
-| `update-quarantine`    |          | `true`                        | Maintain the quarantine file: add newly detected flaky tests, release stable ones, drop tests that no longer run. `false` leaves the file untouched                   |
-| `fail-on-flaky`        |          | `false`                       | Also fail the step when a flaky or quarantined test failed in this run                                                                                                |
-| `result-format`        |          | `junit`                       | Result file format. Only `junit` is supported; any other value fails the step                                                                                         |
-| `github-token`         |          | `''`                          | Token for posting PR report comments. Not passed on to the test command                                                                                               |
+| Input                  | Required | Default                       | Description                                                                                                                                                                                     |
+| ---------------------- | -------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command`              | ✅       | —                             | Test command to run, [through a shell](#the-command-runs-in-a-shell)                                                                                                                            |
+| `workdir`              |          | `.`                           | Working directory for the command; see [Paths](#paths)                                                                                                                                          |
+| `result-file`          |          | (auto)                        | [JUnit XML files the command writes](#result-files): paths or patterns, one per line; written by this run                                                                                       |
+| `history-file`         |          | `.flaky-gate-history.json`    | Recent outcomes per test. [Must be kept between runs](#persisting-state-between-runs) for flaky tests to be recognised                                                                          |
+| `quarantine-file`      |          | `.flaky-gate-quarantine.json` | Tests whose failures do not block the gate                                                                                                                                                      |
+| `min-runs`             |          | `3`                           | Recorded runs of a test (this run included) needed before its pass/fail flips can class it as flaky. Whole number of at least 1; above 20 the flip rule is off                                  |
+| `quarantine-threshold` |          | `2`                           | Pass/fail flips within a test's recorded window that class it as flaky. Whole number of at least 1; `1` excuses every plain regression, above 19 the flip rule is off                           |
+| `update-quarantine`    |          | `true`                        | Maintain the quarantine file: add newly detected flaky tests, release stable ones, drop tests that no longer run. `false` leaves the file untouched. [`true` or `false`](#true-or-false-inputs) |
+| `fail-on-flaky`        |          | `false`                       | Also fail the step when a flaky or quarantined test failed in this run. [`true` or `false`](#true-or-false-inputs)                                                                              |
+| `result-format`        |          | `junit`                       | Result file format. Only `junit` is supported; any other value fails the step                                                                                                                   |
+| `github-token`         |          | `''`                          | Token for posting PR report comments. Not passed on to the test command                                                                                                                         |
 
-`history-file`, `quarantine-file` and the entries of `result-file` are resolved against the directory the action runs in (the repository root in a normal job), not against `workdir`. Only the auto-detected result locations are looked up under `workdir`.
+### Paths
+
+One rule holds for every path input (`workdir`, `history-file`, `quarantine-file` and each entry of `result-file`): an absolute path is used as written, and a relative path is resolved against the **workspace**, the directory the action runs in (`GITHUB_WORKSPACE`, the repository root in a normal job). `workdir` changes where the command runs and nothing else: it is not the base of any other input.
+
+Only the [auto-detected result locations](#result-files) are looked up under `workdir`, because they are the places a test command writes to relative to where it runs. So with `workdir: packages/api` and a command that writes `junit.xml` there, either leave `result-file` out or set it to `packages/api/junit.xml`. When a relative `result-file` entry does not exist in the workspace but a file of that name does exist under `workdir`, the error says so and names the path to use.
+
+This is how paths have always been resolved, so no workflow has to change. Missing parent directories of `history-file` and `quarantine-file` are created.
+
+Log lines, warnings and errors show the **resolved, absolute path** of `workdir`, of the state files and of every result file, not the value as written in the workflow: with `result-file: packages/api/junit.xml` the log reads `Parsed 12 tests from /home/runner/work/repo/repo/packages/api/junit.xml`, and a missing file is reported as `Result file "/home/runner/work/repo/repo/packages/api/junit.xml" does not exist`. A message therefore always says where a file was looked for or written. A `result-file` pattern is not a path and is quoted as written; when a relative one matches nothing, the message names the directory it was searched from (`Result file pattern "reports/*.xml" matched no files in "/home/runner/work/repo/repo"`).
+
+### True or false inputs
+
+`update-quarantine` and `fail-on-flaky` take `true` or `false` in any letter case; `yes`, `on` and `1` are accepted for true, and `no`, `off` and `0` for false. Leaving the input out or empty gives its default. Any other value (a typo such as `ture`, for example) fails the step before the command runs, with an error that names the input, instead of being read as one or the other.
 
 ### Result files
 
@@ -191,9 +203,12 @@ Besides blocking test failures (and flaky or quarantined failures when `fail-on-
 - **The result file is stale** — it was not written by this run of the command (unchanged since before the command started, or dated before it), and the entry or location names no fresh file either. Stale results are never recorded in the history.
 - **`result-format` is not supported.**
 - **`min-runs` or `quarantine-threshold` is not a whole number of at least 1** — the step fails before the command runs instead of quietly using a different rule.
-- **The history or quarantine file cannot be written.**
+- **`update-quarantine` or `fail-on-flaky` is not [a true or false value](#true-or-false-inputs)** — the step fails before the command runs.
+- **The history or quarantine file cannot be written.** The error names the file and the input it came from (`Could not write quarantine file "<path>" (input "quarantine-file"): ...`). The two files are written independently and the report comes after both attempts, so a quarantine file that cannot be written does not cost the run's history, its outputs, the summary or the PR comment.
 
-A history or quarantine file that exists but cannot be used (unreadable, not valid JSON, an older format, no `quarantined` object) does not fail the step by itself: a warning names the file, it is treated as empty, and so no test is excused because of it. An unusable history file is replaced by this run's history; an unusable [quarantine file](#quarantine-file) is left untouched.
+A history or quarantine file that exists but cannot be used (unreadable, not valid JSON, another format version, no `quarantined` object) does not fail the step by itself: a warning names the file, it is treated as empty, and so no test is excused because of it. An unusable history file is replaced by this run's history; an unusable [quarantine file](#quarantine-file) is left untouched.
+
+A history file that is only damaged in part (an entry that is not an object, an outcome that is neither `pass` nor `fail`, a run counter that is not a number) is not thrown away: a warning says what was wrong and names the first tests affected, the entries that can be read are used, and the file is rewritten from them. The same file always gives the same result.
 
 A non-zero exit that _is_ explained by failing tests is handled by the classification described in [How detection works](#how-detection-works).
 
@@ -268,6 +283,10 @@ How this works:
 - Give each job its own key prefix, otherwise jobs would read each other's history: a pass in one job and a failure in another on one commit would count as same-commit evidence. The example uses `github.workflow` and `github.job`; for a matrix job add the matrix values before the last `/`. `restore-keys` are prefix matches, so the prefix has to end in a separator that cannot be part of a job id (`/` here): a prefix of `flaky-gate-test-` would also match the entries of a job called `test-e2e`.
 - GitHub evicts caches that are not read for 7 days and trims the oldest ones when the repository goes over its cache quota. Losing the state is safe: the gate is simply strict again until the history has built up.
 - Add both files to `.gitignore` so they are not committed by accident.
+
+Both files are written in one step: the new content goes to `<file>.tmp` next to the file, which is then renamed over it. A run that is cancelled or runs out of disk space while writing therefore leaves the previous file intact, never half a file. A leftover `<file>.tmp` from such a run is harmless and is overwritten by the next one.
+
+A state file may be a symbolic link, for example into a directory that outlives the job on a self-hosted runner. The file the link leads to is the one that is replaced, with its `.tmp` next to it, and the link stays a link; a link to a file that does not exist yet creates that file, provided its directory exists.
 
 ### Alternative: committing the files
 
@@ -360,7 +379,7 @@ Pure bookkeeping — no ML, no guessing, and the failure message is never part o
 
 ### What is recorded
 
-For every test that passed or failed in a run, the history file gets one entry: the outcome and the commit the run tested ([when that is known](#which-commit-a-run-is-recorded-under)). A JUnit `<failure>` and an `<error>` are both a fail, and a test case that has one is a fail even when it also carries `<skipped>`. Per test only the last **20** outcomes are kept (the window), so old results age out by themselves, and a test that has not passed or failed in the last 50 recorded runs (for example because it was deleted, renamed or skipped all that time) is dropped from the file.
+For every test that passed or failed in a run, the history file gets one entry: the outcome and the commit the run tested ([when that is known](#which-commit-a-run-is-recorded-under)). A JUnit `<failure>` and an `<error>` are both a fail, and a test case that has one is a fail even when it also carries `<skipped>`. Per test only the last **20** outcomes are kept (the window), so old results age out by themselves, and a test that has not passed or failed in the last 50 recorded runs (for example because it was deleted, renamed or skipped all that time) is dropped from the file. The file holds at most **5000** tests: beyond that the tests that ran longest ago are dropped first. A test that ran in the current run is never dropped, so the file is larger only when a single run has more than 5000 tests.
 
 - **Skipped tests** record nothing. A test case is skipped when it has a `<skipped>` child, or a `status` attribute of `skipped`, `notrun`, `disabled` or `ignored` in any letter case (`status="notrun"` is what GoogleTest writes for a disabled test, for example); any other `status` value is not looked at, and a `<failure>` or `<error>` child makes the test a fail whatever `status` says. A skip is not an outcome: a skip creates no entry, adds no outcome and never blocks, whatever the test did before. A skip does not count as running either, so a test skipped for 50 recorded runs in a row loses its history and starts again without any when it is re-enabled (its next failure blocks).
 - **A test id that appears more than once in the results of one run**, in one file or across files (retries, parameterised cases with the same name, the same report written to two places), counts once for that run, as failed if any of its entries failed. Two entries with one id that pass and fail within a single run are deliberately _not_ treated as evidence of flakiness: reporters reuse one id for different cases, and one of those cases may simply be broken. A warning lists the duplicated ids.
@@ -465,7 +484,11 @@ Quarantined tests still run and are still reported; their failures just do not b
 }
 ```
 
-You can add entries by hand; only the id is needed, in the form shown in the report (see [Test ids](#test-ids)).
+You can add entries by hand; only the id is needed, in the form shown in the report (see [Test ids](#test-ids)). Any id is safe to use, including names such as `__proto__`, `constructor` or `toString`.
+
+The value of an entry is an object, `{}` when there is nothing to say. An entry written with any other value (`"some.test::name": "flaky, see ticket 123"`, `null`, `true`, a number, a list) still quarantines its test, and a warning names the file and the first such ids. The value itself cannot be kept: a text becomes the entry's `reason`, anything else is read as `{}`, and the file is written that way the next time the action saves it.
+
+`version` is the format of the file and is written on every save. A hand-written file may leave it out; a file that states any other version is [not used](#an-unusable-quarantine-file).
 
 With `update-quarantine: 'true'` (the default) the action maintains the file after each run:
 
@@ -479,7 +502,9 @@ A quarantined test that turns into a real, permanent failure keeps being excused
 
 The file has to be [kept between runs](#persisting-state-between-runs) like the history.
 
-A file that exists but cannot be used (it cannot be read, is not valid JSON, or is not an object with a `quarantined` object keyed by test id, as with `{}`, a misspelt key or ids at the top level) is ignored with a warning: no test is treated as quarantined. It is also **left exactly as it is**. Nothing is added, released or dropped in that run, flaky tests are reported as "not added", and `quarantined-count` is 0, so a typo in a hand edit cannot cost you the rest of the list. Correct the file, or delete it to start a new one.
+### An unusable quarantine file
+
+A file that exists but cannot be used (it cannot be read, is not valid JSON, states a `version` other than 1, or is not an object with a `quarantined` object keyed by test id, as with `{}`, a misspelt key or ids at the top level) is ignored with a warning: no test is treated as quarantined. It is also **left exactly as it is**. Nothing is added, released or dropped in that run, flaky tests are reported as "not added", and `quarantined-count` is 0, so a typo in a hand edit cannot cost you the rest of the list. Correct the file, or delete it to start a new one.
 
 ---
 

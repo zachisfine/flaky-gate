@@ -33,6 +33,7 @@ const {
 } = require('./quarantine');
 const { classifyRun } = require('./detect');
 const { buildReport } = require('./report');
+const { resolveInputPath } = require('./paths');
 
 /**
  * Parsers by `result-format` value. Only formats listed here are accepted.
@@ -107,9 +108,25 @@ class GateError extends Error {
   }
 }
 
-function parseBool(v, def) {
-  if (v === undefined || v === '') return def;
-  return ['true', '1', 'yes'].includes(String(v).toLowerCase());
+/** Spellings accepted for a boolean input, compared without regard to case. */
+const TRUE_VALUES = ['true', 'yes', 'on', '1'];
+const FALSE_VALUES = ['false', 'no', 'off', '0'];
+
+/**
+ * Read a boolean input. An empty value is the default; anything that is not
+ * one of the accepted spellings is rejected: a typo such as "ture" would
+ * otherwise quietly switch the option off.
+ */
+function readBool(core, name, fallback) {
+  const raw = (core.getInput(name) || '').trim();
+  if (raw === '') return fallback;
+  const value = raw.toLowerCase();
+  if (TRUE_VALUES.includes(value)) return true;
+  if (FALSE_VALUES.includes(value)) return false;
+  throw new GateError(
+    `Input "${name}" must be true or false (also accepted: ` +
+      `${[...TRUE_VALUES.slice(1), ...FALSE_VALUES.slice(1)].join(', ')}), got "${raw}".`
+  );
 }
 
 function errorMessage(e) {
@@ -151,16 +168,25 @@ function testedCommit(context) {
   return sha && EVENTS_WITH_TESTED_SHA.has(context.eventName) ? sha : null;
 }
 
-function readInputs(core) {
+/**
+ * The inputs that cannot be invalid. Path inputs are made absolute here, by
+ * the one rule in ./paths, so that nothing below depends on the directory the
+ * process happens to be in. Messages show these resolved paths, not the values
+ * as written: a message then says where a file was looked for or written. The
+ * inputs that are validated (counts, booleans) are read by `gate` once the
+ * quarantine has been loaded.
+ */
+function readInputs(core, workspace) {
+  const pathInput = (name, fallback) =>
+    resolveInputPath(workspace, (core.getInput(name) || '').trim() || fallback);
   return {
     command: core.getInput('command', { required: true }),
-    workdir: core.getInput('workdir') || '.',
+    workspace,
+    workdir: pathInput('workdir', '.'),
     resultFile: core.getInput('result-file'),
-    historyPath: core.getInput('history-file') || '.flaky-gate-history.json',
-    quarantinePath: core.getInput('quarantine-file') || '.flaky-gate-quarantine.json',
+    historyPath: pathInput('history-file', '.flaky-gate-history.json'),
+    quarantinePath: pathInput('quarantine-file', '.flaky-gate-quarantine.json'),
     resultFormat: (core.getInput('result-format') || 'junit').trim().toLowerCase(),
-    updateQuarantine: parseBool(core.getInput('update-quarantine'), true),
-    failOnFlaky: parseBool(core.getInput('fail-on-flaky'), false),
     githubToken: core.getInput('github-token'),
   };
 }
@@ -367,19 +393,26 @@ function resultFileEntries(resultFile) {
  * whether or not it exists), and the directories that exist but could not be
  * listed while its pattern was expanded.
  * Those directories are also added to `problems`, if given.
+ *
+ * Entries of `result-file` are resolved against the workspace like every
+ * other path input (see ./paths); the auto-detect locations are under
+ * `workdir`. Either way the paths in a group are absolute.
  */
-function resultGroups({ resultFile, workdir }, problems) {
+function resultGroups({ resultFile, workdir, workspace = process.cwd() }, problems) {
   const entries = resultFileEntries(resultFile);
   const explicit = entries.length > 0;
-  const root = explicit ? '' : path.resolve(workdir);
+  const base = explicit ? workspace : resolveInputPath(workspace, workdir);
 
   try {
     return (explicit ? entries : AUTO_DETECT_PATTERNS).map((pattern) => {
       const isPattern = hasMagic(pattern);
-      const plain = explicit ? pattern : path.join(root, pattern);
       const unlisted = [];
-      const options = { listDir: (dir) => listDir(dir, unlisted), root };
-      const files = isPattern ? expandGlob(pattern, options) : [plain];
+      const options = {
+        listDir: (dir) => listDir(dir, unlisted),
+        // An absolute pattern already says where it starts.
+        root: path.isAbsolute(pattern) ? '' : base,
+      };
+      const files = isPattern ? expandGlob(pattern, options) : [resolveInputPath(base, pattern)];
       if (problems) problems.push(...unlisted);
       return { pattern, isPattern, files, problems: unlisted };
     });
@@ -418,24 +451,48 @@ function describeProblem({ kind, file, error }) {
   return `result ${kind} "${file}": ${errorMessage(error)}`;
 }
 
-/** The error for an entry of `result-file` that names nothing this run could use. */
-function missingResultError({ pattern, isPattern }, exitCode) {
+/**
+ * A hint for a relative `result-file` entry that is missing where it is looked
+ * up but present under `workdir`: the path was most likely written relative to
+ * the directory the command runs in.
+ */
+function workdirHint(pattern, { workspace, workdir }) {
+  if (path.isAbsolute(pattern)) return '';
+  const underWorkdir = path.resolve(workdir, pattern);
+  // When "workdir" is the workspace this is the file just found missing.
+  if (!statFile(underWorkdir)) return '';
+  const fromWorkspace = path.relative(workspace, underWorkdir).split(path.sep).join('/');
+  return (
+    ` Relative "result-file" paths are resolved against the workspace ("${workspace}"), not ` +
+    `against "workdir": a file of that name exists under "workdir", so use "${fromWorkspace}".`
+  );
+}
+
+/**
+ * The error for an entry of `result-file` that names nothing this run could
+ * use. A plain entry is shown as the path it was resolved to, like in every
+ * other message about a result file; a pattern is not a path and is shown as
+ * written, with the directory a relative one was searched from.
+ */
+function missingResultError({ pattern, isPattern, files }, exitCode, inputs) {
+  const searched = path.isAbsolute(pattern) ? '' : ` in "${inputs.workspace}"`;
   const exit = describeExit(exitCode);
   if (isPattern) {
     return new GateError(
-      `Result file pattern "${pattern}" matched no files (test command ${exit}). ` +
+      `Result file pattern "${pattern}" matched no files${searched} (test command ${exit}). ` +
         'Check the "result-file" input and that the command writes its results there.'
     );
   }
-  if (isDirectory(pattern)) {
+  if (isDirectory(files[0])) {
     return new GateError(
-      `Result file "${pattern}" is a directory, not a file (test command ${exit}). ` +
+      `Result file "${files[0]}" is a directory, not a file (test command ${exit}). ` +
         'Set "result-file" to the JUnit XML file the command writes.'
     );
   }
   return new GateError(
-    `Result file "${pattern}" does not exist (test command ${exit}). ` +
-      'Check the "result-file" input and that the command writes its results there.'
+    `Result file "${files[0]}" does not exist (test command ${exit}). ` +
+      'Check the "result-file" input and that the command writes its results there.' +
+      workdirHint(pattern, inputs)
   );
 }
 
@@ -539,7 +596,7 @@ function locateResultFiles(inputs, snapshot, startedAt, exitCode) {
     if (fatal.length > 0) throw unreadableError([...fatal, ...problems], exitCode);
 
     for (const group of located) {
-      if (group.existing.length === 0) throw missingResultError(group, exitCode);
+      if (group.existing.length === 0) throw missingResultError(group, exitCode, inputs);
       if (group.fresh.length === 0) {
         throw staleResultError(group.existing[0], startedAt, exitCode, problems);
       }
@@ -718,6 +775,11 @@ function emitReport({ core, env }, report) {
 
 const NO_QUARANTINE_CHANGES = Object.freeze({ added: [], released: [], expired: [] });
 
+/** The error text for a state file that could not be written; names its input. */
+function writeFailure(kind, input, file, error) {
+  return `Could not write ${kind} file "${file}" (input "${input}"): ${errorMessage(error)}`;
+}
+
 /**
  * Write the quarantine changes of this run, if there are any.
  * Returns { quarantine, changes, error }: the quarantine as it now is on disk,
@@ -755,7 +817,7 @@ function logQuarantineChanges(core, { added, released, expired }) {
 
 async function gate(deps, outputs) {
   const { core, github, now } = deps;
-  const inputs = readInputs(core);
+  const inputs = readInputs(core, deps.workspace);
 
   if (inputs.githubToken) core.setSecret(inputs.githubToken);
 
@@ -771,8 +833,12 @@ async function gate(deps, outputs) {
         'Correct or delete it.'
     );
   }
+  if (loadedQuarantine.warning) core.warning(loadedQuarantine.warning);
   outputs.quarantinedCount = quarantinedCount(loadedQuarantine.quarantine);
 
+  // Validated only now: a rejected value must still report the quarantine.
+  const updateQuarantine = readBool(core, 'update-quarantine', true);
+  const failOnFlaky = readBool(core, 'fail-on-flaky', false);
   const minRuns = readCount(core, 'min-runs', 3);
   const quarantineThreshold = readCount(core, 'quarantine-threshold', 2);
   if (minRuns > WINDOW_SIZE) {
@@ -891,13 +957,13 @@ async function gate(deps, outputs) {
     exitCode,
     counts,
     classification,
-    failOnFlaky: inputs.failOnFlaky,
+    failOnFlaky,
     resultFiles,
   });
 
   // --- 5. Persist state; a failed write fails the step but not the other write ---
   const update =
-    inputs.updateQuarantine && !quarantineUnusable
+    updateQuarantine && !quarantineUnusable
       ? planQuarantineUpdate({
           quarantine: loadedQuarantine.quarantine,
           outcomes,
@@ -909,7 +975,7 @@ async function gate(deps, outputs) {
   const persisted = persistQuarantine(inputs, loadedQuarantine.quarantine, update);
   if (persisted.error) {
     reasons.push(
-      `Could not write quarantine file "${inputs.quarantinePath}": ${errorMessage(persisted.error)}`
+      writeFailure('quarantine', 'quarantine-file', inputs.quarantinePath, persisted.error)
     );
   }
   logQuarantineChanges(core, persisted.changes);
@@ -918,7 +984,7 @@ async function gate(deps, outputs) {
   try {
     saveHistory(inputs.historyPath, history);
   } catch (e) {
-    reasons.push(`Could not write history file "${inputs.historyPath}": ${errorMessage(e)}`);
+    reasons.push(writeFailure('history', 'history-file', inputs.historyPath, e));
   }
 
   // --- 6. Report what was decided and what was actually written ---
@@ -929,7 +995,7 @@ async function gate(deps, outputs) {
       classification,
       quarantineChanges: persisted.changes,
       quarantinedTotal: outputs.quarantinedCount,
-      updateQuarantine: inputs.updateQuarantine,
+      updateQuarantine,
       quarantineUnusable,
     })
   );
@@ -951,11 +1017,13 @@ async function gate(deps, outputs) {
  * @param {string} [deps.platform] defaults to process.platform
  * @param {Function} [deps.now]    clock in epoch milliseconds; defaults to Date.now
  * @param {Function} [deps.spawn]  starts the test command; defaults to child_process.spawn
+ * @param {string} [deps.workspace] directory that relative path inputs are resolved
+ *   against (see ./paths); defaults to the directory the process runs in
  *
  * Never rejects for a gate failure: failures are reported through
  * core.setFailed, and all four outputs are set on every path.
  */
-async function run({ core, github, env, platform, now, spawn }) {
+async function run({ core, github, env, platform, now, spawn, workspace }) {
   const deps = {
     core,
     github,
@@ -963,6 +1031,7 @@ async function run({ core, github, env, platform, now, spawn }) {
     env: env || process.env,
     platform: platform || process.platform,
     now: now || Date.now,
+    workspace: path.resolve(workspace || process.cwd()),
   };
   const outputs = {
     exitCode: NO_EXIT_CODE,
@@ -986,6 +1055,8 @@ module.exports = {
   resolveShell,
   childEnv,
   resultFileCandidates,
+  readBool,
+  readCount,
   COMMAND_STDIO,
   NO_EXIT_CODE,
   MAX_RESULT_FILE_BYTES,
