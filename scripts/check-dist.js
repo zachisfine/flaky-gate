@@ -7,15 +7,18 @@
  * `check-dist` npm script cleans, builds and then runs this). `git status` is
  * used rather than `git diff` so that files the build newly emits, which are
  * untracked, are reported as well as modified ones, and committed files the
- * build no longer emits are reported as deleted. Untracked files are requested
- * explicitly so the result does not depend on `status.showUntrackedFiles` in
- * the caller's git config. Only the working tree is compared with the index,
- * so a rebuilt bundle that is already staged for commit passes.
+ * build no longer emits are reported as deleted. Untracked and ignored files
+ * are requested explicitly so that a newly emitted file is reported whatever
+ * `status.showUntrackedFiles` is set to and even when the caller's ignore
+ * rules (a global excludes file, `.git/info/exclude`) cover the output
+ * directory. Only the working tree is compared with the index, so a rebuilt
+ * bundle that is already staged for commit passes.
  */
 
 const { spawnSync } = require('child_process');
 
 const DEFAULT_DIR = 'dist';
+const STATUS_ARGS = ['status', '--porcelain', '--untracked-files=all', '--ignored'];
 
 function defaultRunGit(args) {
   return spawnSync('git', args, { encoding: 'utf8' });
@@ -23,7 +26,8 @@ function defaultRunGit(args) {
 
 /**
  * Parse `git status --porcelain` output into `{ state, file }` entries for
- * paths whose working tree copy differs from the index (or is untracked).
+ * paths whose working tree copy differs from the index (or is untracked or
+ * ignored).
  */
 function parseStatus(stdout) {
   return String(stdout || '')
@@ -38,7 +42,7 @@ function checkDist({
   error = console.error,
   dir = DEFAULT_DIR,
 } = {}) {
-  const result = runGit(['status', '--porcelain', '--untracked-files=all', '--', dir]);
+  const result = runGit([...STATUS_ARGS, '--', dir]);
 
   if (result.error) {
     throw new Error(`git status failed: ${result.error.message}`);

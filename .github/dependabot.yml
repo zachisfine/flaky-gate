@@ -1,8 +1,9 @@
 version: 2
 
 updates:
-  # npm bumps change the bundle: rebuild with `npm run build` and commit dist/
-  # on the update branch, otherwise the check-dist step fails the PR.
+  # npm bumps change the bundle: rebuild with `npm run clean && npm run build`
+  # and commit dist/ on the update branch, otherwise the check-dist step fails
+  # the PR.
   - package-ecosystem: npm
     directory: /
     schedule:

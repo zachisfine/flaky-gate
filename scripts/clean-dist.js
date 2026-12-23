@@ -7,6 +7,9 @@
  * committed file that the build no longer emits would survive a rebuild
  * untouched. `check-dist` runs this first: such a file then shows up as
  * deleted in `git status` and fails the check.
+ *
+ * Usage: node scripts/clean-dist.js [dir]
+ * `dir` is resolved against the repository root and defaults to `dist`.
  */
 
 const fs = require('fs');
@@ -27,7 +30,8 @@ function cleanDist({ root = ROOT, dir = DEFAULT_DIR, rm = fs.rmSync } = {}) {
 
 if (require.main === module) {
   try {
-    cleanDist();
+    const dir = process.argv[2];
+    cleanDist(dir === undefined ? {} : { dir });
   } catch (e) {
     console.error(e.message);
     process.exitCode = 2;
