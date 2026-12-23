@@ -11,7 +11,6 @@ const { run } = require('./gate');
 async function loadToolkit() {
   return {
     core: await import(/* webpackMode: "eager" */ '@actions/core'),
-    exec: await import(/* webpackMode: "eager" */ '@actions/exec'),
     github: await import(/* webpackMode: "eager" */ '@actions/github'),
   };
 }

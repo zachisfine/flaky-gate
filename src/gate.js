@@ -13,6 +13,7 @@
  * so the logic can be exercised with fakes. src/index.js wires in the real one.
  */
 
+const childProcess = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -139,13 +140,16 @@ function resolveShell(command, { platform, env, exists = fs.existsSync }) {
           '(for example "command: bash ./ci/test.sh").'
       );
     }
+    const file = envValue(env, 'ComSpec') || 'cmd.exe';
     return {
       name: 'cmd',
-      file: envValue(env, 'ComSpec') || 'cmd.exe',
+      file,
       // cmd.exe has its own quoting rules: /S makes it strip exactly the outer
       // pair of quotes, so the command is passed through untouched.
       args: ['/D', '/S', '/C', `"${command}"`],
-      options: { windowsVerbatimArguments: true },
+      // The arguments are passed verbatim, so nothing quotes the program name
+      // at the start of the command line either: do it here when it needs it.
+      options: { windowsVerbatimArguments: true, argv0: /\s/.test(file) ? `"${file}"` : file },
     };
   }
   if (isOnPath('bash', env, exists)) {
@@ -159,22 +163,48 @@ function resolveShell(command, { platform, env, exists = fs.existsSync }) {
   return { name: 'sh', file: 'sh', args: ['-e', '-c', command], options: {} };
 }
 
+/**
+ * How the command's standard streams are wired: no stdin, and stdout/stderr
+ * are the action's own, so the operating system carries the output straight to
+ * the log. The output never passes through this process: it is not buffered,
+ * split into lines or retained here, however much of it there is and whatever
+ * line endings it uses.
+ */
+const COMMAND_STDIO = Object.freeze(['ignore', 'inherit', 'inherit']);
+
+/**
+ * Start `file` with `spawn` (child_process.spawn or a stand-in) and wait for it
+ * to end. Resolves with the exit code, or null when the process ended without
+ * one (killed by a signal). Rejects when the process could not be started.
+ */
+function waitForCommand(spawn, file, args, options) {
+  return new Promise((resolve, reject) => {
+    // After a failed start Node emits "error" and then "close" with a
+    // made-up code; the promise keeps the first of the two.
+    const child = spawn(file, args, options);
+    child.once('error', reject);
+    child.once('close', (code) => resolve(code));
+  });
+}
+
 /** Run the command through the shell and return its real exit code. */
-async function runCommand({ core, exec, env, platform }, inputs) {
+async function runCommand({ core, spawn, env, platform }, inputs) {
   const { command, workdir } = inputs;
   const shell = resolveShell(command, { platform, env });
   core.info(`Running: ${command} (workdir: ${workdir}, shell: ${shell.name})`);
 
   let code;
   try {
-    // exec.exec streams the output to the log without retaining it. With
-    // ignoreReturnCode it only rejects when the process cannot be started.
-    const tool = /\s/.test(shell.file) ? `"${shell.file}"` : shell.file;
-    code = await exec.exec(tool, shell.args, {
+    // spawn reports a missing working directory as "spawn <shell> ENOENT",
+    // which reads as if the shell were missing.
+    if (!isDirectory(workdir)) {
+      throw new Error(`the working directory "${workdir}" does not exist or is not a directory`);
+    }
+    code = await waitForCommand(spawn, shell.file, shell.args, {
       ...shell.options,
       cwd: workdir,
       env: childEnv(env),
-      ignoreReturnCode: true,
+      stdio: COMMAND_STDIO,
     });
   } catch (e) {
     throw new GateError(
@@ -520,20 +550,20 @@ async function gate(deps, outputs) {
  *
  * @param {object} deps
  * @param {object} deps.core     @actions/core (getInput, setOutput, setFailed, ...)
- * @param {object} deps.exec     @actions/exec (exec)
  * @param {object} deps.github   @actions/github (context.sha)
  * @param {object} [deps.env]      environment of the action; defaults to process.env
  * @param {string} [deps.platform] defaults to process.platform
  * @param {Function} [deps.now]    clock in epoch milliseconds; defaults to Date.now
+ * @param {Function} [deps.spawn]  starts the test command; defaults to child_process.spawn
  *
  * Never rejects for a gate failure: failures are reported through
  * core.setFailed, and all four outputs are set on every path.
  */
-async function run({ core, exec, github, env, platform, now }) {
+async function run({ core, github, env, platform, now, spawn }) {
   const deps = {
     core,
-    exec,
     github,
+    spawn: spawn || childProcess.spawn,
     env: env || process.env,
     platform: platform || process.platform,
     now: now || Date.now,
@@ -560,6 +590,7 @@ module.exports = {
   resolveShell,
   childEnv,
   resultFileCandidates,
+  COMMAND_STDIO,
   NO_EXIT_CODE,
   SUPPORTED_FORMATS: Object.keys(RESULT_PARSERS),
 };

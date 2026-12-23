@@ -2,10 +2,12 @@
 
 /**
  * Unit tests for the gate logic, driven through `run` with fake toolkit
- * objects. The fake exec stands in for the test command: its implementation
+ * objects. The fake spawn stands in for the test command: its implementation
  * writes (or does not write) the result file and returns an exit code.
  */
 
+const childProcess = require('child_process');
+const { EventEmitter } = require('events');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -16,6 +18,7 @@ const {
   resolveShell,
   childEnv,
   resultFileCandidates,
+  COMMAND_STDIO,
   NO_EXIT_CODE,
   SUPPORTED_FORMATS,
 } = require('../src/gate');
@@ -67,9 +70,40 @@ function makeCore(inputs) {
 }
 
 /**
+ * A stand-in for child_process.spawn. `command` is the fake test command: it
+ * is called once the process has "started" and returns the exit code (null
+ * for a process killed by a signal), or throws to simulate a process that
+ * cannot be started. Like the real thing, the child has no stream objects
+ * because nothing is piped to the parent.
+ */
+function fakeSpawn(command) {
+  const spawn = (file, args, options) => {
+    const child = new EventEmitter();
+    child.stdin = null;
+    child.stdout = null;
+    child.stderr = null;
+    spawn.calls.push({ file, args, options, child });
+    setImmediate(() => {
+      let code;
+      try {
+        code = command({ file, args, options });
+      } catch (e) {
+        child.emit('error', e);
+        // Node follows a failed start with "close" and a negative errno.
+        child.emit('close', -2, null);
+        return;
+      }
+      child.emit('close', code, code === null ? 'SIGKILL' : null);
+    });
+    return child;
+  };
+  spawn.calls = [];
+  return spawn;
+}
+
+/**
  * Build a run with everything pointed at the temp dir.
- * `command` is the fake test command: called when the action executes it,
- * returns the exit code (or throws to simulate a process that cannot start).
+ * `command` is the fake test command, see fakeSpawn.
  */
 function setup({ inputs = {}, command = () => 0, env = {}, platform = 'linux', now } = {}) {
   const paths = {
@@ -85,19 +119,13 @@ function setup({ inputs = {}, command = () => 0, env = {}, platform = 'linux', n
     'quarantine-file': paths.quarantine,
     ...inputs,
   });
-  const exec = {
-    calls: [],
-    exec: async (tool, args, options) => {
-      exec.calls.push({ tool, args, options });
-      return command({ tool, args, options });
-    },
-  };
+  const spawn = fakeSpawn(command);
   const github = { context: { sha: 'abc123' } };
   return {
     core,
-    exec,
+    spawn,
     paths,
-    go: () => run({ core, exec, github, env: { PATH: '/usr/bin', ...env }, platform, now }),
+    go: () => run({ core, spawn, github, env: { PATH: '/usr/bin', ...env }, platform, now }),
   };
 }
 
@@ -203,7 +231,7 @@ describe('exit code of the test command', () => {
     expect(t.core.calls.info).toContain('Test command exited 3.');
   });
 
-  test('the command runs with ignoreReturnCode and without output listeners', async () => {
+  test('the command runs in the working directory, once', async () => {
     const t = setup({
       command: () => {
         writeResults(t.paths.result, [{ name: 'a' }]);
@@ -212,13 +240,8 @@ describe('exit code of the test command', () => {
     });
     await t.go();
 
-    expect(t.exec.calls).toHaveLength(1);
-    const { options } = t.exec.calls[0];
-    expect(options.ignoreReturnCode).toBe(true);
-    expect(options.cwd).toBe(tmp);
-    expect(options).not.toHaveProperty('listeners');
-    expect(options).not.toHaveProperty('ignoreLineBreaks');
-    expect(options).not.toHaveProperty('silent');
+    expect(t.spawn.calls).toHaveLength(1);
+    expect(t.spawn.calls[0].options.cwd).toBe(tmp);
   });
 
   test('a command killed without an exit code reports -1 and fails the gate', async () => {
@@ -298,12 +321,85 @@ describe('exit code of the test command', () => {
   });
 });
 
+describe('output of the test command', () => {
+  test('stdout and stderr are inherited and stdin is closed: nothing is piped to the action', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(COMMAND_STDIO).toEqual(['ignore', 'inherit', 'inherit']);
+    const { options } = t.spawn.calls[0];
+    expect(options.stdio).toEqual(['ignore', 'inherit', 'inherit']);
+    // Options that would make Node collect or re-encode the output.
+    for (const name of ['encoding', 'maxBuffer', 'shell', 'detached']) {
+      expect(options).not.toHaveProperty(name);
+    }
+  });
+
+  test('the only listeners on the child wait for it to end', async () => {
+    const t = setup({
+      command: () => {
+        // Still running here, so the listeners are the ones attached at start.
+        const { child } = t.spawn.calls[0];
+        expect(child.eventNames().sort()).toEqual(['close', 'error']);
+        expect(child.listenerCount('close')).toBe(1);
+        expect(child.listenerCount('error')).toBe(1);
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.spawn.calls).toHaveLength(1);
+  });
+
+  test('by default the command is started with child_process.spawn and has no output streams', async () => {
+    const file = path.join(tmp, 'quiet.js');
+    fs.writeFileSync(
+      file,
+      `require('fs').writeFileSync('junit.xml', ${JSON.stringify(junit([{ name: 'a' }]))});` +
+        'process.exit(6);'
+    );
+    const core = makeCore({
+      command: `node "${file}"`,
+      workdir: tmp,
+      'result-file': path.join(tmp, 'junit.xml'),
+      'history-file': path.join(tmp, 'history.json'),
+      'quarantine-file': path.join(tmp, 'quarantine.json'),
+    });
+    const spy = jest.spyOn(childProcess, 'spawn');
+    let children;
+    let options;
+    try {
+      // No spawn, env or platform given: the real ones are used.
+      await run({ core, github: { context: { sha: 'abc123' } } });
+      children = spy.mock.results.map((result) => result.value);
+      options = spy.mock.calls.map((call) => call[2]);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(core.calls.outputs['exit-code']).toBe(6);
+    expect(children).toHaveLength(1);
+    // A pipe to the parent would show up as a stream object here.
+    expect(children[0].stdin).toBeNull();
+    expect(children[0].stdout).toBeNull();
+    expect(children[0].stderr).toBeNull();
+    expect(options[0].stdio).toEqual(['ignore', 'inherit', 'inherit']);
+  });
+});
+
 describe('command that cannot be started', () => {
   test('fails the step with a message naming the command, and sets outputs', async () => {
     // A leftover, all-passing result file must not be used.
     const t = setup({
       command: () => {
-        throw new Error('Unable to locate executable file: bash');
+        throw new Error('spawn bash ENOENT');
       },
     });
     writeResults(t.paths.result, [{ name: 'a' }, { name: 'b' }]);
@@ -311,11 +407,58 @@ describe('command that cannot be started', () => {
 
     expect(t.core.calls.failed).toHaveLength(1);
     expect(t.core.calls.failed[0]).toMatch(/^Test command could not be started: "run-tests --all"/);
-    expect(t.core.calls.failed[0]).toContain('Unable to locate executable file: bash');
+    expect(t.core.calls.failed[0]).toContain('spawn bash ENOENT');
     expectAllOutputsSet(t.core);
     expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
     expect(fs.existsSync(t.paths.history)).toBe(false);
   });
+
+  test('a spawn that throws instead of emitting an error is reported the same way', async () => {
+    const core = makeCore({
+      command: 'run-tests --all',
+      workdir: tmp,
+      'result-file': path.join(tmp, 'junit.xml'),
+      'history-file': path.join(tmp, 'history.json'),
+      'quarantine-file': path.join(tmp, 'quarantine.json'),
+    });
+    const spawn = () => {
+      throw new Error('spawn EACCES');
+    };
+    await run({ core, spawn, github: {}, env: { PATH: '/usr/bin' }, platform: 'linux' });
+
+    expect(core.calls.failed).toEqual([
+      `Test command could not be started: "run-tests --all" (workdir: ${tmp}, shell: sh): spawn EACCES`,
+    ]);
+    expectAllOutputsSet(core);
+    expect(core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
+  });
+
+  test.each([
+    ['does not exist', () => path.join(tmp, 'no-such-dir')],
+    [
+      'is a file',
+      () => {
+        const file = path.join(tmp, 'a-file');
+        fs.writeFileSync(file, '');
+        return file;
+      },
+    ],
+  ])(
+    'a working directory that %s is named as the cause and nothing is started',
+    async (_, make) => {
+      const workdir = make();
+      const t = setup({ inputs: { workdir }, command: () => 0 });
+      await t.go();
+
+      expect(t.spawn.calls).toEqual([]);
+      expect(t.core.calls.failed).toEqual([
+        `Test command could not be started: "run-tests --all" (workdir: ${workdir}, shell: sh): ` +
+          `the working directory "${workdir}" does not exist or is not a directory`,
+      ]);
+      expectAllOutputsSet(t.core);
+      expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
+    }
+  );
 });
 
 describe('non-zero exit not explained by the results', () => {
@@ -1081,7 +1224,7 @@ describe('result-format', () => {
       });
       await t.go();
 
-      expect(t.exec.calls).toEqual([]);
+      expect(t.spawn.calls).toEqual([]);
       expect(t.core.calls.failed).toEqual([
         `Unsupported result-format "${format}". Supported values: junit.`,
       ]);
@@ -1095,7 +1238,7 @@ describe('result-format', () => {
     saveQuarantine(t.paths.quarantine, ONE_QUARANTINED);
     await t.go();
 
-    expect(t.exec.calls).toEqual([]);
+    expect(t.spawn.calls).toEqual([]);
     expect(t.core.calls.failed).toEqual([
       'Unsupported result-format "tap". Supported values: junit.',
     ]);
@@ -1173,7 +1316,7 @@ describe('shell', () => {
       name: 'cmd',
       file: 'C:\\Windows\\System32\\cmd.exe',
       args: ['/D', '/S', '/C', '"npm run build && npm test"'],
-      options: { windowsVerbatimArguments: true },
+      options: { windowsVerbatimArguments: true, argv0: 'C:\\Windows\\System32\\cmd.exe' },
     });
   });
 
@@ -1220,8 +1363,8 @@ describe('shell', () => {
     await t.go();
 
     expect(t.core.calls.failed).toEqual([]);
-    expect(t.exec.calls).toHaveLength(1);
-    expect(t.exec.calls[0].args).toEqual(['-e', '-c', MULTI_LINE]);
+    expect(t.spawn.calls).toHaveLength(1);
+    expect(t.spawn.calls[0].args).toEqual(['-e', '-c', MULTI_LINE]);
   });
 
   test('a multi-line command on Windows fails the step without running anything', async () => {
@@ -1236,7 +1379,7 @@ describe('shell', () => {
     });
     await t.go();
 
-    expect(t.exec.calls).toEqual([]);
+    expect(t.spawn.calls).toEqual([]);
     expect(t.core.calls.failed).toHaveLength(1);
     expect(t.core.calls.failed[0]).toMatch(
       /^Multi-line "command" values are not supported on Windows: cmd\.exe would run only the first of the 3 lines/
@@ -1261,13 +1404,13 @@ describe('shell', () => {
     });
     await t.go();
 
-    const { tool, args } = t.exec.calls[0];
-    expect(tool).toBe('sh');
+    const { file, args } = t.spawn.calls[0];
+    expect(file).toBe('sh');
     expect(args).toEqual(['-e', '-c', command]);
     expect(t.core.calls.info[0]).toBe(`Running: ${command} (workdir: ${tmp}, shell: sh)`);
   });
 
-  test('a shell path containing spaces is quoted for the exec tokenizer', async () => {
+  test('a shell path containing spaces is started as is and quoted on its command line', async () => {
     const t = setup({
       platform: 'win32',
       env: { ComSpec: 'C:\\Program Files\\shell\\cmd.exe' },
@@ -1278,8 +1421,11 @@ describe('shell', () => {
     });
     await t.go();
 
-    expect(t.exec.calls[0].tool).toBe('"C:\\Program Files\\shell\\cmd.exe"');
-    expect(t.exec.calls[0].options.windowsVerbatimArguments).toBe(true);
+    const { file, args, options } = t.spawn.calls[0];
+    expect(file).toBe('C:\\Program Files\\shell\\cmd.exe');
+    expect(args).toEqual(['/D', '/S', '/C', '"run-tests --all"']);
+    expect(options.windowsVerbatimArguments).toBe(true);
+    expect(options.argv0).toBe('"C:\\Program Files\\shell\\cmd.exe"');
   });
 });
 
@@ -1311,7 +1457,7 @@ describe('github-token', () => {
     });
     await t.go();
 
-    const { env } = t.exec.calls[0].options;
+    const { env } = t.spawn.calls[0].options;
     expect(env).not.toHaveProperty('INPUT_GITHUB-TOKEN');
     expect(JSON.stringify(env)).not.toContain('ghp_secret');
     expect(env.KEEP_ME).toBe('yes');
@@ -1450,18 +1596,16 @@ describe('errors after the results are parsed', () => {
       'history-file': path.join(tmp, 'history.json'),
       'quarantine-file': path.join(tmp, 'quarantine.json'),
     });
-    const exec = {
-      exec: async () => {
-        writeResults(path.join(tmp, 'junit.xml'), [{ name: 'a' }]);
-        return 4;
-      },
-    };
+    const spawn = fakeSpawn(() => {
+      writeResults(path.join(tmp, 'junit.xml'), [{ name: 'a' }]);
+      return 4;
+    });
     const github = {
       get context() {
         throw new Error('context unavailable');
       },
     };
-    await expect(run({ core, exec, github, env: {}, platform: 'linux' })).resolves.toBeUndefined();
+    await expect(run({ core, spawn, github, env: {}, platform: 'linux' })).resolves.toBeUndefined();
 
     expect(core.calls.failed).toEqual(['flaky-gate failed: context unavailable']);
     expectAllOutputsSet(core);
@@ -1473,7 +1617,7 @@ describe('errors after the results are parsed', () => {
     core.getInput = () => {
       throw new Error('Input required and not supplied: command');
     };
-    await run({ core, exec: {}, github: {}, env: {}, platform: 'linux' });
+    await run({ core, github: {}, env: {}, platform: 'linux' });
 
     expect(core.calls.failed).toEqual([
       'flaky-gate failed: Input required and not supplied: command',

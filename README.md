@@ -136,6 +136,8 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 
 With `pipefail`, a failing `go test` still makes the pipeline exit non-zero. That holds for the bash row only: `sh` and `cmd.exe` have no `pipefail`, so in a pipeline they report only the last command's exit status, and a crash or build failure on the left of a pipe reaches the gate as exit 0. A test command that must be piped needs bash (or a script that checks the status itself) for such a failure to fail the step. On Windows the command must be a single `cmd.exe` line: use `%VAR%`, not `$VAR`, and `set VAR=value&& cmd` instead of `VAR=value cmd` (no space before `&&`, or the space becomes part of the value). `cmd.exe /C` would run only the first line of a multi-line value, so a `command` containing a line break (for example a `command: |` block with several lines) fails the step on Windows before anything runs: join the commands with `&&`, or put them in a script and run that. Multi-line commands work with bash and sh. To use another shell on Windows, invoke it explicitly, for example `command: bash -c "..."` or `command: bash ./ci/test.sh`.
 
+The command writes directly to the step log: its stdout and stderr are the action's own, so the output is not captured, buffered or reformatted by the action on any runner, however long it is. Its stdin is closed (reads return end-of-file).
+
 The command inherits the step's environment except for the `github-token` input (`INPUT_GITHUB-TOKEN`), which is removed so the token given for PR comments is not readable by your tests.
 
 ### When the step fails

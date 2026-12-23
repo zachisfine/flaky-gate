@@ -60,7 +60,11 @@ function parseOutputs(file) {
   return outputs;
 }
 
-function runAction(inputs, extraEnv = {}) {
+/**
+ * Run the action. `spawnOptions` and `nodeArgs` adjust how the action's own
+ * process is started (by default its output is captured through pipes).
+ */
+function runAction(inputs, extraEnv = {}, { spawnOptions = {}, nodeArgs = [] } = {}) {
   // Start from a clean slate: when this suite itself runs inside the action
   // (or any workflow), the surrounding INPUT_* and GITHUB_* file variables
   // must not leak into the action under test.
@@ -95,7 +99,12 @@ function runAction(inputs, extraEnv = {}) {
     GITHUB_STEP_SUMMARY: files.summary,
   });
 
-  const result = spawnSync(process.execPath, [ENTRY], { cwd: tmp, env, encoding: 'utf8' });
+  const result = spawnSync(process.execPath, [...nodeArgs, ENTRY], {
+    cwd: tmp,
+    env,
+    encoding: 'utf8',
+    ...spawnOptions,
+  });
   return {
     status: result.status,
     log: `${result.stdout}\n${result.stderr}`,
@@ -202,6 +211,10 @@ describe('action entry point', () => {
 
     expect(r.status).toBe(1);
     expect(r.log).toContain('::error::Test command could not be started: ');
+    expect(r.log).toMatch(
+      /: the working directory ".*no-such-dir" does not exist or is not a directory/
+    );
+    expect(r.log).not.toContain('ENOENT');
     expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
     expect(r.outputs['exit-code']).toBe('-1');
   });
@@ -226,6 +239,89 @@ describe('action entry point', () => {
     expect(r.log).toContain('::error::Unsupported result-format "tap". Supported values: junit.');
     expect(fs.existsSync(marker)).toBe(false);
     expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+  });
+});
+
+describe('output of the command', () => {
+  test('stdout and stderr reach the log unchanged, between the start and end lines', () => {
+    const noisy = script(
+      'noisy.js',
+      // Bare \n line endings and an unterminated last line.
+      `process.stdout.write('out-line-1\\nout-line-2\\n');` +
+        `process.stderr.write('err-line-1\\nerr-tail');` +
+        `require('fs').writeFileSync('junit.xml', ${JSON.stringify(PASSING)});`
+    );
+    const r = runAction({ command: noisy });
+
+    expect(r.status).toBe(0);
+    expect(r.log).toContain('out-line-1\nout-line-2\n');
+    expect(r.log).toContain('err-line-1\nerr-tail');
+    const started = r.log.indexOf('Running: ');
+    const output = r.log.indexOf('out-line-1');
+    const ended = r.log.indexOf('Test command exited 0.');
+    expect(started).toBeGreaterThanOrEqual(0);
+    expect(output).toBeGreaterThan(started);
+    expect(ended).toBeGreaterThan(output);
+  });
+
+  test('the command reads end-of-file on stdin instead of waiting for input', () => {
+    const reader = script(
+      'reader.js',
+      `let seen = 0; process.stdin.on('data', (d) => { seen += d.length; });` +
+        `process.stdin.on('end', () => {` +
+        `require('fs').writeFileSync('stdin.txt', String(seen));` +
+        `require('fs').writeFileSync('junit.xml', ${JSON.stringify(PASSING)}); });`
+    );
+    const r = runAction(
+      { command: reader },
+      {},
+      { spawnOptions: { input: 'not for the command' } }
+    );
+
+    expect(r.status).toBe(0);
+    expect(fs.readFileSync(path.join(tmp, 'stdin.txt'), 'utf8')).toBe('0');
+  });
+
+  test('a large output with bare \\n line endings is not held in memory by the action', () => {
+    // ${MEGABYTES} MB of 100-byte lines. Collected in one string by the action, that
+    // output would add several times its size to the peak memory.
+    const MEGABYTES = 48;
+    const verbose = script(
+      'verbose.js',
+      `const chunk = ('x'.repeat(99) + '\\n').repeat(10486);` +
+        `let left = ${MEGABYTES};` +
+        `(function write() {` +
+        `  while (left-- > 0) { if (!process.stdout.write(chunk)) return process.stdout.once('drain', write); }` +
+        `  require('fs').writeFileSync('junit.xml', ${JSON.stringify(PASSING)});` +
+        `})();`
+    );
+    // Loaded into the action's process only: records its peak memory on exit.
+    const probe = path.join(tmp, 'probe.js');
+    const peakFile = path.join(tmp, 'peak-rss');
+    fs.writeFileSync(
+      probe,
+      `process.on('exit', () => require('fs').writeFileSync(${JSON.stringify(peakFile)}, ` +
+        `String(process.resourceUsage().maxRSS)));`
+    );
+    const logFile = path.join(tmp, 'action.log');
+    const log = fs.openSync(logFile, 'w');
+    let r;
+    try {
+      r = runAction(
+        { command: verbose },
+        {},
+        { nodeArgs: ['--require', probe], spawnOptions: { stdio: ['ignore', log, log] } }
+      );
+    } finally {
+      fs.closeSync(log);
+    }
+
+    expect(r.status).toBe(0);
+    expect(r.outputs['exit-code']).toBe('0');
+    expect(fs.statSync(logFile).size).toBeGreaterThan(MEGABYTES * 1024 * 1024);
+    const peakMegabytes = Number(fs.readFileSync(peakFile, 'utf8')) / 1024;
+    expect(peakMegabytes).toBeGreaterThan(0);
+    expect(peakMegabytes).toBeLessThan(256);
   });
 });
 
