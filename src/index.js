@@ -1,9 +1,6 @@
 
 'use strict';
 
-const core = require('@actions/core');
-const exec = require('@actions/exec');
-const github = require('@actions/github');
 const fs = require('fs');
 const path = require('path');
 
@@ -12,6 +9,19 @@ const { loadHistory, recordRun, saveHistory } = require('./history');
 const { loadQuarantine, isQuarantined, addToQuarantine, recordDetection, saveQuarantine } = require('./quarantine');
 const { detectFlaky } = require('./detect');
 const { buildReport } = require('./report');
+
+// The @actions/* toolkit packages are ESM-only, so they cannot be require()d
+// from this CommonJS module. They are loaded with import() instead; the
+// webpackMode hint makes ncc inline them so dist stays a single file.
+let core;
+let exec;
+let github;
+
+async function loadToolkit() {
+  core = await import(/* webpackMode: "eager" */ '@actions/core');
+  exec = await import(/* webpackMode: "eager" */ '@actions/exec');
+  github = await import(/* webpackMode: "eager" */ '@actions/github');
+}
 
 function parseBool(v, def) {
   if (v === undefined || v === '') return def;
@@ -154,4 +164,13 @@ function findJUnitFile(workdir) {
   return null;
 }
 
-run().catch((e) => core.setFailed(e.message));
+loadToolkit()
+  .then(run)
+  .catch((e) => {
+    if (core) {
+      core.setFailed(e.message);
+    } else {
+      console.error(e);
+      process.exitCode = 1;
+    }
+  });

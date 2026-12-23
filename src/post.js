@@ -2,9 +2,18 @@
 
 'use strict';
 
-const core = require('@actions/core');
-const github = require('@actions/github');
 const fs = require('fs');
+
+// The @actions/* toolkit packages are ESM-only, so they cannot be require()d
+// from this CommonJS module. They are loaded with import() instead; the
+// webpackMode hint makes ncc inline them so dist stays a single file.
+let core;
+let github;
+
+async function loadToolkit() {
+  core = await import(/* webpackMode: "eager" */ '@actions/core');
+  github = await import(/* webpackMode: "eager" */ '@actions/github');
+}
 
 /**
  * Post-action: post the report as a PR comment if github-token is provided.
@@ -57,5 +66,14 @@ async function post() {
   }
 }
 
-post().catch((e) => core.warning(`Post step error: ${e.message}`));
+loadToolkit()
+  .then(post)
+  .catch((e) => {
+    const message = `Post step error: ${e.message}`;
+    if (core) {
+      core.warning(message);
+    } else {
+      console.warn(message);
+    }
+  });
 
