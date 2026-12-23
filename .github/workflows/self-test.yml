@@ -1,0 +1,32 @@
+
+
+name: Self-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npm test
+
+      - name: Dogfood — run flaky-gate against its own tests
+        uses: ./
+        with:
+          command: npm test
+          result-file: 'junit.xml'
+          min-runs: '1'
+          quarantine-threshold: '1'
+          update-quarantine: 'false'
+

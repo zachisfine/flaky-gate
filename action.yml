@@ -1,0 +1,63 @@
+
+name: Flaky Gate
+description: Run a test suite, detect flaky tests, and fail only on deterministic failures.
+
+inputs:
+  command:
+    description: 'Test command to run'
+    required: true
+  workdir:
+    description: 'Working directory for the test command'
+    required: false
+    default: '.'
+  history-file:
+    description: 'Path to JSON file tracking test outcomes across commits'
+    required: false
+    default: '.flaky-gate-history.json'
+  quarantine-threshold:
+    description: 'Failures out of runs before a test is auto-quarantined as flaky'
+    required: false
+    default: '2'
+  min-runs:
+    description: 'Minimum recorded runs before quarantine logic applies'
+    required: false
+    default: '3'
+  quarantine-file:
+    description: 'Path to JSON list of quarantined (flaky) test IDs'
+    required: false
+    default: '.flaky-gate-quarantine.json'
+  update-quarantine:
+    description: 'Write detected flaky tests back to the quarantine file'
+    required: false
+    default: 'true'
+  fail-on-flaky:
+    description: 'Fail the step when a flaky test is detected (default false)'
+    required: false
+    default: 'false'
+  result-format:
+    description: 'Format the test command emits: junit or tap'
+    required: false
+    default: 'junit'
+  github-token:
+    description: 'Token for posting the PR report comment'
+    required: false
+    default: ''
+
+outputs:
+  exit-code:
+    description: 'Exit code of the wrapped test command'
+    value: ${{ steps.run-tests.outputs.exit_code }}
+  flaky-count:
+    description: 'Number of tests detected as flaky this run'
+    value: ${{ steps.detect.outputs.flaky_count }}
+  deterministic-failures:
+    description: 'Number of non-flaky test failures'
+    value: ${{ steps.detect.outputs.deterministic_failures }}
+  quarantined-count:
+    description: 'Total tests in the quarantine file after this run'
+    value: ${{ steps.detect.outputs.quarantined_count }}
+
+runs:
+  using: 'node20'
+  main: 'dist/index.js'
+  post: 'dist/post.js'
