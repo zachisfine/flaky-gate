@@ -340,7 +340,7 @@ jobs:
 
 ## Language support
 
-flaky-gate works with any framework that emits JUnit XML. Reports written by jest-junit, pytest, Maven Surefire, Gradle, gotestsum / go-junit-report, mocha-junit-reporter and PHPUnit (nested suites) are part of the test suite:
+flaky-gate works with any framework that emits JUnit XML. Reports in the shape written by jest-junit, pytest, Maven Surefire, Gradle, gotestsum, go-junit-report, mocha-junit-reporter and PHPUnit (nested suites) are part of the test suite:
 
 | Language              | Framework     | Command                                                |
 | --------------------- | ------------- | ------------------------------------------------------ |
@@ -374,7 +374,7 @@ A test is identified by `<context>::<name>`, where the name is the `name` attrib
 1. the `classname` attribute of the `<testcase>`;
 2. the `class` attribute of the `<testcase>`;
 3. its `suite` attribute;
-4. the names of the enclosing suites, outermost first, joined by `>` (so two tests with the same name in different suites stay apart);
+4. the names of the enclosing suites, outermost first, joined by `>` with a space on each side: a test `t` in suite `B` inside suite `A` is `A > B::t` (so two tests with the same name in different suites stay apart);
 5. the `file` attribute of the `<testcase>`;
 6. the `file` attribute of the nearest enclosing suite that has one.
 
@@ -431,7 +431,7 @@ Two things follow for the events in the first row:
 
 ### Failure messages
 
-The report shows one line per failure. It is the first line of the `message` attribute of the `<failure>` or `<error>` element; when that attribute is missing, empty or only repeats the outcome (`Failed`, `Error`), it is the first non-empty line of the element's text, passing over `go test` framing lines (`=== RUN`, `--- FAIL`) and a heading that only repeats the test's name. An element with neither shows its `type`. Only the first 2000 characters of the line are looked at. The parts that vary from run to run are replaced by placeholders, in the order of this table, and the result is cut to 200 characters (never inside a placeholder: one that does not fit is left out whole, a quoted one together with its quotes):
+The report shows one line per failure. It is the first line of the `message` attribute of the `<failure>` or `<error>` element; when that attribute is missing, empty or only repeats the outcome (`Failed`, `Error`), it is the first non-empty line of the element's text, passing over `go test` framing lines (`=== RUN`, `--- FAIL`) and a heading that only repeats the test's name: a line that is exactly the name, or `<class>::<name>` with a class written without white space, alone on the line or followed only by the test's data in parentheses up to the end of the line (`CartTest::testTotal with data set #1 (100, 90)`, as PHPUnit writes it). A line that says anything more is the message. An element with neither shows its `type`. Only the first 2000 characters of the line are looked at. The parts that vary from run to run are replaced by placeholders, in the order of this table, and the result is cut to 200 characters (never inside a placeholder: one that does not fit is left out whole, a quoted one together with its quotes):
 
 | Placeholder | Replaces                                                                                                                                    |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -31006,16 +31006,26 @@ function nonBlankLines(text) {
 }
 
 /**
- * True for a line that only names the test: its name, or `<class>::<name>`,
- * optionally followed by a description of its data set in parentheses.
+ * True for a line that only names the test: exactly its name, or
+ * `<class>::<name>` where the class is a single word (no white space; it may
+ * be namespaced), optionally followed by a description of the test's data set
+ * in parentheses that runs to the end of the line. A sentence that merely
+ * mentions the test (`Error in K::t`, `K::t (mock) was not called`) is not a
+ * heading.
  */
 function namesTest(line, testName) {
   if (!testName) return false;
   if (line === testName) return true;
-  const at = line.indexOf(`::${testName}`);
-  if (at === -1) return false;
-  const rest = line.slice(at + 2 + testName.length);
-  return rest === '' || rest.startsWith(' (');
+  const onlyData = (rest) => rest === '' || (rest.startsWith(' (') && rest.endsWith(')'));
+
+  // The class can itself contain "::<name>", so every occurrence is a candidate.
+  const qualified = `::${testName}`;
+  for (let at = line.indexOf(qualified); at > 0; at = line.indexOf(qualified, at + 1)) {
+    // White space before the name means the line is a sentence, here and further on.
+    if (/\s/.test(line.slice(0, at))) return false;
+    if (onlyData(line.slice(at + qualified.length))) return true;
+  }
+  return false;
 }
 
 /**
@@ -31023,7 +31033,8 @@ function namesTest(line, testName) {
  * empty or only repeats the outcome, otherwise the first line of the element
  * body that is neither test-runner framing nor the name of the test itself
  * (PHPUnit starts the body with `Class::test`, followed for a test with a data
- * provider by the data in parentheses, which the `name` attribute leaves out).
+ * provider by the data in parentheses, which the `name` attribute leaves out;
+ * see namesTest for exactly what counts as such a heading).
  *
  * @param {object} element   the <failure> / <error> element
  * @param {string} [testName]  name of the test the element belongs to

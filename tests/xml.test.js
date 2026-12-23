@@ -59,6 +59,41 @@ describe('parseXml', () => {
     expect(root.text).toBe('');
   });
 
+  test('a ">" inside a quoted literal of the doctype does not end it', () => {
+    expect(parseXml('<!DOCTYPE testsuite SYSTEM "a>b"><testsuite/>').name).toBe('testsuite');
+    expect(parseXml('<!DOCTYPE a PUBLIC \'-//x>//y\' "z>.dtd"><a><b/></a>').children).toHaveLength(
+      1
+    );
+    // Brackets inside a literal are not an internal subset either.
+    expect(parseXml('<!DOCTYPE a SYSTEM "x[y"><a/>').name).toBe('a');
+    const root = parseXml('<!DOCTYPE a [ <!ENTITY e "]>"> ]><a>text</a>');
+    expect(root.name).toBe('a');
+    expect(root.text).toBe('text');
+  });
+
+  test('a doctype whose quoted literal never ends is unterminated', () => {
+    expect(() => parseXml('<!DOCTYPE testsuite SYSTEM "a><testsuite/>')).toThrow(
+      new XmlError('Unterminated declaration (line 1, column 1)')
+    );
+    expect(() => parseXml("<?xml version='1.0'?>\n<!DOCTYPE a SYSTEM 'x><a/>")).toThrow(
+      new XmlError('Unterminated declaration (line 2, column 1)')
+    );
+  });
+
+  test('characters XML does not allow are replaced inside CDATA', () => {
+    const root = parseXml('<failure><![CDATA[a\u0000b\uFFFFc\u0008\uD800d &#0; \t\n]]></failure>');
+    expect(root.text).toBe('a\uFFFDb\uFFFDc\uFFFD\uFFFDd &#0; \t\n');
+    expect(root.text.isWellFormed()).toBe(true);
+    // A well-formed pair is one character and is kept.
+    expect(parseXml('<a><![CDATA[\u{1F600}]]></a>').text).toBe('\u{1F600}');
+  });
+
+  test('characters XML does not allow are replaced in text and attribute values', () => {
+    const root = parseXml('<a v="x\u0000y">p\u0001q\uFFFEr</a>');
+    expect(root.attrs.v).toBe('x\uFFFDy');
+    expect(root.text).toBe('p\uFFFDq\uFFFDr');
+  });
+
   test('CDATA is opaque text: no markup, no entity decoding', () => {
     const root = parseXml('<a>x<![CDATA[<b attr="1"> &amp; </a> ]] > ]]>y</a>');
     expect(root.children).toEqual([]);
@@ -226,6 +261,18 @@ describe('decodeXmlBytes', () => {
     expect(parseXml(decodeXmlBytes(latin1)).attrs.n).toBe('café');
     const single = Buffer.from("<?xml version='1.0' encoding='windows-1252'?><a n='é'/>", 'latin1');
     expect(parseXml(decodeXmlBytes(single)).attrs.n).toBe('é');
+  });
+
+  test('bytes that are not UTF-16 are not read as UTF-16 because the declaration says so', () => {
+    // What .NET writes when a document serialized through a string writer is saved as UTF-8.
+    for (const label of ['utf-16', 'UTF-16', 'utf-16le', 'UTF-16BE']) {
+      const bytes = Buffer.from(
+        `<?xml version="1.0" encoding="${label}"?><testsuite><testcase name="caf\u00e9"/></testsuite>`,
+        'utf8'
+      );
+      expect(detectEncoding(bytes)).toBe('utf-8');
+      expect(parseXml(decodeXmlBytes(bytes)).children[0].attrs.name).toBe('caf\u00e9');
+    }
   });
 
   test('an encoding the runtime does not know is an error, not a guess', () => {

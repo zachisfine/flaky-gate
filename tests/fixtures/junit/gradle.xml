@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.CartTest" tests="4" skipped="1" failures="1" errors="0" timestamp="2026-03-04T10:11:12" hostname="runner" time="0.021">
+  <properties/>
+  <testcase name="addsItem()" classname="com.example.CartTest" time="0.004"/>
+  <testcase name="totalsWithTax()" classname="com.example.CartTest" time="0.009">
+    <failure message="org.opentest4j.AssertionFailedError: expected: &lt;42&gt; but was: &lt;41&gt;" type="org.opentest4j.AssertionFailedError">org.opentest4j.AssertionFailedError: expected: &lt;42&gt; but was: &lt;41&gt;
+	at app//org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	at app//com.example.CartTest.totalsWithTax(CartTest.java:27)
+</failure>
+  </testcase>
+  <testcase name="shipsAbroad()" classname="com.example.CartTest" time="0.0">
+    <skipped/>
+  </testcase>
+  <testcase name="[1] code=SAVE10, expected=90" classname="com.example.CartTest" time="0.002"/>
+  <system-out><![CDATA[cart: <failure> is only a word here </testcase>
+]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="5" failures="2" skipped="1">
+	<testsuite name="example.com/shop/cart" tests="4" failures="2" errors="0" id="0" hostname="runner" skipped="1" time="0.008" timestamp="2026-03-04T10:11:12Z">
+		<properties>
+			<property name="go.version" value="go1.24.1 linux/amd64"></property>
+		</properties>
+		<testcase name="TestAdd" classname="example.com/shop/cart" time="0.000"></testcase>
+		<testcase name="TestTotal" classname="example.com/shop/cart" time="0.000">
+			<failure message="Failed"><![CDATA[=== NAME  TestTotal
+    cart_test.go:31: total = 41, want 42]]></failure>
+		</testcase>
+		<testcase name="TestTotal/with_tax" classname="example.com/shop/cart" time="0.000">
+			<failure message="Failed"><![CDATA[    cart_test.go:36: total = <41>, want <42>]]></failure>
+		</testcase>
+		<testcase name="TestRemote" classname="example.com/shop/cart" time="0.000">
+			<skipped message="Skipped"><![CDATA[    cart_test.go:40: no network]]></skipped>
+		</testcase>
+	</testsuite>
+	<testsuite name="example.com/shop/money" tests="1" failures="0" errors="0" id="1" hostname="runner" time="0.006" timestamp="2026-03-04T10:11:12Z">
+		<testcase name="TestAdd" classname="example.com/shop/money" time="0.000"></testcase>
+	</testsuite>
+</testsuites>

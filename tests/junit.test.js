@@ -118,6 +118,39 @@ describe('reporter fixtures', () => {
     expect(tests[1].failureType).toBe('failure');
   });
 
+  test('Gradle', () => {
+    const tests = fixture('gradle.xml');
+    expect(outcomes(tests)).toEqual([
+      ['com.example.CartTest::addsItem()', 'pass'],
+      ['com.example.CartTest::totalsWithTax()', 'fail'],
+      ['com.example.CartTest::shipsAbroad()', 'skipped'],
+      ['com.example.CartTest::[1] code=SAVE10, expected=90', 'pass'],
+    ]);
+    expect(tests[1]).toEqual({
+      id: 'com.example.CartTest::totalsWithTax()',
+      outcome: 'fail',
+      message: 'org.opentest<NUM>j.AssertionFailedError: expected: <<NUM>> but was: <<NUM>>',
+      failureType: 'org.opentest4j.AssertionFailedError',
+    });
+  });
+
+  test('go-junit-report', () => {
+    const tests = fixture('go-junit-report.xml');
+    expect(outcomes(tests)).toEqual([
+      ['example.com/shop/cart::TestAdd', 'pass'],
+      ['example.com/shop/cart::TestTotal', 'fail'],
+      ['example.com/shop/cart::TestTotal/with_tax', 'fail'],
+      ['example.com/shop/cart::TestRemote', 'skipped'],
+      ['example.com/shop/money::TestAdd', 'pass'],
+    ]);
+    // Not "Failed" (the attribute) and not "=== NAME TestTotal".
+    expect(tests[1]).toMatchObject({
+      message: 'cart_test.go:<NUM>: total = <NUM>, want <NUM>',
+      failureType: 'failure',
+    });
+    expect(tests[2].message).toBe('cart_test.go:<NUM>: total = <<NUM>>, want <<NUM>>');
+  });
+
   test('mocha-junit-reporter', () => {
     const tests = fixture('mocha-junit-reporter.xml');
     expect(outcomes(tests)).toEqual([
@@ -346,6 +379,15 @@ describe('failure message and type', () => {
     'FooTest::testA with data set #01 failed',
     'FooTest::testA with data set #0: expected 1',
     'see FooTest::testAB',
+    // Text before the class: a sentence that mentions the test.
+    'Error in FooTest::testA with data set #0',
+    'expected call to FooTest::testA with data set #0 (mock) but got none',
+    'see FooTest::testA with data set #0 (1, 2)',
+    // Text after the parentheses: they do not hold the data of the test.
+    'FooTest::testA with data set #0 (mock) was not called',
+    // The bare name is a heading only when it is the whole line.
+    'testA with data set #0 (1, 2)',
+    '::testA with data set #0',
   ])('a line that says more than the name of the test is the message: %s', (line) => {
     const record = only(
       suite(
@@ -354,6 +396,32 @@ describe('failure message and type', () => {
       )
     );
     expect(record.message).toBe(normalizeMessage(line));
+  });
+
+  test('a sentence that mentions the test is the message, also under a generic attribute', () => {
+    const called = only(
+      suite(
+        '<testcase name="u" classname="K">' +
+          '<failure>expected call to K::u (mock) but got none\nat line 3</failure></testcase>'
+      )
+    );
+    expect(called.message).toBe('expected call to K::u (mock) but got none');
+    const errorIn = only(
+      suite(
+        '<testcase name="t" classname="K">' +
+          '<failure message="Failed">Error in K::t\nreal reason here</failure></testcase>'
+      )
+    );
+    expect(errorIn.message).toBe('Error in K::t');
+  });
+
+  test('a class that itself contains "::<name>" is still recognized as a heading', () => {
+    const record = only(
+      suite(
+        '<testcase name="t" classname="A::t"><failure>A::t::t (1, 2)\nthe reason</failure></testcase>'
+      )
+    );
+    expect(record.message).toBe('the reason');
   });
 
   test('a body that is nothing but the heading still gives a message', () => {
@@ -404,6 +472,35 @@ describe('failure message and type', () => {
     expect(record.message).toBe('x_test.go:<NUM>: got <NUM>, want <NUM>');
     expect(record.message).not.toMatch(/=== RUN/);
   });
+
+  test.each([
+    '=== RUN   TestX',
+    '=== PAUSE TestX',
+    '=== CONT  TestX',
+    '=== NAME  TestX',
+    '--- FAIL: TestX (0.00s)',
+    '--- PASS: TestX/sub (0.00s)',
+    '--- SKIP: TestX/sub (0.00s)',
+    'FAIL',
+    'PASS',
+  ])('a "go test" framing line is passed over: %s', (framing) => {
+    const record = only(
+      suite(
+        `<testcase name="TestX"><failure>${framing}\n    x_test.go:9: boom</failure></testcase>`
+      )
+    );
+    expect(record.message).toBe('x_test.go:<NUM>: boom');
+  });
+
+  test.each(['=== RUNNING TestX', '--- FAILED: TestX', 'PASS: all good', 'FAILURE in setup'])(
+    'a line that only resembles "go test" framing is the message: %s',
+    (line) => {
+      const record = only(
+        suite(`<testcase name="TestX"><failure>${line}\n    x_test.go:9: boom</failure></testcase>`)
+      );
+      expect(record.message).toBe(normalizeMessage(line));
+    }
+  );
 
   test('a generic message is still used when the body has nothing better', () => {
     expect(only(suite('<testcase name="t"><failure message="Failed"/></testcase>')).message).toBe(
@@ -564,6 +661,44 @@ describe('failures a suite reports outside its test cases', () => {
     expect(outcomes(tests)).toEqual([['s::a', 'pass']]);
   });
 
+  test.each([
+    '1.0',
+    '1 failed',
+    '1e3',
+    '0x1',
+    '+1',
+    '-1',
+    'one',
+    '１',
+    '1234567890123456',
+    '0',
+    '000',
+    '',
+  ])('a counter of "%s" is not a whole number above zero and adds nothing', (value) => {
+    for (const attribute of ['failures', 'errors']) {
+      const { tests } = parseJunit(
+        `<testsuite name="s" ${attribute}="${value}"><testcase name="a"/></testsuite>`
+      );
+      expect(outcomes(tests)).toEqual([['s::a', 'pass']]);
+    }
+  });
+
+  test.each(['1', ' 2 ', '007', '123456789012345'])(
+    'a counter of "%s" is a whole number and is counted',
+    (value) => {
+      const { tests } = parseJunit(
+        `<testsuite name="s" failures="${value}"><testcase name="a"/></testsuite>`
+      );
+      expect(outcomes(tests)).toEqual([
+        ['s::a', 'pass'],
+        ['s::(suite failures)', 'error'],
+      ]);
+      expect(tests[1].message).toBe(
+        'the suite reports <NUM> failure(s) and <NUM> error(s), but none of its test cases failed'
+      );
+    }
+  );
+
   test('a run with such a record is never all green once merged', () => {
     const { tests } = parseJunit(
       suite('<error message="collection failed"/><testcase name="a"/>', ' name="s" errors="1"')
@@ -645,11 +780,50 @@ describe('test ids', () => {
         '<testcase name="t"/></testsuite><testcase name="t"/></testsuite></testsuites>'
     );
     expect(tests.map((t) => t.id)).toEqual(['outer > inner::t', 'outer::t']);
+    // The separator is " > ", with the spaces: this is the form the README gives.
+    expect(
+      parseJunit(
+        '<testsuite name="A"><testsuite name="B"><testcase name="t"/></testsuite></testsuite>'
+      ).tests[0].id
+    ).toBe('A > B::t');
   });
 
   test('a class name wins over the suite name', () => {
     const { tests } = parseJunit(suite('<testcase classname="pkg.Class" name="t"/>', ' name="S"'));
     expect(tests[0].id).toBe('pkg.Class::t');
+  });
+
+  test('each source of the context is used in turn, and the first one present wins', () => {
+    const ids = (testcase) =>
+      parseJunit(
+        `<testsuite name="s" file="s.js"><testcase name="t" ${testcase}/></testsuite>`
+      ).tests.map((t) => t.id);
+    expect(ids('classname="C" class="K" suite="Z" file="f.js"')).toEqual(['C::t']);
+    expect(ids('class="K" suite="Z" file="f.js"')).toEqual(['K::t']);
+    expect(ids('suite="Z" file="f.js"')).toEqual(['Z::t']);
+    expect(ids('file="f.js"')).toEqual(['s::t']);
+    // An empty or blank attribute is as good as none.
+    expect(ids('classname="" class=" " suite="Z"')).toEqual(['Z::t']);
+    expect(ids('classname=" " class="K"')).toEqual(['K::t']);
+  });
+
+  test('the class and suite attributes of a test case win over the suite names', () => {
+    const { tests } = parseJunit(
+      suite(
+        '<testcase name="a"/><testcase name="b" class="K"/><testcase name="c" suite="Z"/>',
+        ' name="s"'
+      )
+    );
+    expect(tests.map((t) => t.id)).toEqual(['s::a', 'K::b', 'Z::c']);
+  });
+
+  test('the file of an outer suite reaches test cases in unnamed inner suites', () => {
+    const { tests } = parseJunit(
+      '<testsuite file="a.js"><testsuite><testcase name="x"/></testsuite>' +
+        '<testsuite file="b.js"><testsuite><testcase name="y"/>' +
+        '<testcase name="z" file="c.js"/></testsuite></testsuite></testsuite>'
+    );
+    expect(tests.map((t) => t.id)).toEqual(['a.js::x', 'b.js::y', 'c.js::z']);
   });
 
   test('the file is used when there is neither a class nor a suite name', () => {

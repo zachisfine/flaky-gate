@@ -34,6 +34,13 @@ describe('normalizeMessage', () => {
       expect(normalizeMessage('2 mismatches in 4 sets')).toBe('<NUM> mismatches in <NUM> sets');
       expect(normalizeMessage('expected 1 to equal 2')).toBe('expected <NUM> to equal <NUM>');
     });
+
+    test('a number that ends a word or follows a "." does not start a quantity', () => {
+      expect(normalizeMessage('step2 seconds later')).toBe('step<NUM> seconds later');
+      expect(normalizeMessage('retry_3 ms apart')).toBe('retry_<NUM> ms apart');
+      expect(normalizeMessage('v1.2 s')).toBe('v<NUM> s');
+      expect(normalizeMessage('step 2 seconds later')).toBe('step <N> later');
+    });
   });
 
   describe('timestamps', () => {
@@ -60,6 +67,15 @@ describe('normalizeMessage', () => {
       ['1234567 is a number', '<NUM> is a number'],
     ])('%j -> %j', (input, expected) => {
       expect(normalizeMessage(input)).toBe(expected);
+    });
+
+    test('a run of hexadecimal digits is an id from 7 characters on, not before', () => {
+      expect(normalizeMessage('commit abc123 broke')).toBe('commit abc<NUM> broke');
+      expect(normalizeMessage('commit abc1234 broke')).toBe('commit <HEX> broke');
+      expect(normalizeMessage('part a1b2c3-d4 missing')).toBe(
+        'part a<NUM>b<NUM>c<NUM>-d<NUM> missing'
+      );
+      expect(normalizeMessage('part a1b2c3-d4e5f6a missing')).toBe('part <HEX> missing');
     });
 
     test('words made of the letters a-f are not taken for hex', () => {
@@ -91,6 +107,22 @@ describe('normalizeMessage', () => {
       expect(normalizeMessage("can't find user's file")).toBe("can't find user's file");
       expect(normalizeMessage("don't won't 'x'")).toBe("don't won't '<STR>'");
     });
+
+    test.each([
+      // An apostrophe after a letter does not open a quoted value ...
+      "it's the users' fault",
+      "the tests' output isn't the users' problem",
+      // ... and one before a letter does not close it.
+      "expected 'it's fine'",
+      "got 'a'b",
+    ])('an apostrophe inside or at the end of a word is not a quote: %j', (input) => {
+      expect(normalizeMessage(input)).toBe(input);
+    });
+
+    test('digits and underscores count as part of a word next to an apostrophe', () => {
+      expect(normalizeMessage("x_'a' and 'b'_y")).toBe("x_'a' and 'b'_y");
+      expect(normalizeMessage("('a') ['b'], 'c'.")).toBe("('<STR>') ['<STR>'], '<STR>'.");
+    });
   });
 
   describe('temporary paths', () => {
@@ -102,6 +134,11 @@ describe('normalizeMessage', () => {
       ['/home/runner/work/_temp/_runner_file_commands/x not found', '<TMP> not found'],
       ['D:\\a\\_temp\\x.log.', '<TMP>.'],
       ['(/tmp/x)', '(<TMP>)'],
+      ['No space left in /tmp.', 'No space left in <TMP>.'],
+      ['see /tmp: full', 'see <TMP>: full'],
+      ['is it in /var/tmp?! no', 'is it in <TMP>?! no'],
+      ['wrote /build/tmpdir/x.log', 'wrote <TMP>'],
+      ['wrote /build/TMPDIR/x.log and /var/folders/ab/c', 'wrote <TMP> and <TMP>'],
     ])('%j -> %j', (input, expected) => {
       expect(normalizeMessage(input)).toBe(expected);
     });
