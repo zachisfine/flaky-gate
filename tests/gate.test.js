@@ -856,19 +856,30 @@ describe('result file location that cannot be inspected', () => {
     });
   }
 
-  /** Make fs.statSync / fs.readdirSync fail with EACCES for everything inside `dir`. */
-  function denyAccessTo(dir) {
+  function enotdir(syscall, file) {
+    return Object.assign(new Error(`ENOTDIR: not a directory, ${syscall} '${file}'`), {
+      code: 'ENOTDIR',
+    });
+  }
+
+  /** Make fs.statSync / fs.readdirSync fail with `makeError` for everything inside `dir`. */
+  function failAccessTo(dir, makeError) {
     const inside = (file) => String(file) === dir || String(file).startsWith(dir + path.sep);
     const realStat = fs.statSync;
     const realReaddir = fs.readdirSync;
     jest.spyOn(fs, 'statSync').mockImplementation((file, ...rest) => {
-      if (inside(file)) throw eacces('stat', file);
+      if (inside(file)) throw makeError('stat', file);
       return realStat(file, ...rest);
     });
     jest.spyOn(fs, 'readdirSync').mockImplementation((file, ...rest) => {
-      if (inside(file)) throw eacces('scandir', file);
+      if (inside(file)) throw makeError('scandir', file);
       return realReaddir(file, ...rest);
     });
+  }
+
+  /** Make fs.statSync / fs.readdirSync fail with EACCES for everything inside `dir`. */
+  function denyAccessTo(dir) {
+    failAccessTo(dir, eacces);
   }
 
   test('an explicit result-file that cannot be stat-ed reports the error, not "does not exist"', async () => {
@@ -991,6 +1002,38 @@ describe('result file location that cannot be inspected', () => {
 
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.outputs['exit-code']).toBe(0);
+  });
+
+  // A path below a regular file is absent, not unreadable. POSIX reports that as
+  // ENOTDIR; Windows reports ENOENT, so the code is injected rather than staged.
+  test('an explicit result-file below a regular file (ENOTDIR) is reported as missing', async () => {
+    const result = path.join(tmp, 'build', 'junit.xml');
+    const t = setup({ inputs: { 'result-file': result }, command: () => 5 });
+    failAccessTo(result, enotdir);
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(`Result file "${result}" does not exist`);
+    expect(t.core.calls.failed[0]).not.toMatch(/^Could not read result/);
+    expect(t.core.calls.failed[0]).not.toContain('ENOTDIR');
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(5);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+
+  test('an auto-detect location below a regular file (ENOTDIR) is reported as not found', async () => {
+    const t = setup({ inputs: { 'result-file': '' }, command: () => 0 });
+    failAccessTo(path.join(tmp, 'test-results', 'junit.xml'), enotdir);
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^No JUnit XML result file found in /);
+    expect(t.core.calls.failed[0]).not.toContain('ENOTDIR');
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(0);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
   });
 });
 
@@ -1336,6 +1379,29 @@ describe('errors after the results are parsed', () => {
     expect(t.core.calls.failed[0]).toMatch(/^Could not write quarantine file /);
     expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'flaky-count': 1 });
     expectAllOutputsSet(t.core);
+    expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
+  });
+
+  test('update-quarantine: false leaves the quarantine alone, even when its file is not writable', async () => {
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = flakyRun({
+      inputs: {
+        'update-quarantine': 'false',
+        'quarantine-file': path.join(blocker, 'quarantine.json'),
+      },
+    });
+    fs.writeFileSync(t.paths.history, JSON.stringify(flakyHistory));
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs).toMatchObject({
+      'exit-code': 1,
+      'flaky-count': 1,
+      'quarantined-count': 0,
+    });
+    expect(fs.readFileSync(blocker, 'utf8')).toBe('not a directory');
     expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
   });
 
