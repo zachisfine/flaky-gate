@@ -29,4 +29,6 @@ jobs:
           min-runs: '1'
           quarantine-threshold: '1'
           update-quarantine: 'false'
+        env:
+          JEST_JUNIT_OUTPUT_FILE: junit.xml
 
