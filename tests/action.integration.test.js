@@ -283,12 +283,32 @@ describe('action entry point', () => {
     expect(r.log).not.toMatch(/exited -1/);
   });
 
-  posixTest('a command killed after writing failing results says so in the pass message', () => {
+  posixTest('a command killed after writing failing results fails on the blocking test', () => {
     const r = runAction({ command: `${testCommand('write.js', FAILING, 0)} && kill -9 $$` });
 
+    expect(r.status).toBe(1);
     expect(r.outputs['exit-code']).toBe('-1');
+    expect(r.outputs['deterministic-failures']).toBe('1');
     expect(r.log).toContain(
-      'Test command was terminated by a signal without an exit code with 1 failing test(s): '
+      '::error::Gate failed: 1 test failed in this run with no evidence of flakiness: s::bad.'
+    );
+    expect(r.log).not.toMatch(/exited -1/);
+  });
+
+  posixTest('a command killed after writing excused failures says so in the pass message', () => {
+    fs.mkdirSync(path.join(tmp, 'state'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'state', 'quarantine.json'),
+      JSON.stringify({ version: 1, quarantined: { 's::bad': {} } })
+    );
+    const r = runAction({ command: `${testCommand('write.js', FAILING, 0)} && kill -9 $$` });
+
+    expect(r.status).toBe(0);
+    expect(r.outputs['exit-code']).toBe('-1');
+    expect(r.outputs['flaky-count']).toBe('1');
+    expect(r.log).toContain(
+      'Test command was terminated by a signal without an exit code; 1 test failed in this run ' +
+        'and none blocks the gate (0 flaky by history, 1 quarantined). Gate passes.'
     );
     expect(r.log).not.toMatch(/exited -1/);
   });
