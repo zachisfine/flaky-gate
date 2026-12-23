@@ -67,4 +67,4 @@ function countOutcomes(outcomes) {
   return counts;
 }
 
-module.exports = { mergeOutcomes, countOutcomes, isFailing };
+module.exports = { mergeOutcomes, countOutcomes };

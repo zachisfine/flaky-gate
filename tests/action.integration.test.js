@@ -172,7 +172,10 @@ describe('action entry point', () => {
   });
 
   test('state kept between runs: a re-run of one commit with a different outcome is flaky', () => {
-    const sha = { GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567' };
+    const sha = {
+      GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567',
+      GITHUB_EVENT_NAME: 'push',
+    };
     const nextRun = (name, xml, code, env) => {
       fs.rmSync(path.join(tmp, 'junit.xml'), { force: true });
       return runAction({ command: testCommand(name, xml, code) }, env);
@@ -192,7 +195,10 @@ describe('action entry point', () => {
     expect(Object.keys(quarantine.quarantined)).toEqual(['s::bad']);
 
     // On a later commit the quarantined test may fail without blocking...
-    const later = { GITHUB_SHA: 'fedcba9876543210fedcba9876543210fedcba98' };
+    const later = {
+      GITHUB_SHA: 'fedcba9876543210fedcba9876543210fedcba98',
+      GITHUB_EVENT_NAME: 'push',
+    };
     const quarantined = nextRun('run3.js', FAILING, 1, later);
     expect(quarantined.status).toBe(0);
     expect(quarantined.outputs).toMatchObject({ 'flaky-count': '1', 'quarantined-count': '1' });
@@ -216,6 +222,35 @@ describe('action entry point', () => {
       'fail',
       'fail',
       'fail',
+    ]);
+  });
+
+  test('a run whose SHA is not the tested commit gives no same-commit evidence', () => {
+    // pull_request_target runs carry the base branch SHA for every pull request.
+    const env = {
+      GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567',
+      GITHUB_EVENT_NAME: 'pull_request_target',
+    };
+    const first = runAction(
+      { command: testCommand('run1.js', PASSING.replace('"ok"', '"bad"'), 0) },
+      env
+    );
+    expect(first.status).toBe(0);
+    fs.rmSync(path.join(tmp, 'junit.xml'), { force: true });
+    const second = runAction({ command: testCommand('run2.js', FAILING, 1) }, env);
+
+    expect(second.status).toBe(1);
+    expect(second.outputs).toMatchObject({
+      'deterministic-failures': '1',
+      'flaky-count': '0',
+      'quarantined-count': '0',
+    });
+    expect(second.log).toContain('This run was triggered by "pull_request_target"');
+    expect(fs.existsSync(second.files.quarantine)).toBe(false);
+    const history = JSON.parse(fs.readFileSync(second.files.history, 'utf8'));
+    expect(history.tests['s::bad'].outcomes).toEqual([
+      { sha: null, outcome: 'pass' },
+      { sha: null, outcome: 'fail' },
     ]);
   });
 

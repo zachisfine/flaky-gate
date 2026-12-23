@@ -49,10 +49,12 @@ function isPlainObject(value) {
  * Load the quarantine file.
  *
  * Never throws: a file that is missing, unreadable or malformed yields an
- * empty quarantine, which is the strict choice (no test is exempt).
+ * empty quarantine, which is the strict choice (no test is exempt). Malformed
+ * includes a JSON object without a "quarantined" object.
  *
  * @returns {{ quarantine: object, notice: string|null }} `notice` explains why
- *   an existing file was not used, or is null.
+ *   an existing file was not used, or is null. A caller that gets a notice must
+ *   not save over the file: it may hold entries this function could not read.
  */
 function loadQuarantine(quarantinePath) {
   const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice });
@@ -77,10 +79,9 @@ function loadQuarantine(quarantinePath) {
       `Quarantine file "${quarantinePath}" is not valid JSON; no test is treated as quarantined.`
     );
   }
-  if (
-    !isPlainObject(data) ||
-    (data.quarantined !== undefined && !isPlainObject(data.quarantined))
-  ) {
+  // A file without the key is as unusable as one with the wrong shape: it is
+  // what a misspelt key or ids written at the top level look like.
+  if (!isPlainObject(data) || !isPlainObject(data.quarantined)) {
     return fresh(
       `Quarantine file "${quarantinePath}" does not have a "quarantined" object keyed by test id; ` +
         'no test is treated as quarantined.'
@@ -88,7 +89,7 @@ function loadQuarantine(quarantinePath) {
   }
 
   const quarantine = emptyQuarantine();
-  for (const [id, entry] of Object.entries(data.quarantined || {})) {
+  for (const [id, entry] of Object.entries(data.quarantined)) {
     quarantine.quarantined[id] = isPlainObject(entry) ? { ...entry } : {};
   }
   return { quarantine, notice: null };

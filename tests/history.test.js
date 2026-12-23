@@ -150,6 +150,19 @@ describe('loadHistory', () => {
     });
   });
 
+  test.each([
+    ['no "tests"', { version: 2, runs: 3 }],
+    ['an array as "tests"', { version: 2, runs: 3, tests: [] }],
+    ['a string as "tests"', { version: 2, runs: 3, tests: 'a::b' }],
+    ['null as "tests"', { version: 2, runs: 3, tests: null }],
+  ])('a current-version file with %s has no tests and keeps its run count', (_name, stored) => {
+    expect(loadHistory(write(stored))).toEqual({
+      history: { version: 2, runs: 3, tests: {} },
+      found: true,
+      notice: null,
+    });
+  });
+
   test('trims an oversized stored window to the most recent outcomes', () => {
     const outcomes = Array.from({ length: WINDOW_SIZE + 5 }, (_, i) => ({
       sha: `s${i}`,

@@ -35,6 +35,9 @@ const { buildReport } = require('./report');
 /** Parsers by `result-format` value. Only formats listed here are accepted. */
 const RESULT_PARSERS = { junit: parseJunit };
 
+/** Most pass/fail flips a full history window can hold. */
+const MAX_FLIPS = WINDOW_SIZE - 1;
+
 /** Value of the `exit-code` output when the command produced no exit code. */
 const NO_EXIT_CODE = -1;
 
@@ -55,6 +58,27 @@ const AUTO_DETECT_PATTERNS = [
 const MTIME_TOLERANCE_MS = 2000;
 
 const INPUT_TOKEN_ENV = 'INPUT_GITHUB-TOKEN';
+
+/**
+ * Events for which the commit SHA of the run (GITHUB_SHA) names the code the
+ * job checks out and tests, so that two runs with the same SHA are two runs of
+ * the same code.
+ *
+ * For the other events the SHA is the head of the default or base branch
+ * whatever is under test: `pull_request_target`, `workflow_run`,
+ * `issue_comment` and the like run with one SHA for every pull request they
+ * serve while the job usually checks out the pull request's code. A pass in one
+ * pull request and a failure in another would then look like a pass and a
+ * failure "on the same commit", and a real regression would be excused as
+ * flaky. Outcomes of those events are recorded without a commit.
+ */
+const EVENTS_WITH_TESTED_SHA = new Set([
+  'push',
+  'pull_request',
+  'merge_group',
+  'workflow_dispatch',
+  'schedule',
+]);
 
 /** A failure with a message written for the user; reported without a prefix. */
 class GateError extends Error {
@@ -96,6 +120,16 @@ function readCount(core, name, fallback) {
     throw new GateError(`Input "${name}" must be a whole number of at least 1, got "${raw}".`);
   }
   return value;
+}
+
+/**
+ * The commit to record this run's outcomes under: the SHA of the run when the
+ * event guarantees that it names the tested code, otherwise null (the outcomes
+ * then never count as same-commit evidence; see ./detect).
+ */
+function testedCommit(context) {
+  const sha = context.sha || null;
+  return sha && EVENTS_WITH_TESTED_SHA.has(context.eventName) ? sha : null;
 }
 
 function readInputs(core) {
@@ -565,7 +599,15 @@ async function gate(deps, outputs) {
   // Loaded before anything can fail below, so that quarantined-count reports
   // the existing quarantine on every early failure.
   const loadedQuarantine = loadQuarantine(inputs.quarantinePath);
-  if (loadedQuarantine.notice) core.warning(loadedQuarantine.notice);
+  // A file that could not be used may hold entries written by hand: it is
+  // never replaced by what this run would write.
+  const quarantineUnusable = Boolean(loadedQuarantine.notice);
+  if (quarantineUnusable) {
+    core.warning(
+      `${loadedQuarantine.notice} The file is left as it is: this run writes nothing to it. ` +
+        'Correct or delete it.'
+    );
+  }
   outputs.quarantinedCount = quarantinedCount(loadedQuarantine.quarantine);
 
   const minRuns = readCount(core, 'min-runs', 3);
@@ -575,6 +617,12 @@ async function gate(deps, outputs) {
       `min-runs is ${minRuns}, but only the last ${WINDOW_SIZE} runs of a test are kept: no test can ` +
         'be classed as flaky by its pass/fail flips. Use a value of at most ' +
         `${WINDOW_SIZE}.`
+    );
+  }
+  if (quarantineThreshold > MAX_FLIPS) {
+    core.warning(
+      `quarantine-threshold is ${quarantineThreshold}, but only the last ${WINDOW_SIZE} runs of a test are kept, which hold at most ${MAX_FLIPS} pass/fail flips: no test can be classed as flaky by its ` +
+        `pass/fail flips. Use a value of at most ${MAX_FLIPS}.`
     );
   }
 
@@ -630,7 +678,15 @@ async function gate(deps, outputs) {
         'when the history file is kept between runs.'
     );
   }
-  const history = recordRun(loadedHistory.history, github.context.sha || null, outcomes);
+  const commit = testedCommit(github.context);
+  if (!commit && github.context.sha) {
+    core.info(
+      `This run was triggered by "${github.context.eventName}", for which the commit SHA of the run ` +
+        'does not identify the code under test: its outcomes are recorded without a commit and ' +
+        'do not count as same-commit evidence of flakiness.'
+    );
+  }
+  const history = recordRun(loadedHistory.history, commit, outcomes);
 
   const classification = classifyRun({
     outcomes,
@@ -651,15 +707,16 @@ async function gate(deps, outputs) {
   });
 
   // --- 5. Persist state; a failed write fails the step but not the other write ---
-  const update = inputs.updateQuarantine
-    ? planQuarantineUpdate({
-        quarantine: loadedQuarantine.quarantine,
-        outcomes,
-        history,
-        flaky: classification.flaky,
-        now: new Date(startedAt),
-      })
-    : null;
+  const update =
+    inputs.updateQuarantine && !quarantineUnusable
+      ? planQuarantineUpdate({
+          quarantine: loadedQuarantine.quarantine,
+          outcomes,
+          history,
+          flaky: classification.flaky,
+          now: new Date(startedAt),
+        })
+      : null;
   const persisted = persistQuarantine(inputs, loadedQuarantine.quarantine, update);
   if (persisted.error) {
     reasons.push(
@@ -684,6 +741,7 @@ async function gate(deps, outputs) {
       quarantineChanges: persisted.changes,
       quarantinedTotal: outputs.quarantinedCount,
       updateQuarantine: inputs.updateQuarantine,
+      quarantineUnusable,
     })
   );
 
@@ -699,7 +757,7 @@ async function gate(deps, outputs) {
  *
  * @param {object} deps
  * @param {object} deps.core     @actions/core (getInput, setOutput, setFailed, ...)
- * @param {object} deps.github   @actions/github (context.sha)
+ * @param {object} deps.github   @actions/github (context.sha, context.eventName)
  * @param {object} [deps.env]      environment of the action; defaults to process.env
  * @param {string} [deps.platform] defaults to process.platform
  * @param {Function} [deps.now]    clock in epoch milliseconds; defaults to Date.now

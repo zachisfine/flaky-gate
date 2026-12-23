@@ -14,19 +14,19 @@ inputs:
     required: false
     default: ''
   history-file:
-    description: 'Path to the JSON file holding the last 20 outcomes of each test, with their commit SHAs. It must be kept between runs (see the README, for example with actions/cache) for flaky tests to be recognised; without it every failing test that is not quarantined fails the step.'
+    description: 'Path to the JSON file holding the last 20 outcomes of each test, with the commit SHA of the run where it identifies the tested code (push, pull_request, merge_group, workflow_dispatch and schedule events). It must be kept between runs (see the README, for example with actions/cache) for flaky tests to be recognised; without it every failing test that is not quarantined fails the step.'
     required: false
     default: '.flaky-gate-history.json'
   quarantine-threshold:
-    description: 'Number of changes between pass and fail within the recorded outcomes of a test that class it as flaky. Whole number of at least 1; with 1 every plain regression counts as flaky. Mixed outcomes on the same commit always count as flaky.'
+    description: 'Number of changes between pass and fail within the recorded outcomes of a test that class it as flaky. Whole number of at least 1; with 1 every plain regression counts as flaky. The 20 recorded outcomes hold at most 19 changes, so a value above 19 switches this rule off (a warning says so). Mixed outcomes on the same commit always count as flaky.'
     required: false
     default: '2'
   min-runs:
-    description: 'Number of recorded runs of a test (this run included) needed before its pass/fail changes can class it as flaky. Whole number from 1 to 20.'
+    description: 'Number of recorded runs of a test (this run included) needed before its pass/fail changes can class it as flaky. Whole number of at least 1. Only the last 20 runs are recorded, so a value above 20 switches this rule off (a warning says so).'
     required: false
     default: '3'
   quarantine-file:
-    description: 'Path to the JSON file of quarantined test ids. A quarantined test that fails does not fail the step unless fail-on-flaky is set.'
+    description: 'Path to the JSON file of quarantined test ids. A quarantined test that fails does not fail the step unless fail-on-flaky is set. A file that exists but cannot be used (not valid JSON, or without a "quarantined" object) quarantines nothing and is never overwritten.'
     required: false
     default: '.flaky-gate-quarantine.json'
   update-quarantine:

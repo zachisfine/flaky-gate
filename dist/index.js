@@ -29559,6 +29559,9 @@ const { buildReport } = __nccwpck_require__(8959);
 /** Parsers by `result-format` value. Only formats listed here are accepted. */
 const RESULT_PARSERS = { junit: parseJunit };
 
+/** Most pass/fail flips a full history window can hold. */
+const MAX_FLIPS = WINDOW_SIZE - 1;
+
 /** Value of the `exit-code` output when the command produced no exit code. */
 const NO_EXIT_CODE = -1;
 
@@ -29579,6 +29582,27 @@ const AUTO_DETECT_PATTERNS = [
 const MTIME_TOLERANCE_MS = 2000;
 
 const INPUT_TOKEN_ENV = 'INPUT_GITHUB-TOKEN';
+
+/**
+ * Events for which the commit SHA of the run (GITHUB_SHA) names the code the
+ * job checks out and tests, so that two runs with the same SHA are two runs of
+ * the same code.
+ *
+ * For the other events the SHA is the head of the default or base branch
+ * whatever is under test: `pull_request_target`, `workflow_run`,
+ * `issue_comment` and the like run with one SHA for every pull request they
+ * serve while the job usually checks out the pull request's code. A pass in one
+ * pull request and a failure in another would then look like a pass and a
+ * failure "on the same commit", and a real regression would be excused as
+ * flaky. Outcomes of those events are recorded without a commit.
+ */
+const EVENTS_WITH_TESTED_SHA = new Set([
+  'push',
+  'pull_request',
+  'merge_group',
+  'workflow_dispatch',
+  'schedule',
+]);
 
 /** A failure with a message written for the user; reported without a prefix. */
 class GateError extends Error {
@@ -29620,6 +29644,16 @@ function readCount(core, name, fallback) {
     throw new GateError(`Input "${name}" must be a whole number of at least 1, got "${raw}".`);
   }
   return value;
+}
+
+/**
+ * The commit to record this run's outcomes under: the SHA of the run when the
+ * event guarantees that it names the tested code, otherwise null (the outcomes
+ * then never count as same-commit evidence; see ./detect).
+ */
+function testedCommit(context) {
+  const sha = context.sha || null;
+  return sha && EVENTS_WITH_TESTED_SHA.has(context.eventName) ? sha : null;
 }
 
 function readInputs(core) {
@@ -30089,7 +30123,15 @@ async function gate(deps, outputs) {
   // Loaded before anything can fail below, so that quarantined-count reports
   // the existing quarantine on every early failure.
   const loadedQuarantine = loadQuarantine(inputs.quarantinePath);
-  if (loadedQuarantine.notice) core.warning(loadedQuarantine.notice);
+  // A file that could not be used may hold entries written by hand: it is
+  // never replaced by what this run would write.
+  const quarantineUnusable = Boolean(loadedQuarantine.notice);
+  if (quarantineUnusable) {
+    core.warning(
+      `${loadedQuarantine.notice} The file is left as it is: this run writes nothing to it. ` +
+        'Correct or delete it.'
+    );
+  }
   outputs.quarantinedCount = quarantinedCount(loadedQuarantine.quarantine);
 
   const minRuns = readCount(core, 'min-runs', 3);
@@ -30099,6 +30141,12 @@ async function gate(deps, outputs) {
       `min-runs is ${minRuns}, but only the last ${WINDOW_SIZE} runs of a test are kept: no test can ` +
         'be classed as flaky by its pass/fail flips. Use a value of at most ' +
         `${WINDOW_SIZE}.`
+    );
+  }
+  if (quarantineThreshold > MAX_FLIPS) {
+    core.warning(
+      `quarantine-threshold is ${quarantineThreshold}, but only the last ${WINDOW_SIZE} runs of a test are kept, which hold at most ${MAX_FLIPS} pass/fail flips: no test can be classed as flaky by its ` +
+        `pass/fail flips. Use a value of at most ${MAX_FLIPS}.`
     );
   }
 
@@ -30154,7 +30202,15 @@ async function gate(deps, outputs) {
         'when the history file is kept between runs.'
     );
   }
-  const history = recordRun(loadedHistory.history, github.context.sha || null, outcomes);
+  const commit = testedCommit(github.context);
+  if (!commit && github.context.sha) {
+    core.info(
+      `This run was triggered by "${github.context.eventName}", for which the commit SHA of the run ` +
+        'does not identify the code under test: its outcomes are recorded without a commit and ' +
+        'do not count as same-commit evidence of flakiness.'
+    );
+  }
+  const history = recordRun(loadedHistory.history, commit, outcomes);
 
   const classification = classifyRun({
     outcomes,
@@ -30175,15 +30231,16 @@ async function gate(deps, outputs) {
   });
 
   // --- 5. Persist state; a failed write fails the step but not the other write ---
-  const update = inputs.updateQuarantine
-    ? planQuarantineUpdate({
-        quarantine: loadedQuarantine.quarantine,
-        outcomes,
-        history,
-        flaky: classification.flaky,
-        now: new Date(startedAt),
-      })
-    : null;
+  const update =
+    inputs.updateQuarantine && !quarantineUnusable
+      ? planQuarantineUpdate({
+          quarantine: loadedQuarantine.quarantine,
+          outcomes,
+          history,
+          flaky: classification.flaky,
+          now: new Date(startedAt),
+        })
+      : null;
   const persisted = persistQuarantine(inputs, loadedQuarantine.quarantine, update);
   if (persisted.error) {
     reasons.push(
@@ -30208,6 +30265,7 @@ async function gate(deps, outputs) {
       quarantineChanges: persisted.changes,
       quarantinedTotal: outputs.quarantinedCount,
       updateQuarantine: inputs.updateQuarantine,
+      quarantineUnusable,
     })
   );
 
@@ -30223,7 +30281,7 @@ async function gate(deps, outputs) {
  *
  * @param {object} deps
  * @param {object} deps.core     @actions/core (getInput, setOutput, setFailed, ...)
- * @param {object} deps.github   @actions/github (context.sha)
+ * @param {object} deps.github   @actions/github (context.sha, context.eventName)
  * @param {object} [deps.env]      environment of the action; defaults to process.env
  * @param {string} [deps.platform] defaults to process.platform
  * @param {Function} [deps.now]    clock in epoch milliseconds; defaults to Date.now
@@ -30650,10 +30708,12 @@ function isPlainObject(value) {
  * Load the quarantine file.
  *
  * Never throws: a file that is missing, unreadable or malformed yields an
- * empty quarantine, which is the strict choice (no test is exempt).
+ * empty quarantine, which is the strict choice (no test is exempt). Malformed
+ * includes a JSON object without a "quarantined" object.
  *
  * @returns {{ quarantine: object, notice: string|null }} `notice` explains why
- *   an existing file was not used, or is null.
+ *   an existing file was not used, or is null. A caller that gets a notice must
+ *   not save over the file: it may hold entries this function could not read.
  */
 function loadQuarantine(quarantinePath) {
   const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice });
@@ -30678,10 +30738,9 @@ function loadQuarantine(quarantinePath) {
       `Quarantine file "${quarantinePath}" is not valid JSON; no test is treated as quarantined.`
     );
   }
-  if (
-    !isPlainObject(data) ||
-    (data.quarantined !== undefined && !isPlainObject(data.quarantined))
-  ) {
+  // A file without the key is as unusable as one with the wrong shape: it is
+  // what a misspelt key or ids written at the top level look like.
+  if (!isPlainObject(data) || !isPlainObject(data.quarantined)) {
     return fresh(
       `Quarantine file "${quarantinePath}" does not have a "quarantined" object keyed by test id; ` +
         'no test is treated as quarantined.'
@@ -30689,7 +30748,7 @@ function loadQuarantine(quarantinePath) {
   }
 
   const quarantine = emptyQuarantine();
-  for (const [id, entry] of Object.entries(data.quarantined || {})) {
+  for (const [id, entry] of Object.entries(data.quarantined)) {
     quarantine.quarantined[id] = isPlainObject(entry) ? { ...entry } : {};
   }
   return { quarantine, notice: null };
@@ -30815,7 +30874,7 @@ const { describeEvidence } = __nccwpck_require__(6974);
 
 const MAX_LISTED = 25;
 
-/** A test id or message as inline code that cannot break a list or a table. */
+/** A test id as inline code that cannot break a list or a table. */
 function code(text) {
   const clean = String(text)
     .replace(/[\r\n]+/g, ' ')
@@ -30846,6 +30905,8 @@ function withMessage({ testId, message }) {
  *   changes written to the quarantine file in this run (empty lists when none)
  * @param {number} args.quarantinedTotal  entries in the quarantine file after this run
  * @param {boolean} args.updateQuarantine value of the update-quarantine input
+ * @param {boolean} [args.quarantineUnusable] the quarantine file exists but could
+ *   not be used, so this run left it as it is
  */
 function buildReport({
   counts,
@@ -30853,6 +30914,7 @@ function buildReport({
   quarantineChanges,
   quarantinedTotal,
   updateQuarantine,
+  quarantineUnusable = false,
 }) {
   const { blocking, flaky, quarantined } = classification;
   const { added, released, expired } = quarantineChanges;
@@ -30893,9 +30955,11 @@ function buildReport({
     for (const f of flaky.slice(0, MAX_LISTED)) {
       const state = addedIds.has(f.testId)
         ? 'added in this run'
-        : updateQuarantine
-          ? 'not added (the quarantine file was not written)'
-          : 'not added (`update-quarantine` is off)';
+        : !updateQuarantine
+          ? 'not added (`update-quarantine` is off)'
+          : quarantineUnusable
+            ? 'not added (the quarantine file could not be used and was left as it is)'
+            : 'not added (the quarantine file was not written)';
       lines.push(`| ${code(f.testId)} | ${describeEvidence(f.evidence)} | ${state} |`);
     }
     if (flaky.length > MAX_LISTED) lines.push(`| ...and ${flaky.length - MAX_LISTED} more | | |`);
@@ -31006,7 +31070,7 @@ function countOutcomes(outcomes) {
   return counts;
 }
 
-module.exports = { mergeOutcomes, countOutcomes, isFailing };
+module.exports = { mergeOutcomes, countOutcomes };
 
 
 /***/ },

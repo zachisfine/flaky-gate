@@ -72,13 +72,15 @@ describe('buildReport', () => {
   });
 
   test.each([
-    // update-quarantine, ids written, expected state and "added" counter
-    [true, ['a::flaky'], 'added in this run', 1],
-    [false, [], 'not added (`update-quarantine` is off)', 0],
-    [true, [], 'not added (the quarantine file was not written)', 0],
+    // update-quarantine, file unusable, ids written, expected state and "added" counter
+    [true, false, ['a::flaky'], 'added in this run', 1],
+    [false, false, [], 'not added (`update-quarantine` is off)', 0],
+    [false, true, [], 'not added (`update-quarantine` is off)', 0],
+    [true, false, [], 'not added (the quarantine file was not written)', 0],
+    [true, true, [], 'not added (the quarantine file could not be used and was left as it is)', 0],
   ])(
-    'a flaky test is reported as quarantined only when it was written (update=%s, written=%j)',
-    (updateQuarantine, added, state, addedCount) => {
+    'a flaky test is reported as quarantined only when it was written (update=%s, unusable=%s, written=%j)',
+    (updateQuarantine, quarantineUnusable, added, state, addedCount) => {
       const markdown = report({
         counts: { total: 1, passed: 0, failed: 1, skipped: 0 },
         classification: {
@@ -88,6 +90,7 @@ describe('buildReport', () => {
         quarantineChanges: { ...NONE, added },
         quarantinedTotal: added.length,
         updateQuarantine,
+        quarantineUnusable,
       });
       expect(markdown).toContain(`| ${state} |`);
       expect(metric(markdown, 'Added to quarantine in this run')).toBe(addedCount);
@@ -118,5 +121,37 @@ describe('buildReport', () => {
     expect(markdown).not.toContain('- `a::t25`');
     expect(markdown).toContain('- ...and 5 more');
     expect(metric(markdown, 'Failed, blocking')).toBe(30);
+  });
+
+  test('a long flaky table is cut off with a count of the rest', () => {
+    const flaky = Array.from({ length: 28 }, (_, i) => ({
+      testId: `a::f${i}`,
+      message: '',
+      evidence: FLIPS,
+    }));
+    const markdown = report({
+      counts: { total: 28, passed: 0, failed: 28, skipped: 0 },
+      classification: { ...EMPTY, flaky },
+      quarantineChanges: { ...NONE, added: flaky.map((f) => f.testId) },
+      quarantinedTotal: 28,
+    });
+    const rows = markdown.split('\n').filter((line) => line.startsWith('| `a::f'));
+    expect(rows).toHaveLength(25);
+    expect(markdown).toContain('| `a::f24` |');
+    expect(markdown).not.toContain('`a::f25`');
+    expect(markdown).toContain('\n| ...and 3 more | | |\n');
+    expect(metric(markdown, 'Failed, flaky or quarantined (`flaky-count`)')).toBe(28);
+    expect(metric(markdown, 'Added to quarantine in this run')).toBe(28);
+  });
+
+  test('a flaky table of exactly the limit has no cut-off row', () => {
+    const flaky = Array.from({ length: 25 }, (_, i) => ({
+      testId: `a::f${i}`,
+      message: '',
+      evidence: FLIPS,
+    }));
+    const markdown = report({ classification: { ...EMPTY, flaky } });
+    expect(markdown).toContain('| `a::f24` |');
+    expect(markdown).not.toContain('...and');
   });
 });

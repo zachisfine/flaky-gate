@@ -120,7 +120,7 @@ function setup({ inputs = {}, command = () => 0, env = {}, platform = 'linux', n
     ...inputs,
   });
   const spawn = fakeSpawn(command);
-  const github = { context: { sha: 'abc123' } };
+  const github = { context: { sha: 'abc123', eventName: 'push' } };
   return {
     core,
     spawn,
@@ -441,7 +441,7 @@ describe('output of the test command', () => {
     let options;
     try {
       // No spawn, env or platform given: the real ones are used.
-      await run({ core, github: { context: { sha: 'abc123' } } });
+      await run({ core, github: { context: { sha: 'abc123', eventName: 'push' } } });
       children = spy.mock.results.map((result) => result.value);
       options = spy.mock.calls.map((call) => call[2]);
     } finally {
@@ -1052,6 +1052,19 @@ describe('detection scenarios', () => {
       warns: /1 test id appear\(s\) more than once in the results/,
     },
     {
+      name: 'more than five duplicated ids: the warning lists five and marks the cut',
+      results: ['d1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7'].flatMap((name) => [
+        pass(name),
+        pass(name),
+      ]),
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      warns:
+        /^7 test ids appear\(s\) more than once in the results; .*: suite::d1, suite::d2, suite::d3, suite::d4, suite::d5, \.\.\.\.$/,
+    },
+    {
       name: 'duplicate id in one run, failing twice: one blocking failure, one history entry',
       results: [fail('dup'), error('dup')],
       exit: 1,
@@ -1443,7 +1456,7 @@ describe('detection scenarios', () => {
     }
   );
 
-  test('a quarantine file that cannot be used quarantines nothing and is not overwritten', async () => {
+  test('a quarantine file that cannot be used quarantines nothing', async () => {
     const t = nextRun({
       command: () => {
         writeResults(t.paths.result, [fail('t')]);
@@ -1457,6 +1470,204 @@ describe('detection scenarios', () => {
     expect(t.core.calls.warnings.join('\n')).toMatch(/no test is treated as quarantined/);
     expect(t.core.calls.outputs['quarantined-count']).toBe(0);
     expect(fs.readFileSync(t.paths.quarantine, 'utf8')).toBe('{"quarantined":["suite::t"]}');
+  });
+
+  describe('a quarantine file that cannot be used is never written to', () => {
+    const UNUSABLE = [
+      [
+        'a hand edit that left a trailing comma',
+        '{"version":1,"quarantined":{"suite::manual":{"reason":"hand written"},}}',
+        /is not valid JSON/,
+      ],
+      [
+        'a misspelt "quarantined" key',
+        '{"version":1,"quarantine":{"suite::manual":{}}}',
+        /does not have a "quarantined" object/,
+      ],
+      ['ids at the top level', '{"suite::manual":{}}', /does not have a "quarantined" object/],
+      [
+        'a list of ids',
+        '{"quarantined":["suite::manual"]}',
+        /does not have a "quarantined" object/,
+      ],
+    ];
+
+    test.each(UNUSABLE)(
+      '%s: a flaky failure is excused by its history but not added',
+      async (_name, contents, notice) => {
+        const t = nextRun({
+          command: () => {
+            // "manual" is in the broken file: it is not quarantined, so it blocks.
+            writeResults(t.paths.result, [fail('t'), fail('manual')]);
+            return 1;
+          },
+        });
+        fs.writeFileSync(t.paths.quarantine, contents);
+        writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+        await t.go();
+
+        expect(fs.readFileSync(t.paths.quarantine, 'utf8')).toBe(contents);
+        expect(t.core.calls.warnings).toHaveLength(1);
+        expect(t.core.calls.warnings[0]).toMatch(notice);
+        expect(t.core.calls.warnings[0]).toMatch(
+          /no test is treated as quarantined\. The file is left as it is: this run writes nothing to it\./
+        );
+        expect(t.core.calls.failed).toEqual([
+          'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::manual.',
+        ]);
+        expect(t.core.calls.outputs).toMatchObject({
+          'flaky-count': 1,
+          'deterministic-failures': 1,
+          'quarantined-count': 0,
+        });
+        expect(t.core.calls.info.join('\n')).not.toMatch(/Quarantined \d+ flaky/);
+        const report = t.core.calls.state.report;
+        expect(report).toContain(
+          '| `suite::t` | 3 pass/fail flips in the last 4 runs | not added (the quarantine file could not be used and was left as it is) |'
+        );
+        expect(report).not.toContain('added in this run');
+        expect(report).toContain('| Added to quarantine in this run | 0 |');
+        expect(report).toContain('| Quarantined in total (`quarantined-count`) | 0 |');
+        // The history does not depend on the quarantine file.
+        expect(recorded(t.paths.history, 'suite::t')).toBe('PFPF');
+      }
+    );
+
+    test('a quarantine path that cannot be read is not replaced either', async () => {
+      const t = nextRun({
+        inputs: { 'quarantine-file': path.join(tmp, 'quarantine-dir') },
+        command: () => {
+          writeResults(t.paths.result, [fail('t')]);
+          return 1;
+        },
+      });
+      // A directory where the file should be: reading fails, and so would writing.
+      fs.mkdirSync(path.join(tmp, 'quarantine-dir'));
+      writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+      await t.go();
+
+      // Nothing was attempted, so there is no write error either.
+      expect(t.core.calls.failed).toEqual([]);
+      expect(t.core.calls.warnings.join('\n')).toMatch(/could not be read/);
+      expect(t.core.calls.outputs).toMatchObject({ 'flaky-count': 1, 'quarantined-count': 0 });
+      expect(fs.readdirSync(path.join(tmp, 'quarantine-dir'))).toEqual([]);
+    });
+
+    test('once the file is corrected the flaky test is added on the next failure', async () => {
+      const step = async (contents) => {
+        const t = nextRun({
+          command: () => {
+            writeResults(t.paths.result, [fail('t')]);
+            return 1;
+          },
+        });
+        fs.writeFileSync(t.paths.quarantine, contents);
+        await t.go();
+        return t;
+      };
+      writeHistory(setup().paths.history, { 'suite::t': 'PFP' });
+
+      let t = await step('{"quarantined":{"suite::manual":{},}}');
+      expect(t.core.calls.outputs['quarantined-count']).toBe(0);
+
+      t = await step('{"quarantined":{"suite::manual":{}}}');
+      expect(t.core.calls.warnings).toEqual([]);
+      expect(Object.keys(readJson(t.paths.quarantine).quarantined).sort()).toEqual([
+        'suite::manual',
+        'suite::t',
+      ]);
+      expect(t.core.calls.outputs['quarantined-count']).toBe(2);
+    });
+  });
+
+  describe('commit recorded for a run', () => {
+    // Pass, then fail, with the same run SHA both times.
+    const passThenFail = async (context) => {
+      const runs = [];
+      for (const outcome of ['P', 'F']) {
+        const t = nextRun({
+          command: () => {
+            writeResults(t.paths.result, [outcome === 'P' ? pass('t') : fail('t')]);
+            return outcome === 'P' ? 0 : 1;
+          },
+        });
+        Object.assign(t.github.context, context);
+        await t.go();
+        runs.push(t);
+      }
+      return runs[1];
+    };
+
+    test.each(['push', 'pull_request', 'merge_group', 'workflow_dispatch', 'schedule'])(
+      'on "%s" the run SHA is the tested commit: a re-run with another outcome is flaky',
+      async (eventName) => {
+        const t = await passThenFail({ sha: 'aaaa', eventName });
+
+        expect(t.core.calls.failed).toEqual([]);
+        expect(t.core.calls.outputs).toMatchObject({
+          'flaky-count': 1,
+          'deterministic-failures': 0,
+          'quarantined-count': 1,
+        });
+        expect(readJson(t.paths.history).tests['suite::t'].outcomes).toEqual([
+          { sha: 'aaaa', outcome: 'pass' },
+          { sha: 'aaaa', outcome: 'fail' },
+        ]);
+      }
+    );
+
+    test.each([
+      'pull_request_target',
+      'workflow_run',
+      'issue_comment',
+      'pull_request_review',
+      'repository_dispatch',
+      'some_future_event',
+      undefined,
+    ])(
+      'on "%s" the run SHA is not the tested commit: a pass and a failure under it are not evidence',
+      async (eventName) => {
+        // Two pull requests served by one default-branch SHA: the first passes,
+        // the second breaks the test. That is a regression, not a flaky test.
+        const t = await passThenFail({
+          sha: 'aaaa',
+          eventName,
+          payload: { pull_request: { head: { sha: 'bbbb' } } },
+        });
+
+        expect(t.core.calls.failed).toEqual([
+          'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::t.',
+        ]);
+        expect(t.core.calls.outputs).toMatchObject({
+          'flaky-count': 0,
+          'deterministic-failures': 1,
+          'quarantined-count': 0,
+        });
+        expect(fs.existsSync(t.paths.quarantine)).toBe(false);
+        expect(readJson(t.paths.history).tests['suite::t'].outcomes).toEqual([
+          { sha: null, outcome: 'pass' },
+          { sha: null, outcome: 'fail' },
+        ]);
+        expect(t.core.calls.info.join('\n')).toMatch(
+          /does not identify the code under test: its outcomes are recorded without a commit/
+        );
+      }
+    );
+
+    test('flips still count on such an event', async () => {
+      const t = nextRun({
+        command: () => {
+          writeResults(t.paths.result, [fail('t')]);
+          return 1;
+        },
+      });
+      t.github.context.eventName = 'pull_request_target';
+      writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+      await t.go();
+
+      expect(t.core.calls.failed).toEqual([]);
+      expect(t.core.calls.outputs['flaky-count']).toBe(1);
+    });
   });
 
   test('without a known commit, runs are never matched as the same commit', async () => {
@@ -1554,6 +1765,56 @@ describe('min-runs and quarantine-threshold inputs', () => {
 
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.warnings.join('\n')).toMatch(/min-runs is 21, but only the last 20 runs/);
+  });
+
+  test('a quarantine-threshold no window can reach is called out', async () => {
+    const t = setup({
+      inputs: { 'quarantine-threshold': '20' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.warnings).toEqual([
+      'quarantine-threshold is 20, but only the last 20 runs of a test are kept, which hold at most ' +
+        '19 pass/fail flips: no test can be classed as flaky by its pass/fail flips. Use a value of ' +
+        'at most 19.',
+    ]);
+  });
+
+  test('both limits are called out when both are exceeded', async () => {
+    const t = setup({
+      inputs: { 'min-runs': '21', 'quarantine-threshold': '25' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.warnings).toHaveLength(2);
+    expect(t.core.calls.warnings[0]).toMatch(/^min-runs is 21, /);
+    expect(t.core.calls.warnings[1]).toMatch(/^quarantine-threshold is 25, /);
+  });
+
+  test('the largest values the window can satisfy are accepted without a warning and still work', async () => {
+    const t = setup({
+      inputs: { 'min-runs': '20', 'quarantine-threshold': '19' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 't', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    // 19 alternating outcomes ending in a pass; this run's failure is the 19th flip.
+    writeHistory(t.paths.history, { 'suite::t': 'PF'.repeat(9) + 'P' });
+    await t.go();
+
+    expect(t.core.calls.warnings).toEqual([]);
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.outputs['flaky-count']).toBe(1);
   });
 });
 

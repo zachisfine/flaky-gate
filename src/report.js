@@ -12,7 +12,7 @@ const { describeEvidence } = require('./detect');
 
 const MAX_LISTED = 25;
 
-/** A test id or message as inline code that cannot break a list or a table. */
+/** A test id as inline code that cannot break a list or a table. */
 function code(text) {
   const clean = String(text)
     .replace(/[\r\n]+/g, ' ')
@@ -43,6 +43,8 @@ function withMessage({ testId, message }) {
  *   changes written to the quarantine file in this run (empty lists when none)
  * @param {number} args.quarantinedTotal  entries in the quarantine file after this run
  * @param {boolean} args.updateQuarantine value of the update-quarantine input
+ * @param {boolean} [args.quarantineUnusable] the quarantine file exists but could
+ *   not be used, so this run left it as it is
  */
 function buildReport({
   counts,
@@ -50,6 +52,7 @@ function buildReport({
   quarantineChanges,
   quarantinedTotal,
   updateQuarantine,
+  quarantineUnusable = false,
 }) {
   const { blocking, flaky, quarantined } = classification;
   const { added, released, expired } = quarantineChanges;
@@ -90,9 +93,11 @@ function buildReport({
     for (const f of flaky.slice(0, MAX_LISTED)) {
       const state = addedIds.has(f.testId)
         ? 'added in this run'
-        : updateQuarantine
-          ? 'not added (the quarantine file was not written)'
-          : 'not added (`update-quarantine` is off)';
+        : !updateQuarantine
+          ? 'not added (`update-quarantine` is off)'
+          : quarantineUnusable
+            ? 'not added (the quarantine file could not be used and was left as it is)'
+            : 'not added (the quarantine file was not written)';
       lines.push(`| ${code(f.testId)} | ${describeEvidence(f.evidence)} | ${state} |`);
     }
     if (flaky.length > MAX_LISTED) lines.push(`| ...and ${flaky.length - MAX_LISTED} more | | |`);

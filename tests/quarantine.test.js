@@ -92,11 +92,24 @@ describe('loadQuarantine', () => {
       '{"quarantined":["a::t"]}',
       /does not have a "quarantined" object/,
     ],
+    ['an object without the key', '{}', /does not have a "quarantined" object/],
+    ['only a version', '{"version":1}', /does not have a "quarantined" object/],
+    [
+      'a misspelt key',
+      '{"version":1,"quarantine":{"a::t":{}}}',
+      /does not have a "quarantined" object/,
+    ],
+    ['ids at the top level', '{"a::t":{}}', /does not have a "quarantined" object/],
+    ['a null "quarantined"', '{"quarantined":null}', /does not have a "quarantined" object/],
   ])('%s quarantines nothing and says so', (_name, contents, pattern) => {
     const { quarantine, notice } = loadQuarantine(write(contents));
     expect(quarantine).toEqual(EMPTY);
     expect(notice).toMatch(pattern);
     expect(notice).toMatch(/no test is treated as quarantined/);
+  });
+
+  test('an empty "quarantined" object is a usable, empty quarantine', () => {
+    expect(loadQuarantine(write({ quarantined: {} }))).toEqual({ quarantine: EMPTY, notice: null });
   });
 
   test('an unreadable path quarantines nothing and says so', () => {

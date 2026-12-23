@@ -37,16 +37,17 @@ jobs:
 
       # The gate's state lives in the cache, as the README recommends: a cache
       # entry cannot be overwritten, so every run saves under a new key and
-      # restores the most recent one.
+      # restores the most recent one. The restore prefix ends in "/", which a
+      # job id cannot contain, so it matches this job of this workflow only.
       - name: Restore flaky-gate state
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .flaky-gate-history.json
             .flaky-gate-quarantine.json
-          key: flaky-gate-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: flaky-gate/${{ github.workflow }}/${{ github.job }}/${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            flaky-gate-${{ github.job }}-
+            flaky-gate/${{ github.workflow }}/${{ github.job }}/
 
       - name: Dogfood — run flaky-gate against its own tests
         id: gate
@@ -65,4 +66,4 @@ jobs:
           path: |
             .flaky-gate-history.json
             .flaky-gate-quarantine.json
-          key: flaky-gate-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: flaky-gate/${{ github.workflow }}/${{ github.job }}/${{ github.run_id }}-${{ github.run_attempt }}
