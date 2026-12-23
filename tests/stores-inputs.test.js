@@ -744,7 +744,8 @@ describe('path inputs are resolved against the workspace, not against workdir', 
     await t.go();
 
     expect(t.calls.failed).toEqual([]);
-    expect(t.calls.info).toContain(`Running: run-tests (workdir: ${pkg}, shell: sh)`);
+    // The shell named at the end depends on the machine the tests run on.
+    expect(t.calls.info[0].startsWith(`Running: run-tests (workdir: ${pkg}, shell: `)).toBe(true);
     expect(t.calls.info).toContain(`Parsed 1 tests from ${path.join(pkg, 'out', 'junit.xml')}`);
     expect(t.calls.info.join('\n')).toContain(
       `No history file at "${path.join(workspace, '.flaky-gate-history.json')}"`
