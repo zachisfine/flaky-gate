@@ -2546,8 +2546,18 @@ describe('result file location that cannot be inspected', () => {
 });
 
 describe('resultFileCandidates', () => {
-  test('returns only the configured file when result-file is set', () => {
-    expect(resultFileCandidates({ resultFile: 'out/r.xml', workdir: tmp })).toEqual(['out/r.xml']);
+  test('returns only the configured file when result-file is set, resolved against the workspace', () => {
+    const workdir = path.join(tmp, 'pkg');
+    expect(resultFileCandidates({ resultFile: 'out/r.xml', workdir, workspace: tmp })).toEqual([
+      path.join(tmp, 'out', 'r.xml'),
+    ]);
+  });
+
+  test('an absolute result-file is returned as written', () => {
+    const file = path.join(tmp, 'elsewhere', 'r.xml');
+    expect(
+      resultFileCandidates({ resultFile: file, workdir: tmp, workspace: path.join(tmp, 'ws') })
+    ).toEqual([file]);
   });
 
   test('lists the auto-detect locations, expanding surefire reports', () => {
@@ -2895,17 +2905,17 @@ describe('errors after the results are parsed', () => {
       quarantined: { 'suite::known': { reason: 'manual', addedAt: '2026-01-01T00:00:00.000Z' } },
       detected: {},
     };
-    saveQuarantine(t.paths.quarantine, existing);
+    fs.writeFileSync(t.paths.quarantine, JSON.stringify(existing));
 
-    // Only the quarantine file is unwritable; every other write goes through.
-    const realWriteFileSync = fs.writeFileSync;
-    jest.spyOn(fs, 'writeFileSync').mockImplementation((file, ...rest) => {
-      if (file === t.paths.quarantine) {
-        throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), {
+    // Only the quarantine file cannot be replaced; every other write goes through.
+    const realRenameSync = fs.renameSync;
+    jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === t.paths.quarantine) {
+        throw Object.assign(new Error(`EACCES: permission denied, rename '${to}'`), {
           code: 'EACCES',
         });
       }
-      return realWriteFileSync.call(fs, file, ...rest);
+      return realRenameSync.call(fs, from, to);
     });
     try {
       await t.go();
@@ -2914,7 +2924,10 @@ describe('errors after the results are parsed', () => {
     }
 
     expect(t.core.calls.failed).toHaveLength(1);
-    expect(t.core.calls.failed[0]).toMatch(/^Could not write quarantine file .*EACCES/);
+    expect(t.core.calls.failed[0]).toBe(
+      `Could not write quarantine file "${t.paths.quarantine}" (input "quarantine-file"): ` +
+        `EACCES: permission denied, rename '${t.paths.quarantine}'`
+    );
     // One entry is on disk; the new candidate was never written, so it is not counted.
     expect(t.core.calls.outputs).toMatchObject({
       'exit-code': 1,
@@ -2923,6 +2936,8 @@ describe('errors after the results are parsed', () => {
     });
     expectAllOutputsSet(t.core);
     expect(readJson(t.paths.quarantine)).toEqual(existing);
+    // Nothing of the failed write is left next to the file.
+    expect(fs.readdirSync(tmp).filter((name) => name.endsWith('.tmp'))).toEqual([]);
     expect(recorded(t.paths.history, 'suite::shaky')).toBe('PFPF');
   });
 
@@ -2963,6 +2978,9 @@ describe('errors after the results are parsed', () => {
 
     expect(t.core.calls.failed).toHaveLength(1);
     expect(t.core.calls.failed[0]).toMatch(/^Could not write history file /);
+    expect(t.core.calls.failed[0]).toContain(
+      `"${path.join(blocker, 'history.json')}" (input "history-file"): `
+    );
     expectAllOutputsSet(t.core);
     expect(t.core.calls.outputs['exit-code']).toBe(0);
   });

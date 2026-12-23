@@ -22,6 +22,42 @@ function window(pattern, shas) {
   }));
 }
 
+describe('limits that are not whole numbers of at least 1', () => {
+  const BAD = [0, -1, 2.5, NaN, Infinity, '3', null, undefined];
+
+  test.each(BAD)('flakyEvidence rejects minRuns %p', (minRuns) => {
+    expect(() => flakyEvidence(window('PFPF'), { ...DEFAULTS, minRuns })).toThrow(
+      new RangeError(`minRuns must be a whole number of at least 1, got ${String(minRuns)}`)
+    );
+  });
+
+  test.each(BAD)('flakyEvidence rejects quarantineThreshold %p', (quarantineThreshold) => {
+    expect(() => flakyEvidence(window('PFPF'), { ...DEFAULTS, quarantineThreshold })).toThrow(
+      /^quarantineThreshold must be a whole number of at least 1, got /
+    );
+  });
+
+  test.each(BAD)('classifyRun rejects %p for either limit, even with no failing test', (bad) => {
+    const args = {
+      outcomes: new Map([['a::t', { outcome: 'pass' }]]),
+      history: { version: 2, runs: 1, tests: {} },
+      quarantine: { version: 1, quarantined: {} },
+    };
+    expect(() => classifyRun({ ...args, ...DEFAULTS, minRuns: bad })).toThrow(RangeError);
+    expect(() => classifyRun({ ...args, ...DEFAULTS, quarantineThreshold: bad })).toThrow(
+      RangeError
+    );
+  });
+
+  test('1 is the smallest accepted value for both', () => {
+    expect(flakyEvidence(window('PF'), { minRuns: 1, quarantineThreshold: 1 })).toEqual({
+      kind: 'flips',
+      flips: 1,
+      runs: 2,
+    });
+  });
+});
+
 describe('normalizeMessage', () => {
   test('strips durations and addresses', () => {
     expect(normalizeMessage('timeout after 500ms at 0x7fff1234')).toBe(

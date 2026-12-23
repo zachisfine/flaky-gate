@@ -1,9 +1,9 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
 
 const { isStable } = require('./history');
+const { isPlainObject, writeJsonFile } = require('./state-file');
 const { describeEvidence } = require('./detect');
 
 /**
@@ -22,8 +22,13 @@ const { describeEvidence } = require('./detect');
  * }
  *
  * Quarantined tests still run and are reported; a failure of one does not fail
- * the build unless fail-on-flaky is set. Entries can be added by hand (only the
- * test id key is required).
+ * the build unless fail-on-flaky is set. Entries can be added by hand: only the
+ * test id key is required, and a file without "version" is read as the current
+ * version. Any other version is not read (see loadQuarantine). The version is
+ * written on every save.
+ *
+ * Test ids are used as keys, so `quarantined` is an object without a
+ * prototype: "__proto__" and "constructor" are ordinary ids.
  *
  * With update-quarantine enabled the action maintains the file:
  *   - a failing test with evidence of flakiness is added;
@@ -41,16 +46,13 @@ function emptyQuarantine() {
   return { version: VERSION, quarantined: Object.create(null) };
 }
 
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 /**
  * Load the quarantine file.
  *
- * Never throws: a file that is missing, unreadable or malformed yields an
- * empty quarantine, which is the strict choice (no test is exempt). Malformed
- * includes a JSON object without a "quarantined" object.
+ * Never throws: a file that is missing, unreadable, malformed or in another
+ * format version yields an empty quarantine, which is the strict choice (no
+ * test is exempt). Malformed includes a JSON object without a "quarantined"
+ * object, and a list of ids in place of that object.
  *
  * @returns {{ quarantine: object, notice: string|null }} `notice` explains why
  *   an existing file was not used, or is null. A caller that gets a notice must
@@ -79,6 +81,14 @@ function loadQuarantine(quarantinePath) {
   } catch {
     return fresh(
       `Quarantine file "${quarantinePath}" is not valid JSON; no test is treated as quarantined.`
+    );
+  }
+  // Entries of a format this version does not know are not guessed at. A file
+  // written by hand may leave the version out.
+  if (isPlainObject(data) && data.version !== undefined && data.version !== VERSION) {
+    return fresh(
+      `Quarantine file "${quarantinePath}" has format version ${JSON.stringify(data.version)}, ` +
+        `not ${VERSION}; no test is treated as quarantined.`
     );
   }
   // A file without the key is as unusable as one with the wrong shape: it is
@@ -183,12 +193,16 @@ function planQuarantineUpdate({ quarantine, outcomes, history, flaky, now }) {
   return { next, added, released, expired, changed };
 }
 
+/**
+ * Write the quarantine file: atomically, creating missing directories, and
+ * always with the format version. Throws when it cannot be written.
+ */
 function saveQuarantine(quarantinePath, quarantine) {
-  fs.mkdirSync(path.dirname(quarantinePath), { recursive: true });
-  fs.writeFileSync(quarantinePath, JSON.stringify(quarantine, null, 2));
+  writeJsonFile(quarantinePath, { version: VERSION, quarantined: quarantine.quarantined });
 }
 
 module.exports = {
+  VERSION,
   EXPIRE_AFTER_MISSED_RUNS,
   emptyQuarantine,
   loadQuarantine,

@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { temporaryPath } = require('../src/state-file');
 const {
   VERSION,
   WINDOW_SIZE,
@@ -113,7 +114,7 @@ describe('loadHistory', () => {
     expect(loadHistory(write(stored))).toEqual({ history: stored, found: true, notice: null });
   });
 
-  test('keeps only the well-formed part of a damaged file', () => {
+  test('keeps the well-formed part of a damaged file and says what was left out', () => {
     const stored = {
       version: 2,
       runs: 'many',
@@ -132,8 +133,16 @@ describe('loadHistory', () => {
         },
       },
     };
-    const { history, notice } = loadHistory(write(stored));
-    expect(notice).toBeNull();
+    const file = write(stored);
+    const { history, found, notice } = loadHistory(file);
+    expect(found).toBe(true);
+    expect(notice).toBe(
+      `History file "${file}" is damaged: "runs" is not a whole number, so runs are counted from 0; ` +
+        '3 test entries without usable outcomes dropped ' +
+        '("not::an-object", "no::outcomes", "all::invalid"); ' +
+        '1 test entry with invalid outcomes, commit ids or run numbers kept without the invalid ' +
+        'parts. What could be read is used, and the file is rewritten from it.'
+    );
     expect(history).toEqual({
       version: 2,
       runs: 0,
@@ -155,12 +164,55 @@ describe('loadHistory', () => {
     ['an array as "tests"', { version: 2, runs: 3, tests: [] }],
     ['a string as "tests"', { version: 2, runs: 3, tests: 'a::b' }],
     ['null as "tests"', { version: 2, runs: 3, tests: null }],
-  ])('a current-version file with %s has no tests and keeps its run count', (_name, stored) => {
-    expect(loadHistory(write(stored))).toEqual({
-      history: { version: 2, runs: 3, tests: {} },
-      found: true,
-      notice: null,
+  ])(
+    'a current-version file with %s has no tests, keeps its run count and says so',
+    (_name, stored) => {
+      const { history, found, notice } = loadHistory(write(stored));
+      expect(history).toEqual({ version: 2, runs: 3, tests: {} });
+      expect(found).toBe(true);
+      expect(notice).toMatch(
+        /is damaged: "tests" is not an object keyed by test id, so no recorded outcome was read\./
+      );
+    }
+  );
+
+  test('the same damaged file always loads the same way', () => {
+    const file = write({
+      version: 2,
+      runs: 4,
+      tests: { 'a::ok': { lastRun: 4, outcomes: [{ sha: 'a', outcome: 'pass' }] }, 'a::bad': 7 },
     });
+    expect(loadHistory(file)).toEqual(loadHistory(file));
+  });
+
+  test('a notice names at most five dropped entries and cuts long ids short', () => {
+    const tests = {};
+    for (let i = 0; i < 7; i += 1) tests[`${'x'.repeat(200)}${i}`] = null;
+    const { notice } = loadHistory(write({ version: 2, runs: 1, tests }));
+    expect(notice).toContain('7 test entries without usable outcomes dropped');
+    expect(notice.match(/"x+"/g)).toHaveLength(5);
+    expect(notice).toContain(', ...)');
+    expect(notice.length).toBeLessThan(800);
+  });
+
+  test('a window that is merely too long is trimmed without a notice', () => {
+    const outcomes = Array.from({ length: WINDOW_SIZE + 2 }, () => ({ sha: 'a', outcome: 'pass' }));
+    const { notice } = loadHistory(
+      write({ version: 2, runs: 30, tests: { 'a::b': { lastRun: 30, outcomes } } })
+    );
+    expect(notice).toBeNull();
+  });
+
+  test('a file with more than MAX_TESTS tests is cut down on load, oldest first', () => {
+    const tests = {};
+    for (let i = 0; i < MAX_TESTS + 2; i += 1) {
+      tests[`t${i}`] = { lastRun: i < 2 ? 8 : 9, outcomes: [{ sha: null, outcome: 'pass' }] };
+    }
+    const { history, notice } = loadHistory(write({ version: 2, runs: 10, tests }));
+    expect(notice).toBeNull();
+    expect(Object.keys(history.tests)).toHaveLength(MAX_TESTS);
+    expect(history.tests.t0).toBeUndefined();
+    expect(history.tests.t1).toBeUndefined();
   });
 
   test('trims an oversized stored window to the most recent outcomes', () => {
@@ -180,9 +232,69 @@ describe('loadHistory', () => {
       '{"version":2,"runs":1,"tests":{' +
       '"__proto__":{"lastRun":1,"outcomes":[{"sha":"a","outcome":"fail"}]},' +
       '"constructor":{"lastRun":1,"outcomes":[{"sha":"a","outcome":"pass"}]}}}';
-    const { history } = loadHistory(write(text));
+    const { history, notice } = loadHistory(write(text));
+    expect(notice).toBeNull();
     expect(Object.keys(history.tests).sort()).toEqual(['__proto__', 'constructor']);
     expect({}.outcomes).toBeUndefined();
+  });
+
+  test('ids named like Object.prototype members survive record, save and load', () => {
+    const ids = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', 'prototype'];
+    const file = path.join(dir, 'history.json');
+    let history = emptyHistory();
+    for (const outcome of ['pass', 'fail']) {
+      recordRun(history, 'sha', new Map(ids.map((id) => [id, { outcome }])));
+      saveHistory(file, history);
+      history = loadHistory(file).history;
+    }
+
+    expect(Object.keys(history.tests).sort()).toEqual([...ids].sort());
+    for (const id of ids) {
+      expect(outcomesOf(history, id).slice(-1)).toEqual(['fail']);
+      expect(isStable(history, id)).toBe(false);
+    }
+    expect(Object.getPrototypeOf(history.tests)).toBeNull();
+    expect({}.lastRun).toBeUndefined();
+  });
+
+  test('saveHistory writes the format version, atomically', () => {
+    const file = path.join(dir, 'history.json');
+    fs.writeFileSync(file, '{"version":2,"runs":0,"tests":{}}');
+    const history = recordRun(emptyHistory(), 'abc', run({ 'a::b': 'pass' }));
+    // A caller cannot leave the version out or change it.
+    delete history.version;
+    saveHistory(file, history);
+
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).version).toBe(VERSION);
+    expect(fs.existsSync(temporaryPath(file))).toBe(false);
+  });
+
+  test('a failed save leaves the previous history file as it was', () => {
+    const file = path.join(dir, 'history.json');
+    const before = '{"version":2,"runs":0,"tests":{}}';
+    fs.writeFileSync(file, before);
+    const spy = jest.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('EACCES: permission denied, rename'), { code: 'EACCES' });
+    });
+    try {
+      const history = recordRun(emptyHistory(), 'abc', run({ 'a::b': 'pass' }));
+      expect(() => saveHistory(file, history)).toThrow(/EACCES/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    expect(fs.readdirSync(dir)).toEqual(['history.json']);
+  });
+
+  test('saveHistory never writes more than MAX_TESTS tests of earlier runs', () => {
+    const file = path.join(dir, 'history.json');
+    const history = emptyHistory();
+    history.runs = 3;
+    for (let i = 0; i < MAX_TESTS + 4; i += 1) {
+      history.tests[`t${i}`] = { lastRun: 2, outcomes: [{ sha: null, outcome: 'pass' }] };
+    }
+    saveHistory(file, history);
+    expect(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).tests)).toHaveLength(MAX_TESTS);
   });
 
   test('saveHistory creates missing directories and round-trips', () => {
@@ -368,6 +480,62 @@ describe('pruneHistory', () => {
     expect(ids).not.toContain('t0');
     expect(ids).not.toContain('t2');
     expect(ids).toContain('t3');
+  });
+
+  /** A history at the limit: MAX_TESTS tests that all ran in run `runs`. */
+  function fullHistory(runs = 5) {
+    const history = emptyHistory();
+    history.runs = runs;
+    for (let i = 0; i < MAX_TESTS; i += 1) {
+      history.tests[`old${i}`] = { lastRun: runs, outcomes: [{ sha: null, outcome: 'pass' }] };
+    }
+    return history;
+  }
+
+  test('a test added to a full history is kept; an older one makes room', () => {
+    const history = fullHistory();
+    recordRun(history, 'sha', run({ 'new::test': 'fail' }));
+
+    expect(Object.keys(history.tests)).toHaveLength(MAX_TESTS);
+    expect(outcomesOf(history, 'new::test')).toEqual(['fail']);
+    // Among equally old tests the last one listed goes.
+    expect(history.tests[`old${MAX_TESTS - 1}`]).toBeUndefined();
+    expect(history.tests.old0).toBeDefined();
+  });
+
+  test('a new test in a full history builds up a window over later runs', () => {
+    const history = fullHistory();
+    for (const outcome of ['pass', 'fail', 'pass', 'fail']) {
+      recordRun(history, 'sha', run({ 'new::test': outcome, old0: 'pass' }));
+    }
+    expect(outcomesOf(history, 'new::test')).toEqual(['pass', 'fail', 'pass', 'fail']);
+    expect(Object.keys(history.tests)).toHaveLength(MAX_TESTS);
+  });
+
+  test('the tests that ran longest ago go first, whatever their position', () => {
+    const history = fullHistory(5);
+    history.tests.old7.lastRun = 1;
+    history.tests.old4000.lastRun = 2;
+    history.tests.old9.lastRun = 4;
+    recordRun(history, 'sha', run({ 'new::a': 'pass', 'new::b': 'pass' }));
+
+    expect(history.tests.old7).toBeUndefined();
+    expect(history.tests.old4000).toBeUndefined();
+    expect(history.tests.old9).toBeDefined();
+    expect(history.tests['new::a']).toBeDefined();
+    expect(history.tests['new::b']).toBeDefined();
+    expect(Object.keys(history.tests)).toHaveLength(MAX_TESTS);
+  });
+
+  test('a single run with more than MAX_TESTS tests keeps all of them and nothing else', () => {
+    const history = emptyHistory();
+    recordRun(history, 'sha0', run({ 'earlier::t': 'pass' }));
+    const big = new Map();
+    for (let i = 0; i < MAX_TESTS + 10; i += 1) big.set(`t${i}`, { outcome: 'pass' });
+    recordRun(history, 'sha1', big);
+
+    expect(Object.keys(history.tests)).toHaveLength(MAX_TESTS + 10);
+    expect(history.tests['earlier::t']).toBeUndefined();
   });
 });
 

@@ -4,7 +4,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { temporaryPath } = require('../src/state-file');
 const {
+  VERSION,
   EXPIRE_AFTER_MISSED_RUNS,
   emptyQuarantine,
   loadQuarantine,
@@ -112,6 +114,33 @@ describe('loadQuarantine', () => {
     expect(notice).toMatch(/no test is treated as quarantined/);
   });
 
+  test.each([
+    ['a newer version', 2],
+    ['version 0', 0],
+    ['a version written as a string', '1'],
+    ['a null version', null],
+  ])(
+    '%s is not read: nothing is quarantined and the notice names the version',
+    (_name, version) => {
+      const file = write({ version, quarantined: { 'a::t': { reason: 'manual' } } });
+      const before = fs.readFileSync(file, 'utf8');
+      const { quarantine, notice } = loadQuarantine(file);
+
+      expect(quarantine).toEqual(EMPTY);
+      expect(notice).toBe(
+        `Quarantine file "${file}" has format version ${JSON.stringify(version)}, not 1; ` +
+          'no test is treated as quarantined.'
+      );
+      expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    }
+  );
+
+  test('a hand-written file without a version is read as the current version', () => {
+    const { quarantine, notice } = loadQuarantine(write({ quarantined: { 'a::t': {} } }));
+    expect(notice).toBeNull();
+    expect(quarantine).toEqual({ version: VERSION, quarantined: { 'a::t': {} } });
+  });
+
   test('an empty "quarantined" object is a usable, empty quarantine', () => {
     expect(loadQuarantine(write({ quarantined: {} }))).toEqual({ quarantine: EMPTY, notice: null });
   });
@@ -152,6 +181,75 @@ describe('loadQuarantine', () => {
     quarantine.quarantined['a::t'] = { reason: 'r', addedAt: NOW.toISOString() };
     saveQuarantine(file, quarantine);
     expect(loadQuarantine(file)).toEqual({ quarantine, notice: null });
+  });
+
+  test('saveQuarantine always writes the format version and nothing but the entries', () => {
+    const file = path.join(dir, 'quarantine.json');
+    saveQuarantine(file, { quarantined: { 'a::t': { reason: 'r' } }, detected: { x: 1 } });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
+      version: 1,
+      quarantined: { 'a::t': { reason: 'r' } },
+    });
+    expect(fs.existsSync(temporaryPath(file))).toBe(false);
+  });
+
+  test('a failed save leaves the previous quarantine file as it was', () => {
+    const file = write({ version: 1, quarantined: { 'a::kept': { reason: 'manual' } } });
+    const before = fs.readFileSync(file, 'utf8');
+    const spy = jest.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('EACCES: permission denied, rename'), { code: 'EACCES' });
+    });
+    try {
+      expect(() => saveQuarantine(file, emptyQuarantine())).toThrow(/EACCES/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    expect(fs.readdirSync(dir)).toEqual(['quarantine.json']);
+  });
+
+  test('ids named like Object.prototype members are ordinary entries from load to save', () => {
+    const ids = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty'];
+    const text =
+      '{"version":1,"quarantined":{' + ids.map((id) => `${JSON.stringify(id)}:{}`).join(',') + '}}';
+    const { quarantine, notice } = loadQuarantine(write(text));
+
+    expect(notice).toBeNull();
+    expect(quarantinedCount(quarantine)).toBe(ids.length);
+    for (const id of ids) expect(isQuarantined(quarantine, id)).toBe(true);
+    expect(isQuarantined(quarantine, 'isPrototypeOf')).toBe(false);
+
+    // Present in the run and failing: every entry stays, none is added twice.
+    const result = planQuarantineUpdate({
+      quarantine,
+      outcomes: new Map(ids.map((id) => [id, { outcome: 'fail' }])),
+      history: historyWith({}),
+      flaky: [{ testId: '__proto__', evidence: { kind: 'same-commit', sha: 'abc' } }],
+      now: NOW,
+    });
+    expect(result.added).toEqual([]);
+    expect(Object.keys(result.next.quarantined).sort()).toEqual([...ids].sort());
+
+    const file = path.join(dir, 'out.json');
+    saveQuarantine(file, result.next);
+    expect(Object.keys(loadQuarantine(file).quarantine.quarantined).sort()).toEqual(
+      [...ids].sort()
+    );
+    expect({}.reason).toBeUndefined();
+  });
+
+  test('a flaky test named "__proto__" or "constructor" can be added to the quarantine', () => {
+    const ids = ['__proto__', 'constructor'];
+    const result = planQuarantineUpdate({
+      quarantine: emptyQuarantine(),
+      outcomes: new Map(ids.map((id) => [id, { outcome: 'fail' }])),
+      history: historyWith({}),
+      flaky: ids.map((testId) => ({ testId, evidence: { kind: 'flips', flips: 2, runs: 4 } })),
+      now: NOW,
+    });
+    expect(result.added).toEqual(ids);
+    expect(Object.keys(result.next.quarantined)).toEqual(ids);
+    expect(result.next.quarantined.constructor.addedAt).toBe(NOW.toISOString());
   });
 });
 

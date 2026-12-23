@@ -6,15 +6,15 @@ inputs:
     description: 'Test command to run. Executed through a shell like a run step (bash -eo pipefail, or sh -e where bash is not installed; cmd.exe on Windows), so &&, pipes, redirects and environment variables work. Multi-line commands run in bash and sh; on Windows the command must be a single line, and a multi-line value fails the step without running.'
     required: true
   workdir:
-    description: 'Working directory for the test command'
+    description: 'Working directory for the test command. An absolute path is used as written; a relative path is resolved against the workspace (the directory the action runs in). It is not the base of history-file, quarantine-file or result-file.'
     required: false
     default: '.'
   result-file:
-    description: 'JUnit XML result files the command writes: one path or pattern per line (* and ? within a name, ** for any number of directories), resolved against the directory the action runs in. All files are read and merged. Auto-detected under workdir if not set (junit.xml, test-results/junit.xml, results.xml, Maven surefire/failsafe reports, Gradle build/test-results). Every entry must name a file written by this run: a missing file, one left over from an earlier run, or one that is not a well-formed JUnit XML report fails the step.'
+    description: 'JUnit XML result files the command writes: one path or pattern per line (* and ? within a name, ** for any number of directories). An absolute path is used as written; a relative one is resolved against the workspace (the directory the action runs in), not against workdir. All files are read and merged. Auto-detected under workdir if not set (junit.xml, test-results/junit.xml, results.xml, Maven surefire/failsafe reports, Gradle build/test-results). Every entry must name a file written by this run: a missing file, one left over from an earlier run, or one that is not a well-formed JUnit XML report fails the step.'
     required: false
     default: ''
   history-file:
-    description: 'Path to the JSON file holding the last 20 outcomes of each test, with the commit SHA of the run where it identifies the tested code (push, pull_request, merge_group, workflow_dispatch and schedule events). It must be kept between runs (see the README, for example with actions/cache) for flaky tests to be recognised; without it every failing test that is not quarantined fails the step.'
+    description: 'Path to the JSON file (absolute, or relative to the workspace, not to workdir; missing directories are created) holding the last 20 outcomes of each test, with the commit SHA of the run where it identifies the tested code (push, pull_request, merge_group, workflow_dispatch and schedule events). It must be kept between runs (see the README, for example with actions/cache) for flaky tests to be recognised; without it every failing test that is not quarantined fails the step. At most 5000 tests are kept, those that ran longest ago are dropped first. A damaged file is reported in a warning and rebuilt from what can be read.'
     required: false
     default: '.flaky-gate-history.json'
   quarantine-threshold:
@@ -26,15 +26,15 @@ inputs:
     required: false
     default: '3'
   quarantine-file:
-    description: 'Path to the JSON file of quarantined test ids. A quarantined test that fails does not fail the step unless fail-on-flaky is set. A file that exists but cannot be used (not valid JSON, or without a "quarantined" object) quarantines nothing and is never overwritten.'
+    description: 'Path to the JSON file of quarantined test ids (absolute, or relative to the workspace, not to workdir; missing directories are created). A quarantined test that fails does not fail the step unless fail-on-flaky is set. A file that exists but cannot be used (not valid JSON, a "version" other than 1, or without a "quarantined" object) quarantines nothing and is never overwritten.'
     required: false
     default: '.flaky-gate-quarantine.json'
   update-quarantine:
-    description: 'Maintain the quarantine file: add tests newly detected as flaky, release tests whose last 20 recorded runs all passed, and drop tests absent from 50 runs in a row. With false the file is only read.'
+    description: 'Maintain the quarantine file: add tests newly detected as flaky, release tests whose last 20 recorded runs all passed, and drop tests absent from 50 runs in a row. With false the file is only read. Accepts true or false in any letter case (also yes, on, 1, no, off, 0); any other value fails the step before the command runs.'
     required: false
     default: 'true'
   fail-on-flaky:
-    description: 'Also fail the step when a flaky or quarantined test failed in this run (default false)'
+    description: 'Also fail the step when a flaky or quarantined test failed in this run (default false). Accepts true or false in any letter case (also yes, on, 1, no, off, 0); any other value fails the step before the command runs.'
     required: false
     default: 'false'
   result-format:
