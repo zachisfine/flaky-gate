@@ -24,7 +24,11 @@ describe('resolveInputPath', () => {
   });
 
   test('an absolute path is used exactly as written', () => {
-    const absolute = path.join(path.resolve('elsewhere'), 'x', '..', 'history.json');
+    // Joined by hand: path.join would normalise the ".." segment away, and a
+    // path in normal form cannot tell "as written" from "resolved".
+    const absolute = [path.resolve('elsewhere'), 'x', '..', 'history.json'].join(path.sep);
+    expect(absolute).toContain(`${path.sep}..${path.sep}`);
+    expect(path.resolve(absolute)).not.toBe(absolute);
     expect(resolveInputPath(workspace, absolute)).toBe(absolute);
   });
 });

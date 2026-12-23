@@ -459,7 +459,8 @@ function describeProblem({ kind, file, error }) {
 function workdirHint(pattern, { workspace, workdir }) {
   if (path.isAbsolute(pattern)) return '';
   const underWorkdir = path.resolve(workdir, pattern);
-  if (underWorkdir === path.resolve(workspace, pattern) || !statFile(underWorkdir)) return '';
+  // When "workdir" is the workspace this is the file just found missing.
+  if (!statFile(underWorkdir)) return '';
   const fromWorkspace = path.relative(workspace, underWorkdir).split(path.sep).join('/');
   return (
     ` Relative "result-file" paths are resolved against the workspace ("${workspace}"), not ` +
