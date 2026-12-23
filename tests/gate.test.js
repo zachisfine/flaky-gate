@@ -845,6 +845,155 @@ describe('unreadable result file', () => {
   });
 });
 
+describe('result file location that cannot be inspected', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function eacces(syscall, file) {
+    return Object.assign(new Error(`EACCES: permission denied, ${syscall} '${file}'`), {
+      code: 'EACCES',
+    });
+  }
+
+  /** Make fs.statSync / fs.readdirSync fail with EACCES for everything inside `dir`. */
+  function denyAccessTo(dir) {
+    const inside = (file) => String(file) === dir || String(file).startsWith(dir + path.sep);
+    const realStat = fs.statSync;
+    const realReaddir = fs.readdirSync;
+    jest.spyOn(fs, 'statSync').mockImplementation((file, ...rest) => {
+      if (inside(file)) throw eacces('stat', file);
+      return realStat(file, ...rest);
+    });
+    jest.spyOn(fs, 'readdirSync').mockImplementation((file, ...rest) => {
+      if (inside(file)) throw eacces('scandir', file);
+      return realReaddir(file, ...rest);
+    });
+  }
+
+  test('an explicit result-file that cannot be stat-ed reports the error, not "does not exist"', async () => {
+    const reports = path.join(tmp, 'reports');
+    const result = path.join(reports, 'junit.xml');
+    const t = setup({
+      inputs: { 'result-file': result },
+      command: () => {
+        writeResults(result, [{ name: 'a', outcome: 'fail' }]);
+        return 5;
+      },
+    });
+    denyAccessTo(reports);
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed).toEqual([
+      `Could not read result file "${result}" (test command exited 5): ` +
+        `EACCES: permission denied, stat '${result}'`,
+    ]);
+    expect(t.core.calls.failed[0]).not.toContain('does not exist');
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs).toEqual({
+      'exit-code': 5,
+      'flaky-count': 0,
+      'deterministic-failures': 0,
+      'quarantined-count': 0,
+    });
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+
+  test('auto-detection reports a candidate file that cannot be stat-ed', async () => {
+    const results = path.join(tmp, 'test-results');
+    const t = setup({
+      inputs: { 'result-file': '' },
+      command: () => {
+        writeResults(path.join(results, 'junit.xml'), [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    denyAccessTo(results);
+    await t.go();
+    jest.restoreAllMocks();
+
+    const file = path.join(results, 'junit.xml');
+    expect(t.core.calls.failed).toEqual([
+      `Could not read result file "${file}" (test command exited 0): ` +
+        `EACCES: permission denied, stat '${file}'`,
+    ]);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(0);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+
+  test('auto-detection reports a report directory that cannot be listed', async () => {
+    const surefire = path.join(tmp, 'surefire-reports');
+    const t = setup({
+      inputs: { 'result-file': '' },
+      command: () => {
+        writeResults(path.join(surefire, 'TEST-a.xml'), [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    denyAccessTo(surefire);
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed).toEqual([
+      `Could not read result directory "${surefire}" (test command exited 0): ` +
+        `EACCES: permission denied, scandir '${surefire}'`,
+    ]);
+    expect(t.core.calls.failed[0]).not.toMatch(/No JUnit XML result file found/);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(0);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+
+  test('a signal-killed command is not given an exit code in the message', async () => {
+    const t = setup({ command: () => null });
+    denyAccessTo(t.paths.result);
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(
+      /^Could not read result file ".*" \(test command was terminated by a signal without an exit code\): EACCES/
+    );
+    expectNoInventedExitCode(t.core);
+  });
+
+  test('an unreadable location does not hide a fresh result file found elsewhere', async () => {
+    const surefire = path.join(tmp, 'surefire-reports');
+    fs.mkdirSync(surefire);
+    const t = setup({
+      inputs: { 'result-file': '' },
+      command: () => {
+        writeResults(path.join(tmp, 'results.xml'), [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    denyAccessTo(surefire);
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.info).toContain(`Parsed 1 tests from ${path.join(tmp, 'results.xml')}`);
+    expect(fs.existsSync(t.paths.history)).toBe(true);
+  });
+
+  test('a path that is unreadable only before the command runs is simply not snapshotted', async () => {
+    const t = setup({
+      command: () => {
+        jest.restoreAllMocks();
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    denyAccessTo(t.paths.result);
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.outputs['exit-code']).toBe(0);
+  });
+});
+
 describe('resultFileCandidates', () => {
   test('returns only the configured file when result-file is set', () => {
     expect(resultFileCandidates({ resultFile: 'out/r.xml', workdir: tmp })).toEqual(['out/r.xml']);
@@ -859,6 +1008,8 @@ describe('resultFileCandidates', () => {
     // Neither of these is a surefire report: the pattern is anchored at both ends.
     fs.writeFileSync(path.join(surefire, 'old-TEST-a.xml'), '');
     fs.writeFileSync(path.join(surefire, 'TEST-a.xml.bak'), '');
+    // Nor is this one: the dot in the pattern is a literal dot, not "any character".
+    fs.writeFileSync(path.join(surefire, 'TEST-a-xml'), '');
 
     expect(resultFileCandidates({ resultFile: '', workdir: tmp })).toEqual([
       path.join(tmp, 'junit.xml'),

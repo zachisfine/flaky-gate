@@ -188,11 +188,25 @@ async function runCommand({ core, exec, env, platform }, inputs) {
 
 // --- Locating the result file ----------------------------------------------
 
-function statFile(file) {
+/** Error codes that mean "nothing is there", as opposed to "could not look". */
+const ABSENT_CODES = new Set(['ENOENT', 'ENOTDIR']);
+
+/**
+ * Note a path that could not be inspected. An absent path is not a problem;
+ * anything else (EACCES, EIO, ...) is kept so that it can be reported instead
+ * of claiming the path does not exist. Callers that do not care (the pre-run
+ * snapshot) pass no `problems` list.
+ */
+function noteProblem(problems, kind, file, error) {
+  if (problems && !(error && ABSENT_CODES.has(error.code))) problems.push({ kind, file, error });
+}
+
+function statFile(file, problems) {
   try {
     const stat = fs.statSync(file);
     return stat.isFile() ? stat : null;
-  } catch {
+  } catch (e) {
+    noteProblem(problems, 'file', file, e);
     return null;
   }
 }
@@ -205,16 +219,20 @@ function isDirectory(file) {
   }
 }
 
-function listDir(dir) {
+function listDir(dir, problems) {
   try {
     return fs.readdirSync(dir).sort();
-  } catch {
+  } catch (e) {
+    noteProblem(problems, 'directory', dir, e);
     return [];
   }
 }
 
-/** Paths that may hold the results: the configured file, or the auto-detect list. */
-function resultFileCandidates({ resultFile, workdir }) {
+/**
+ * Paths that may hold the results: the configured file, or the auto-detect list.
+ * Directories that exist but could not be listed are added to `problems`, if given.
+ */
+function resultFileCandidates({ resultFile, workdir }, problems) {
   if (resultFile) return [resultFile];
 
   const candidates = [];
@@ -228,7 +246,7 @@ function resultFileCandidates({ resultFile, workdir }) {
           .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
           .join('.*')}$`
       );
-      for (const name of listDir(dir)) {
+      for (const name of listDir(dir, problems)) {
         if (matcher.test(name)) candidates.push(path.join(dir, name));
       }
     } else {
@@ -256,14 +274,24 @@ function isStale(stat, before, startedAt) {
 
 /**
  * Find the result file written by this run. Throws a GateError when there is
- * none, or when the only files present predate the command.
+ * none, when a candidate location could not be inspected and no result file
+ * was found elsewhere, or when the only files present predate the command.
  */
 function locateResultFile(inputs, snapshot, startedAt, exitCode) {
-  const existing = resultFileCandidates(inputs)
-    .map((file) => ({ file, stat: statFile(file) }))
+  const problems = [];
+  const existing = resultFileCandidates(inputs, problems)
+    .map((file) => ({ file, stat: statFile(file, problems) }))
     .filter(({ stat }) => stat);
 
   if (existing.length === 0) {
+    if (problems.length > 0) {
+      // Something may well be there: say what went wrong instead of "not found".
+      const { kind, file, error } = problems[0];
+      throw new GateError(
+        `Could not read result ${kind} "${file}" (test command ${describeExit(exitCode)}): ` +
+          errorMessage(error)
+      );
+    }
     if (inputs.resultFile && isDirectory(inputs.resultFile)) {
       throw new GateError(
         `Result file "${inputs.resultFile}" is a directory, not a file (test command ${describeExit(exitCode)}). ` +
