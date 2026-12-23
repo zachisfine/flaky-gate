@@ -3,16 +3,17 @@
 /**
  * One outcome per test id for a run.
  *
- * A result file can contain the same test id more than once: parameterized
- * cases that share a name, a suite reported twice, or a reporter that emits
- * every retry. The gate works with a single outcome per id per run:
+ * The results of one run can contain the same test id more than once, in one
+ * result file or across several: parameterized cases that share a name, a
+ * suite reported twice, a report written to two places, or a reporter that
+ * emits every retry. The gate works with a single outcome per id per run:
  *
  *   - any failing instance (`fail` or `error`) makes the test `fail`,
  *   - otherwise any passing instance makes it `pass`,
  *   - otherwise every instance was skipped and it is `skipped`.
  *
  * A pass and a failure under one id in the same run is NOT taken as evidence of
- * flakiness. The result file cannot tell a retried test from several different
+ * flakiness. The results cannot tell a retried test from several different
  * parameter cases that share an id, and in the second case one of them is
  * simply broken. Treating the mix as flaky would hide that, so fail wins and
  * the test is judged like any other failing test. Retries become evidence when

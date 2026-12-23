@@ -114,6 +114,8 @@ describe('parseXml', () => {
       ['<a x="1" x="2"/>', /Attribute "x" appears twice in the <a> tag/],
       ['<a>1 < 2</a>', /Unexpected "<" \(it must be written as &lt; in text\)/],
       ['<a><></a>', /Unexpected "<"/],
+      ['<a /x></a>', /^Expected ">" after "\/" in the <a> tag \(line 1, column 4\)$/],
+      ['<a x="1"/', /^Expected ">" after "\/" in the <a> tag \(line 1, column 9\)$/],
     ];
 
     test.each(cases)('%j is rejected', (text, pattern) => {

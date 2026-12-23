@@ -12,7 +12,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { run, resultFileCandidates } = require('../src/gate');
+const { run, resultFileCandidates, MAX_RESULT_FILE_BYTES } = require('../src/gate');
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'junit');
 
@@ -23,8 +23,26 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  jest.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+/** Make listing `dir` fail the way a directory owned by another user does. */
+function denyListing(dir) {
+  const real = fs.readdirSync;
+  jest.spyOn(fs, 'readdirSync').mockImplementation((target, ...rest) => {
+    if (String(target) === dir) {
+      throw Object.assign(new Error(`EACCES: permission denied, scandir '${dir}'`), {
+        code: 'EACCES',
+      });
+    }
+    return real(target, ...rest);
+  });
+}
+
+/** What the gate says about a directory made unreadable by denyListing. */
+const denied = (dir) =>
+  `Could not read result directory "${dir}": EACCES: permission denied, scandir '${dir}'`;
 
 /** A report with one suite; `cases` maps a test name to 'pass' | 'fail' | 'skipped'. */
 function junit(classname, cases) {
@@ -371,6 +389,114 @@ describe('result-file patterns', () => {
     }
   });
 
+  test('an unreadable directory elsewhere in the tree does not fail a pattern that found its results', async () => {
+    fs.mkdirSync(rel('secretdir'));
+    const t = setup({
+      resultFile: '**/target/surefire-reports/TEST-*.xml',
+      command: () => {
+        write('api/target/surefire-reports/TEST-A.xml', junit('A', { a: 'pass' }));
+        return 0;
+      },
+    });
+    denyListing(rel('secretdir'));
+    await t.go();
+
+    const report = rel('api', 'target', 'surefire-reports', 'TEST-A.xml');
+    expect(t.calls.failed).toEqual([]);
+    expect(recorded(t.history)).toEqual({ 'A::a': 'P' });
+    expect(t.calls.info).toContain(`Parsed 1 tests from ${report}`);
+    // The directory that was not searched is still named.
+    expect(t.calls.warnings).toEqual([
+      `${denied(rel('secretdir'))}. Results there, if any, are not part of this gate; ` +
+        `it uses "${report}".`,
+    ]);
+  });
+
+  test('a failing test is still gated on when a directory elsewhere is unreadable', async () => {
+    fs.mkdirSync(rel('secretdir'));
+    const t = setup({
+      resultFile: '**/TEST-*.xml',
+      command: () => {
+        write('api/TEST-A.xml', junit('A', { a: 'fail' }));
+        return 1;
+      },
+    });
+    denyListing(rel('secretdir'));
+    await t.go();
+
+    expect(t.calls.failed).toHaveLength(1);
+    expect(t.calls.failed[0]).toContain('A::a');
+    expect(t.calls.warnings).toHaveLength(1);
+    expect(t.calls.warnings[0]).toContain(denied(rel('secretdir')));
+  });
+
+  test('an unreadable directory fails a pattern that found no results of this run', async () => {
+    fs.mkdirSync(rel('secretdir'));
+    write('old/TEST-Old.xml', junit('Old', { a: 'pass' }));
+    age('old/TEST-Old.xml');
+    const t = setup({ resultFile: '**/TEST-*.xml', command: () => 0 });
+    denyListing(rel('secretdir'));
+    await t.go();
+
+    // Not "matched no files" and not "stale": the results may be in there.
+    expect(t.calls.failed).toEqual([
+      `${denied(rel('secretdir')).replace('":', '" (test command exited 0):')}`,
+    ]);
+    expect(t.calls.warnings).toEqual([]);
+    expect(fs.existsSync(t.history)).toBe(false);
+  });
+
+  test('each pattern must find its own results: one that did not fails on the unreadable directory', async () => {
+    fs.mkdirSync(rel('secretdir'));
+    const t = setup({
+      resultFile: '**/surefire-reports/TEST-*.xml\n**/failsafe-reports/TEST-*.xml',
+      command: () => {
+        write('api/target/surefire-reports/TEST-A.xml', junit('A', { a: 'pass' }));
+        return 0;
+      },
+    });
+    denyListing(rel('secretdir'));
+    await t.go();
+
+    // Named once, although both patterns ran into it.
+    expect(t.calls.failed).toEqual([
+      `${denied(rel('secretdir')).replace('":', '" (test command exited 0):')}`,
+    ]);
+    expect(fs.existsSync(t.history)).toBe(false);
+  });
+
+  test('a pattern that finds results does not excuse a plain path that cannot be inspected', async () => {
+    fs.mkdirSync(rel('secretdir'));
+    const plain = rel('locked', 'junit.xml');
+    const t = setup({
+      resultFile: '**/TEST-*.xml\nlocked/junit.xml',
+      command: () => {
+        write('api/TEST-A.xml', junit('A', { a: 'pass' }));
+        return 0;
+      },
+    });
+    denyListing(rel('secretdir'));
+    const realStat = fs.statSync;
+    jest.spyOn(fs, 'statSync').mockImplementation((target, ...rest) => {
+      if (String(target) === plain) {
+        throw Object.assign(new Error(`EACCES: permission denied, stat '${plain}'`), {
+          code: 'EACCES',
+        });
+      }
+      return realStat(target, ...rest);
+    });
+    await t.go();
+
+    // The file the user named leads; the directory is mentioned after it.
+    expect(t.calls.failed).toEqual([
+      `Could not read result file "${plain}" (test command exited 0): ` +
+        `EACCES: permission denied, stat '${plain}'. ` +
+        `Also could not read result directory "${rel('secretdir')}": ` +
+        `EACCES: permission denied, scandir '${rel('secretdir')}'`,
+    ]);
+    expect(fs.existsSync(t.history)).toBe(false);
+  });
+
   test('resultFileCandidates lists what a pattern matches', () => {
     write('r/TEST-a.xml', '');
     write('r/TEST-b.xml', '');
@@ -488,7 +614,7 @@ describe('auto-detected locations', () => {
     expect(recorded(t.history)).toEqual({ 'New::a': 'P' });
   });
 
-  test('the first location with results from this run is the one used', async () => {
+  test('results in several locations are all read', async () => {
     const t = setup({
       command: () => {
         write('junit.xml', junit('Root', { r: 'pass' }));
@@ -498,12 +624,208 @@ describe('auto-detected locations', () => {
     });
     await t.go();
 
-    expect(recorded(t.history)).toEqual({ 'Root::r': 'P' });
+    expect(t.calls.failed).toEqual([]);
+    expect(t.calls.warnings).toEqual([]);
+    expect(recorded(t.history)).toEqual({ 'Root::r': 'P', 'A::a': 'P' });
+    expect(t.calls.info).toContain(
+      `Parsed 2 tests from 2 result files: ${rel('junit.xml')}, ${rel('target', 'surefire-reports', 'TEST-A.xml')}`
+    );
+  });
+
+  test('a failure in a later location gates the run, even on exit 0', async () => {
+    const t = setup({
+      command: () => {
+        write('target/surefire-reports/TEST-a.A.xml', junit('a.A', { unit: 'pass' }));
+        write('target/failsafe-reports/TEST-a.IT.xml', junit('a.IT', { integration: 'fail' }));
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.calls.failed).toHaveLength(1);
+    expect(t.calls.failed[0]).toContain('a.IT::integration');
+    expect(t.calls.info.join('\n')).not.toMatch(/Gate passes/);
+    expect(t.calls.outputs['deterministic-failures']).toBe(1);
+    expect(recorded(t.history)).toEqual({ 'a.A::unit': 'P', 'a.IT::integration': 'F' });
+  });
+
+  test.each([
+    ['junit.xml', 'build/test-results/test/TEST-B.xml'],
+    ['test-results/junit.xml', 'results.xml'],
+    ['surefire-reports/TEST-A.xml', 'target/surefire-reports/TEST-B.xml'],
+    ['target/failsafe-reports/TEST-A.xml', 'build/test-results/it/TEST-B.xml'],
+  ])('a failure is found whichever of %s and %s holds it', async (first, second) => {
+    for (const failing of [first, second]) {
+      fs.rmSync(rel(first), { force: true });
+      fs.rmSync(rel(second), { force: true });
+      fs.rmSync(rel('history.json'), { force: true });
+      const t = setup({
+        command: () => {
+          write(first, junit('A', { a: failing === first ? 'fail' : 'pass' }));
+          write(second, junit('B', { b: failing === second ? 'fail' : 'pass' }));
+          return 1;
+        },
+      });
+      await t.go();
+
+      expect(t.calls.failed).toHaveLength(1);
+      expect(t.calls.outputs['deterministic-failures']).toBe(1);
+      expect(recorded(t.history)).toEqual(
+        failing === first ? { 'A::a': 'F', 'B::b': 'P' } : { 'A::a': 'P', 'B::b': 'F' }
+      );
+    }
+  });
+
+  test('a report written to two locations is one sample per test', async () => {
+    const t = setup({
+      command: () => {
+        write('junit.xml', junit('S', { t: 'pass', u: 'fail' }));
+        write('test-results/junit.xml', junit('S', { t: 'pass', u: 'fail' }));
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(recorded(t.history)).toEqual({ 'S::t': 'P', 'S::u': 'F' });
+    expect(t.calls.outputs['deterministic-failures']).toBe(1);
     expect(t.calls.warnings).toEqual([
-      `1 more result file from this run found in another location and not part of this gate: ${rel('target', 'surefire-reports', 'TEST-A.xml')}. ` +
-        'Without "result-file" only the first location that has results is read; list every ' +
-        'location in "result-file" to gate on all of them.',
+      '2 test ids appear(s) more than once in the results; each is counted once for this run, ' +
+        'as failed if any of its entries failed: S::t, S::u.',
     ]);
+  });
+
+  test('a location that holds only reports of an earlier run is left alone', async () => {
+    write('results.xml', junit('Old', { gone: 'fail' }));
+    age('results.xml');
+    write('target/failsafe-reports/TEST-Old.xml', junit('OldIT', { gone: 'fail' }));
+    age('target/failsafe-reports/TEST-Old.xml');
+    const t = setup({
+      command: () => {
+        write('target/failsafe-reports/TEST-New.xml', junit('NewIT', { it: 'pass' }));
+        write('junit.xml', junit('New', { a: 'pass' }));
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.calls.failed).toEqual([]);
+    expect(recorded(t.history)).toEqual({ 'New::a': 'P', 'NewIT::it': 'P' });
+    // Only the leftover next to a fresh report is worth a warning.
+    expect(t.calls.warnings).toEqual([
+      '1 result file not written by this run of the test command (left over from an earlier ' +
+        `run) and not part of this gate: ${rel('target', 'failsafe-reports', 'TEST-Old.xml')}.`,
+    ]);
+  });
+});
+
+describe('reports without test cases', () => {
+  const EMPTY = '<testsuite name="empty"></testsuite>';
+
+  test('one empty report is named', async () => {
+    const t = setup({
+      resultFile: 'junit.xml',
+      command: () => {
+        write('junit.xml', EMPTY);
+        return 0;
+      },
+    });
+    await t.go();
+
+    const named = `result file "${rel('junit.xml')}"`;
+    expect(t.calls.failed).toEqual([]);
+    expect(t.calls.warnings).toEqual([`No test cases parsed from ${named}.`]);
+    expect(t.calls.info).toContain(
+      `No test cases were parsed from ${named}, so there is nothing to fail on. Gate passes.`
+    );
+  });
+
+  test('several empty reports are not called "the result file"', async () => {
+    const t = setup({
+      resultFile: 'reports/*.xml',
+      command: () => {
+        write('reports/a.xml', EMPTY);
+        write('reports/b.xml', EMPTY);
+        write('reports/c.xml', EMPTY);
+        return 0;
+      },
+    });
+    await t.go();
+
+    const named =
+      'the 3 result files ' +
+      `(${rel('reports', 'a.xml')}, ${rel('reports', 'b.xml')}, ${rel('reports', 'c.xml')})`;
+    expect(t.calls.failed).toEqual([]);
+    expect(t.calls.warnings).toEqual([`No test cases parsed from ${named}.`]);
+    expect(t.calls.info).toContain(
+      `No test cases were parsed from ${named}, so there is nothing to fail on. Gate passes.`
+    );
+    expect(t.calls.info.join('\n')).not.toMatch(/the result file\b(?!s)/);
+  });
+
+  test('a non-zero exit with several empty reports names them too', async () => {
+    const t = setup({
+      command: () => {
+        write('target/surefire-reports/TEST-A.xml', EMPTY);
+        write('target/surefire-reports/TEST-B.xml', EMPTY);
+        return 2;
+      },
+    });
+    await t.go();
+
+    expect(t.calls.failed).toEqual([
+      'Gate failed: test command exited 2 but no test cases were parsed from the 2 result files ' +
+        `(${rel('target', 'surefire-reports', 'TEST-A.xml')}, ${rel('target', 'surefire-reports', 'TEST-B.xml')}), ` +
+        'so nothing in the results explains the failure. The command may have crashed, failed ' +
+        'to build or been killed.',
+    ]);
+  });
+});
+
+describe('a result file too large to read', () => {
+  /** Run the gate on a small report whose size is reported as `size` bytes. */
+  async function runWithSize(size) {
+    const t = setup({
+      resultFile: 'junit.xml',
+      command: () => {
+        write('junit.xml', junit('A', { a: 'pass' }));
+        return 0;
+      },
+    });
+    const realStat = fs.statSync;
+    jest.spyOn(fs, 'statSync').mockImplementation((target, ...rest) => {
+      const stat = realStat(target, ...rest);
+      if (String(target) === rel('junit.xml')) stat.size = size;
+      return stat;
+    });
+    const read = jest.spyOn(fs, 'readFileSync');
+    await t.go();
+    const wasRead = read.mock.calls.some(([target]) => String(target) === rel('junit.xml'));
+    jest.restoreAllMocks();
+    return { ...t, wasRead };
+  }
+
+  test('the limit is 256 MiB', () => {
+    expect(MAX_RESULT_FILE_BYTES).toBe(256 * 1024 * 1024);
+  });
+
+  test('a file over the limit is refused without being read', async () => {
+    const t = await runWithSize(MAX_RESULT_FILE_BYTES + 1);
+
+    expect(t.calls.failed).toEqual([
+      `Result file "${rel('junit.xml')}" is too large to read (268435457 bytes; the limit is ` +
+        '268435456 bytes).',
+    ]);
+    expect(t.wasRead).toBe(false);
+    expect(t.calls.outputs['exit-code']).toBe(0);
+    expect(fs.existsSync(t.history)).toBe(false);
+  });
+
+  test('a file of exactly the limit is read', async () => {
+    const t = await runWithSize(MAX_RESULT_FILE_BYTES);
+
+    expect(t.calls.failed).toEqual([]);
+    expect(t.wasRead).toBe(true);
+    expect(recorded(t.history)).toEqual({ 'A::a': 'P' });
   });
 });
 

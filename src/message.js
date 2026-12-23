@@ -49,6 +49,9 @@ const MIN_HEX_LENGTH = 7;
 
 const NUMBER_RE = /\d+(?:\.\d+)*/g;
 
+/** Every placeholder as it is written into a message, the quoted ones with their quotes. */
+const PLACEHOLDER_RE = /"<STR>"|'<STR>'|`<STR>`|<(?:TS|UUID|ADDR|TMP|N|HEX|NUM)>/g;
+
 function isHighSurrogate(code) {
   return code >= 0xd800 && code <= 0xdbff;
 }
@@ -87,6 +90,19 @@ function looksLikeHexId(group) {
   return group.length >= MIN_HEX_LENGTH && /\d/.test(group) && /[a-fA-F]/.test(group);
 }
 
+/**
+ * Where to cut `text` so that at most `max` characters are left and no
+ * placeholder is cut in two: `max`, or the start of the placeholder that
+ * reaches across it.
+ */
+function cutPoint(text, max) {
+  for (const match of text.matchAll(PLACEHOLDER_RE)) {
+    if (match.index >= max) break;
+    if (match.index + match[0].length > max) return match.index;
+  }
+  return max;
+}
+
 function replaceHexIds(text) {
   return text.replace(HEX_GROUPS_RE, (match) =>
     match.split('-').some(looksLikeHexId) ? '<HEX>' : match
@@ -110,7 +126,8 @@ function replaceHexIds(text) {
  *   9. remaining numbers                -> <NUM>
  *
  * and the result is cut to MAX_MESSAGE_LENGTH characters, never in the middle
- * of a placeholder or of a surrogate pair, and without trailing white space.
+ * of a placeholder (a quoted one includes its quotes) or of a surrogate pair,
+ * and without trailing white space.
  *
  * @param {unknown} message
  * @returns {string}
@@ -132,10 +149,8 @@ function normalizeMessage(message) {
   text = text.replace(NUMBER_RE, '<NUM>');
 
   if (text.length <= MAX_MESSAGE_LENGTH) return text;
-  // Drop a placeholder that the cut left unfinished.
-  return cut(text, MAX_MESSAGE_LENGTH)
-    .replace(/<[A-Z]*$/, '')
-    .trimEnd();
+  // A placeholder that does not fit is left out as a whole.
+  return cut(text, cutPoint(text, MAX_MESSAGE_LENGTH)).trimEnd();
 }
 
 module.exports = { normalizeMessage, MAX_INPUT_LENGTH, MAX_MESSAGE_LENGTH };

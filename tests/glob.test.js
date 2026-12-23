@@ -8,22 +8,24 @@ const { expandGlob, hasMagic, GlobError, MAX_DIRECTORIES, MAX_DEPTH } = require(
 
 /**
  * An in-memory directory tree. `tree` maps a name to a nested object (a
- * directory), to 'link' (a symbolic link to a directory) or to anything else
- * (a file). Returns a listDir for expandGlob plus the directories it was asked
- * for.
+ * directory), to 'link' or ['link', { ... }] (a symbolic link to a directory,
+ * the second with the contents of that directory) or to anything else (a
+ * file). As with fs.readdirSync, a link is not reported as a directory.
+ * Returns a listDir for expandGlob plus the directories it was asked for.
  */
 function fakeFs(tree, sep = '/') {
   const listed = [];
   const entry = (name, value) => ({
     name,
-    isDirectory: () => typeof value === 'object',
-    isSymbolicLink: () => value === 'link',
+    isDirectory: () => typeof value === 'object' && !Array.isArray(value),
+    isSymbolicLink: () => value === 'link' || Array.isArray(value),
   });
+  const target = (value) => (Array.isArray(value) ? value[1] : value);
   const listDir = (dir) => {
     listed.push(dir);
     let node = tree;
     for (const part of dir.split(sep).filter((p) => p && p !== '.')) {
-      node = node && typeof node === 'object' ? node[part] : undefined;
+      node = node && typeof node === 'object' ? target(node[part]) : undefined;
     }
     if (!node || typeof node !== 'object') return [];
     return Object.keys(node)
@@ -122,6 +124,35 @@ describe('expandGlob', () => {
     // Naming them is still possible.
     expect(expand('node_modules/*/TEST-*.xml')).toEqual(['node_modules/pkg/TEST-dep.xml']);
     expect(expand('.git/TEST-*.xml')).toEqual(['.git/TEST-git.xml']);
+  });
+
+  test('"*" goes through a symbolic link to a directory, "**" does not', () => {
+    const tree = {
+      modules: {
+        real: { 'TEST-real.xml': 1 },
+        linked: ['link', { 'TEST-linked.xml': 1, deeper: { 'TEST-deep.xml': 1 } }],
+        'TEST-link.xml': ['link', {}],
+      },
+    };
+    const run = (pattern) => {
+      const { listDir, listed } = fakeFs(tree);
+      return { found: expandGlob(pattern, { listDir, platform: 'linux' }), listed };
+    };
+
+    // A segment with a wildcard may name the link, like a plain segment can.
+    expect(run('modules/*/TEST-*.xml').found).toEqual([
+      'modules/linked/TEST-linked.xml',
+      'modules/real/TEST-real.xml',
+    ]);
+    expect(run('modules/l?nked/*/TEST-*.xml').found).toEqual([
+      'modules/linked/deeper/TEST-deep.xml',
+    ]);
+    expect(run('modules/linked/TEST-*.xml').found).toEqual(['modules/linked/TEST-linked.xml']);
+
+    // "**" stays out of it, so that a link back up the tree cannot make it loop.
+    const everywhere = run('modules/**/TEST-*.xml');
+    expect(everywhere.found).toEqual(['modules/TEST-link.xml', 'modules/real/TEST-real.xml']);
+    expect(everywhere.listed).not.toContain('modules/linked');
   });
 
   test('a trailing "**" means every file below', () => {

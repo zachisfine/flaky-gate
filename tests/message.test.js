@@ -153,7 +153,7 @@ describe('normalizeMessage', () => {
     test('the cut never splits a placeholder', () => {
       expect(normalizeMessage('y'.repeat(197) + '12345')).toBe('y'.repeat(197));
       expect(normalizeMessage('z'.repeat(194) + ' "quoted string" and more text')).toBe(
-        'z'.repeat(194) + ' "'
+        'z'.repeat(194)
       );
       for (let pad = 180; pad <= 200; pad += 1) {
         const out = normalizeMessage(`${'p'.repeat(pad)} 12 2024-01-02T03:04:05 5ms 99`);
@@ -161,6 +161,38 @@ describe('normalizeMessage', () => {
         expect(out).not.toMatch(/<[A-Z]*$/);
         expect(out).toBe(out.trimEnd());
       }
+    });
+
+    test.each([
+      ['"', '"abc"', '"<STR>"'],
+      ["'", "'abc'", "'<STR>'"],
+      ['`', '`abc`', '`<STR>`'],
+    ])('a quoted placeholder is kept with both %s or left out', (_quote, value, placeholder) => {
+      // The placeholder is 7 characters and follows `pad` characters and a space.
+      for (let pad = 185; pad <= 200; pad += 1) {
+        const out = normalizeMessage(`${'x'.repeat(pad)} ${value} rest of it`);
+        const fits = pad + 1 + placeholder.length <= MAX_MESSAGE_LENGTH;
+        const whole = `${'x'.repeat(pad)} ${placeholder}`;
+        expect(out).toBe(
+          fits ? `${whole} rest of it`.slice(0, MAX_MESSAGE_LENGTH).trimEnd() : 'x'.repeat(pad)
+        );
+        expect(out.length).toBeLessThanOrEqual(MAX_MESSAGE_LENGTH);
+        expect(out).not.toMatch(/[^>]["'`]$|<[A-Z]*$|["'`]<STR>$/);
+      }
+      // The two lengths at which the closing quote, then everything after the
+      // opening quote, used to be lost.
+      expect(normalizeMessage(`${'x'.repeat(193)} ${value} rest of it`)).toBe('x'.repeat(193));
+      expect(normalizeMessage(`${'x'.repeat(194)} ${value} rest of it`)).toBe('x'.repeat(194));
+      expect(normalizeMessage(`${'x'.repeat(192)} ${value} rest of it`)).toBe(
+        `${'x'.repeat(192)} ${placeholder}`
+      );
+    });
+
+    test('a quote that is not part of a placeholder is ordinary text at the cut', () => {
+      expect(normalizeMessage(`${'x'.repeat(198)} "unfinished`)).toBe(`${'x'.repeat(198)} "`);
+      expect(normalizeMessage(`${'x'.repeat(191)} a < b and more text`)).toBe(
+        `${'x'.repeat(191)} a < b an`
+      );
     });
 
     test('the result never ends in white space', () => {

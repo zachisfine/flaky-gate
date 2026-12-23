@@ -34,7 +34,7 @@ const MAX_BODY_LENGTH = 64 * 1024;
 /** Separator between the names of nested suites in a test id. */
 const SUITE_SEPARATOR = ' > ';
 
-/** `status` values of a `<testcase>` that mean the test did not run. */
+/** `status` values of a `<testcase>`, in lower case, that mean the test did not run. */
 const SKIPPED_STATUSES = new Set(['skipped', 'notrun', 'disabled', 'ignored']);
 
 /** `message` attribute values that only repeat the outcome and say nothing about the cause. */
@@ -77,10 +77,24 @@ function nonBlankLines(text) {
 }
 
 /**
+ * True for a line that only names the test: its name, or `<class>::<name>`,
+ * optionally followed by a description of its data set in parentheses.
+ */
+function namesTest(line, testName) {
+  if (!testName) return false;
+  if (line === testName) return true;
+  const at = line.indexOf(`::${testName}`);
+  if (at === -1) return false;
+  const rest = line.slice(at + 2 + testName.length);
+  return rest === '' || rest.startsWith(' (');
+}
+
+/**
  * The line that says why a test failed: the `message` attribute unless it is
  * empty or only repeats the outcome, otherwise the first line of the element
  * body that is neither test-runner framing nor the name of the test itself
- * (PHPUnit starts the body with `Class::test`).
+ * (PHPUnit starts the body with `Class::test`, followed for a test with a data
+ * provider by the data in parentheses, which the `name` attribute leaves out).
  *
  * @param {object} element   the <failure> / <error> element
  * @param {string} [testName]  name of the test the element belongs to
@@ -91,9 +105,7 @@ function failureMessage(element, testName) {
   if (fromAttribute && !GENERIC_MESSAGES.has(fromAttribute.toLowerCase())) return fromAttribute;
 
   const bodyLines = nonBlankLines(element.text.slice(0, MAX_BODY_LENGTH));
-  const isHeading = (line) =>
-    GO_FRAMING_RE.test(line) ||
-    Boolean(testName && (line === testName || line.endsWith(`::${testName}`)));
+  const isHeading = (line) => GO_FRAMING_RE.test(line) || namesTest(line, testName);
   return bodyLines.find((line) => !isHeading(line)) || bodyLines[0] || fromAttribute;
 }
 
@@ -106,10 +118,11 @@ function failureDetail(element, fallbackType, testName) {
 }
 
 /**
- * Identity of a test: `<context>::<name>`. The context is the class name the
- * reporter gives; without one, the names of the enclosing suites, and failing
- * that the source file. Two tests with the same name in different suites or
- * files therefore get different ids.
+ * Identity of a test: `<context>::<name>`. The context is the first of these
+ * that is not empty: the `classname`, `class` and `suite` attributes of the
+ * test case, the names of the enclosing suites, the `file` attribute of the
+ * test case and that of the nearest enclosing suite that has one. Two tests
+ * with the same name in different suites or files therefore get different ids.
  */
 function testId(testcase, suite) {
   const { attrs } = testcase;

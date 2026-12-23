@@ -140,13 +140,17 @@ describe('reporter fixtures', () => {
       ['Tests.Unit.CartTest::testAdd', 'pass'],
       ['Tests.Unit.CartTest::testTotal with data set "empty"', 'pass'],
       ['Tests.Unit.CartTest::testTotal with data set "taxed"', 'fail'],
+      ['Tests.Unit.CartTest::testDiscount with data set #0', 'pass'],
+      ['Tests.Unit.CartTest::testDiscount with data set #1', 'fail'],
       ['Tests.Unit.MoneyTest::testAdd', 'error'],
       ['Tests.Unit.MoneyTest::testRound', 'skipped'],
     ]);
     // The counters of the enclosing suites are accounted for by the test cases.
     expect(tests.some((t) => t.id.includes('(suite'))).toBe(false);
     expect(tests[2].message).toBe('Failed asserting that <NUM> matches expected <NUM>.');
-    expect(tests[3]).toMatchObject({
+    // The heading of a data-provider test carries the data, which the name does not.
+    expect(tests[4].message).toBe('Failed asserting that false is true.');
+    expect(tests[5]).toMatchObject({
       message: 'DivisionByZeroError: Division by zero',
       failureType: 'DivisionByZeroError',
     });
@@ -319,6 +323,49 @@ describe('failure message and type', () => {
     expect(selfClosing).toEqual(openClose);
   });
 
+  test.each([
+    ['the name alone', 'testA with data set #0'],
+    ['class and name', 'FooTest::testA with data set #0'],
+    ['class, name and the data', 'FooTest::testA with data set #0 (1, 2)'],
+    ['a namespaced class, name and the data', 'App\\Tests\\FooTest::testA with data set #0 (1, 2)'],
+    [
+      'data with parentheses and line-like text',
+      "FooTest::testA with data set #0 ('a (b)', 'c::d')",
+    ],
+  ])('a heading that only names the test is passed over: %s', (_what, heading) => {
+    const record = only(
+      suite(
+        '<testcase name="testA with data set #0" class="FooTest" classname="FooTest">' +
+          `<failure type="E">${heading}\nFailed asserting that false is true.</failure></testcase>`
+      )
+    );
+    expect(record.message).toBe('Failed asserting that false is true.');
+  });
+
+  test.each([
+    'FooTest::testA with data set #01 failed',
+    'FooTest::testA with data set #0: expected 1',
+    'see FooTest::testAB',
+  ])('a line that says more than the name of the test is the message: %s', (line) => {
+    const record = only(
+      suite(
+        '<testcase name="testA with data set #0" classname="FooTest">' +
+          `<failure type="E">${line}\nsecond line</failure></testcase>`
+      )
+    );
+    expect(record.message).toBe(normalizeMessage(line));
+  });
+
+  test('a body that is nothing but the heading still gives a message', () => {
+    const record = only(
+      suite(
+        '<testcase name="testA" classname="FooTest">' +
+          '<failure type="E">FooTest::testA (1, 2)</failure></testcase>'
+      )
+    );
+    expect(record.message).toBe('FooTest::testA (<NUM>, <NUM>)');
+  });
+
   test('a later sibling is not mistaken for the content of a self-closing failure', () => {
     const record = only(
       suite(
@@ -403,6 +450,39 @@ describe('failure message and type', () => {
       'pass',
       'fail',
     ]);
+  });
+
+  test.each([
+    'skipped',
+    'notrun',
+    'disabled',
+    'ignored',
+    'Skipped',
+    'NOTRUN',
+    'Disabled',
+    ' ignored ',
+  ])('status="%s" means the test did not run', (status) => {
+    expect(only(suite(`<testcase name="a" status="${status}"/>`)).outcome).toBe('skipped');
+    // What the test case holds still decides first.
+    expect(
+      only(suite(`<testcase name="a" status="${status}"><failure>x</failure></testcase>`)).outcome
+    ).toBe('fail');
+    expect(
+      only(suite(`<testcase name="a" status="${status}"><error>x</error></testcase>`)).outcome
+    ).toBe('error');
+  });
+
+  test.each(['run', 'passed', 'success', 'skip', 'not run', ''])(
+    'status="%s" is not a skip',
+    (status) => {
+      expect(only(suite(`<testcase name="a" status="${status}"/>`)).outcome).toBe('pass');
+    }
+  );
+
+  test('a tag with something between "/" and ">" is malformed, with the place of the "/"', () => {
+    expect(() => parseJunit('<testsuite><testcase name="a" /x></testsuite>')).toThrow(
+      new Error('malformed XML: Expected ">" after "/" in the <testcase> tag (line 1, column 31)')
+    );
   });
 });
 
