@@ -464,6 +464,37 @@ describe('command that cannot be started', () => {
       expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
     }
   );
+
+  test('a working directory that cannot be inspected is reported with the real cause', async () => {
+    const workdir = path.join(tmp, 'wd');
+    fs.mkdirSync(workdir);
+    const t = setup({ inputs: { workdir }, env: { PATH: NO_BASH_PATH }, command: () => 0 });
+    const realStat = fs.statSync;
+    const denied = `EACCES: permission denied, stat '${workdir}'`;
+    jest.spyOn(fs, 'statSync').mockImplementation((file, ...rest) => {
+      if (String(file) === workdir) throw Object.assign(new Error(denied), { code: 'EACCES' });
+      return realStat(file, ...rest);
+    });
+    try {
+      await t.go();
+    } finally {
+      jest.restoreAllMocks();
+    }
+
+    expect(t.spawn.calls).toEqual([]);
+    expect(t.core.calls.failed).toEqual([
+      `Test command could not be started: "run-tests --all" (workdir: ${workdir}, shell: sh): ` +
+        `the working directory "${workdir}" could not be inspected: ${denied}`,
+    ]);
+    expect(t.core.calls.failed[0]).not.toContain('does not exist');
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs).toEqual({
+      'exit-code': NO_EXIT_CODE,
+      'flaky-count': 0,
+      'deterministic-failures': 0,
+      'quarantined-count': 0,
+    });
+  });
 });
 
 describe('non-zero exit not explained by the results', () => {
@@ -1153,6 +1184,95 @@ describe('result file location that cannot be inspected', () => {
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.info).toContain(`Parsed 1 tests from ${path.join(tmp, 'results.xml')}`);
     expect(fs.existsSync(t.paths.history)).toBe(true);
+    // The location that was skipped is named in the log.
+    expect(t.core.calls.warnings).toEqual([
+      `Could not read result directory "${surefire}": ` +
+        `EACCES: permission denied, scandir '${surefire}'. Results there, if any, are not part ` +
+        `of this gate; it uses "${path.join(tmp, 'results.xml')}".`,
+    ]);
+  });
+
+  test('no warning about skipped locations when every location could be inspected', async () => {
+    const t = setup({
+      inputs: { 'result-file': '' },
+      command: () => {
+        writeResults(path.join(tmp, 'results.xml'), [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test('a stale file elsewhere does not hide a location that cannot be inspected', async () => {
+    const stale = path.join(tmp, 'junit.xml');
+    const surefire = path.join(tmp, 'surefire-reports');
+    writeResults(stale, [{ name: 'a' }]);
+    const t = setup({
+      inputs: { 'result-file': '' },
+      command: () => {
+        writeResults(path.join(surefire, 'TEST-a.xml'), [{ name: 'a', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    denyAccessTo(surefire);
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(`Result file "${stale}" is stale`);
+    expect(t.core.calls.failed[0]).toMatch(
+      /Refusing to gate on results from an earlier run\. The results of this run may be elsewhere: /
+    );
+    expect(
+      t.core.calls.failed[0].endsWith(
+        `could not read result directory "${surefire}": ` +
+          `EACCES: permission denied, scandir '${surefire}'.`
+      )
+    ).toBe(true);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(1);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+
+  test('a stale file with every location inspected says nothing about other locations', async () => {
+    const stale = path.join(tmp, 'junit.xml');
+    writeResults(stale, [{ name: 'a' }]);
+    const t = setup({ inputs: { 'result-file': '' }, command: () => 1 });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(
+      t.core.calls.failed[0].endsWith('Refusing to gate on results from an earlier run.')
+    ).toBe(true);
+  });
+
+  test('every location that cannot be inspected is named, not only the first', async () => {
+    const results = path.join(tmp, 'test-results');
+    const surefire = path.join(tmp, 'surefire-reports');
+    const t = setup({ inputs: { 'result-file': '' }, command: () => 0 });
+    const inside = (file, dir) => String(file) === dir || String(file).startsWith(dir + path.sep);
+    const realStat = fs.statSync;
+    const realReaddir = fs.readdirSync;
+    jest.spyOn(fs, 'statSync').mockImplementation((file, ...rest) => {
+      if (inside(file, results) || inside(file, surefire)) throw eacces('stat', file);
+      return realStat(file, ...rest);
+    });
+    jest.spyOn(fs, 'readdirSync').mockImplementation((file, ...rest) => {
+      if (inside(file, results) || inside(file, surefire)) throw eacces('scandir', file);
+      return realReaddir(file, ...rest);
+    });
+    await t.go();
+    jest.restoreAllMocks();
+
+    const file = path.join(results, 'junit.xml');
+    expect(t.core.calls.failed).toEqual([
+      `Could not read result directory "${surefire}" (test command exited 0): ` +
+        `EACCES: permission denied, scandir '${surefire}'. ` +
+        `Also could not read result file "${file}": EACCES: permission denied, stat '${file}'`,
+    ]);
   });
 
   test('a path that is unreadable only before the command runs is simply not snapshotted', async () => {

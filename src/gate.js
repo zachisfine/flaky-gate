@@ -197,9 +197,7 @@ async function runCommand({ core, spawn, env, platform }, inputs) {
   try {
     // spawn reports a missing working directory as "spawn <shell> ENOENT",
     // which reads as if the shell were missing.
-    if (!isDirectory(workdir)) {
-      throw new Error(`the working directory "${workdir}" does not exist or is not a directory`);
-    }
+    checkWorkdir(workdir);
     code = await waitForCommand(spawn, shell.file, shell.args, {
       ...shell.options,
       cwd: workdir,
@@ -246,6 +244,29 @@ function isDirectory(file) {
     return fs.statSync(file).isDirectory();
   } catch {
     return false;
+  }
+}
+
+/**
+ * Throw unless `workdir` is a directory the command can be started in. Only an
+ * absent path is reported as not existing; any other failure to look (EACCES,
+ * EIO, ...) is reported with its own cause.
+ */
+function checkWorkdir(workdir) {
+  let stat;
+  try {
+    stat = fs.statSync(workdir);
+  } catch (e) {
+    if (e && ABSENT_CODES.has(e.code)) stat = null;
+    else {
+      throw new Error(
+        `the working directory "${workdir}" could not be inspected: ${errorMessage(e)}`,
+        { cause: e }
+      );
+    }
+  }
+  if (!stat || !stat.isDirectory()) {
+    throw new Error(`the working directory "${workdir}" does not exist or is not a directory`);
   }
 }
 
@@ -302,10 +323,19 @@ function isStale(stat, before, startedAt) {
   return Boolean(unchanged) || stat.mtimeMs < startedAt - MTIME_TOLERANCE_MS;
 }
 
+/** One location that could not be inspected, for an error or warning message. */
+function describeProblem({ kind, file, error }) {
+  return `result ${kind} "${file}": ${errorMessage(error)}`;
+}
+
 /**
  * Find the result file written by this run. Throws a GateError when there is
  * none, when a candidate location could not be inspected and no result file
  * was found elsewhere, or when the only files present predate the command.
+ * Every error names the locations that could not be inspected.
+ *
+ * Returns { file, problems }: the result file, and the candidate locations
+ * that could not be inspected while it was found elsewhere.
  */
 function locateResultFile(inputs, snapshot, startedAt, exitCode) {
   const problems = [];
@@ -316,10 +346,11 @@ function locateResultFile(inputs, snapshot, startedAt, exitCode) {
   if (existing.length === 0) {
     if (problems.length > 0) {
       // Something may well be there: say what went wrong instead of "not found".
-      const { kind, file, error } = problems[0];
+      const [{ kind, file, error }, ...others] = problems;
       throw new GateError(
         `Could not read result ${kind} "${file}" (test command ${describeExit(exitCode)}): ` +
-          errorMessage(error)
+          errorMessage(error) +
+          others.map((p) => `. Also could not read ${describeProblem(p)}`).join('')
       );
     }
     if (inputs.resultFile && isDirectory(inputs.resultFile)) {
@@ -344,10 +375,16 @@ function locateResultFile(inputs, snapshot, startedAt, exitCode) {
       `Result file "${file}" is stale: it was not written by this run of the test command ` +
         `(last modified ${new Date(stat.mtimeMs).toISOString()}, command started ` +
         `${new Date(startedAt).toISOString()} and ${describeExit(exitCode)}). ` +
-        'Refusing to gate on results from an earlier run.'
+        'Refusing to gate on results from an earlier run.' +
+        // The results of this run may be in a place that could not be searched.
+        (problems.length > 0
+          ? ' The results of this run may be elsewhere: ' +
+            problems.map((p) => `could not read ${describeProblem(p)}`).join('; ') +
+            '.'
+          : '')
     );
   }
-  return fresh.file;
+  return { file: fresh.file, problems };
 }
 
 function parseResultFile(resultFile, parse) {
@@ -476,7 +513,13 @@ async function gate(deps, outputs) {
   core.info(`Test command ${describeExit(exitCode)}.`);
 
   // --- 2. Locate and parse the results this run wrote ---
-  const resultFile = locateResultFile(inputs, snapshot, startedAt, exitCode);
+  const { file: resultFile, problems } = locateResultFile(inputs, snapshot, startedAt, exitCode);
+  for (const problem of problems) {
+    core.warning(
+      `Could not read ${describeProblem(problem)}. Results there, if any, are not part of ` +
+        `this gate; it uses "${resultFile}".`
+    );
+  }
   const tests = parseResultFile(resultFile, parse);
   if (tests.length === 0) {
     core.warning('No test cases parsed from result file.');
