@@ -168,6 +168,32 @@ describe('action entry point', () => {
     expect(fs.existsSync(r.files.history)).toBe(false);
   });
 
+  // cmd.exe has no way to end without an exit code, so these two need a POSIX shell.
+  const posixTest = IS_WINDOWS ? test.skip : test;
+
+  posixTest('a command killed by a signal is reported as killed, not as "exited -1"', () => {
+    fs.writeFileSync(path.join(tmp, 'junit.xml'), PASSING);
+    const r = runAction({ command: 'kill -9 $$' });
+
+    expect(r.status).toBe(1);
+    expect(r.outputs['exit-code']).toBe('-1');
+    expect(r.log).toContain('Test command was terminated by a signal without an exit code.');
+    expect(r.log).toMatch(
+      /::error::Result file ".*junit\.xml" is stale: .* and was terminated by a signal without an exit code\)/
+    );
+    expect(r.log).not.toMatch(/exited -1/);
+  });
+
+  posixTest('a command killed after writing failing results says so in the pass message', () => {
+    const r = runAction({ command: `${testCommand('write.js', FAILING, 0)} && kill -9 $$` });
+
+    expect(r.outputs['exit-code']).toBe('-1');
+    expect(r.log).toContain(
+      'Test command was terminated by a signal without an exit code with 1 failing test(s): '
+    );
+    expect(r.log).not.toMatch(/exited -1/);
+  });
+
   test('a working directory that does not exist fails with a clear message', () => {
     const r = runAction({
       command: testCommand('pass.js', PASSING, 0),

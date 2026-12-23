@@ -123,6 +123,13 @@ const ONE_QUARANTINED = {
   detected: {},
 };
 
+/** No log line or error may present the "no exit code" placeholder as a real exit code. */
+function expectNoInventedExitCode(core) {
+  for (const line of [...core.calls.info, ...core.calls.failed, ...core.calls.warnings]) {
+    expect(line).not.toMatch(/exited -1/);
+  }
+}
+
 function expectAllOutputsSet(core) {
   expect(Object.keys(core.calls.outputs).sort()).toEqual(OUTPUT_NAMES);
   for (const name of OUTPUT_NAMES) {
@@ -225,7 +232,69 @@ describe('exit code of the test command', () => {
 
     expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
     expect(t.core.calls.failed).toHaveLength(1);
-    expect(t.core.calls.failed[0]).toMatch(/exited -1/);
+    expect(t.core.calls.info).toContain(
+      'Test command was terminated by a signal without an exit code.'
+    );
+    expect(t.core.calls.failed[0]).toBe(
+      'Gate failed: test command was terminated by a signal without an exit code but none of ' +
+        'the 1 parsed test(s) failed or errored, so nothing in the results explains the failure. ' +
+        'The command may have crashed, failed to build or been killed.'
+    );
+    expectNoInventedExitCode(t.core);
+  });
+
+  test('a killed command that leaves no result file is not described with an exit code', async () => {
+    const t = setup({ command: () => null });
+    await t.go();
+
+    expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(
+      'does not exist (test command was terminated by a signal without an exit code).'
+    );
+    expectNoInventedExitCode(t.core);
+  });
+
+  test('a killed command that leaves no auto-detected result file is not described with an exit code', async () => {
+    const t = setup({ inputs: { 'result-file': '' }, command: () => null });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(
+      '(test command was terminated by a signal without an exit code; looked for '
+    );
+    expectNoInventedExitCode(t.core);
+  });
+
+  test('a killed command with a leftover result file is not described with an exit code', async () => {
+    const t = setup({ command: () => null });
+    writeResults(t.paths.result, [{ name: 'a' }]);
+    age(t.paths.result);
+    await t.go();
+
+    expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(
+      /is stale: .* and was terminated by a signal without an exit code\)\. /
+    );
+    expectNoInventedExitCode(t.core);
+  });
+
+  test('a killed command whose results show a failing test says it was killed in the pass message', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return null;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.info).toContain(
+      'Test command was terminated by a signal without an exit code with 1 failing test(s): ' +
+        '0 quarantined/flaky, 1 not yet classified as deterministic failures — gate passes.'
+    );
+    expectNoInventedExitCode(t.core);
   });
 });
 
@@ -1174,6 +1243,64 @@ describe('decideGate', () => {
     });
     expect(reasons).toEqual([]);
     expect(message).toMatch(/1 not yet classified as deterministic failures — gate passes\.$/);
+  });
+
+  test('one excused and one unclassified failure are counted separately, not reported as all excused', () => {
+    const tests = [
+      { id: 'known', outcome: 'fail' },
+      { id: 'new', outcome: 'fail' },
+    ];
+    const expected =
+      'Test command exited 1 with 2 failing test(s): 1 quarantined/flaky, 1 not yet classified ' +
+      'as deterministic failures — gate passes.';
+
+    const quarantined = decideGate({
+      exitCode: 1,
+      tests,
+      detection: none,
+      quarantine: { quarantined: { known: { reason: 'manual' } } },
+      failOnFlaky: false,
+    });
+    expect(quarantined.reasons).toEqual([]);
+    expect(quarantined.message).toBe(expected);
+    expect(quarantined.message).not.toMatch(/all .* are quarantined\/flaky/);
+
+    const flaky = decideGate({
+      exitCode: 1,
+      tests,
+      detection: { flaky: [{ testId: 'known' }], deterministicFailures: [] },
+      quarantine,
+      failOnFlaky: false,
+    });
+    expect(flaky.reasons).toEqual([]);
+    expect(flaky.message).toBe(expected);
+    expect(flaky.message).not.toMatch(/all .* are quarantined\/flaky/);
+  });
+
+  test('a command killed by a signal is not described with an exit code', () => {
+    const killed = (overrides) =>
+      decideGate({
+        exitCode: NO_EXIT_CODE,
+        tests: [{ id: 'a', outcome: 'fail' }],
+        detection: none,
+        quarantine,
+        failOnFlaky: false,
+        ...overrides,
+      });
+
+    expect(killed({ tests: [] }).reasons).toEqual([
+      'Gate failed: test command was terminated by a signal without an exit code but no test ' +
+        'cases were parsed from the result file, so nothing in the results explains the failure. ' +
+        'The command may have crashed, failed to build or been killed.',
+    ]);
+    expect(killed({ quarantine: { quarantined: { a: { reason: 'manual' } } } }).message).toBe(
+      'Test command was terminated by a signal without an exit code but all 1 failing test(s) ' +
+        'are quarantined/flaky — gate passes.'
+    );
+    expect(killed().message).toBe(
+      'Test command was terminated by a signal without an exit code with 1 failing test(s): ' +
+        '0 quarantined/flaky, 1 not yet classified as deterministic failures — gate passes.'
+    );
   });
 
   test('skipped tests do not explain a non-zero exit', () => {

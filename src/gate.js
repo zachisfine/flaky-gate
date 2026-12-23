@@ -69,6 +69,16 @@ function errorMessage(e) {
   return e && e.message ? e.message : String(e);
 }
 
+/**
+ * How the command ended, for log and error messages: "exited N", or a phrase
+ * that does not invent an exit code when the command was killed by a signal.
+ */
+function describeExit(exitCode) {
+  return exitCode === NO_EXIT_CODE
+    ? 'was terminated by a signal without an exit code'
+    : `exited ${exitCode}`;
+}
+
 function readInputs(core) {
   return {
     command: core.getInput('command', { required: true }),
@@ -248,9 +258,9 @@ function locateResultFile(inputs, snapshot, startedAt, exitCode) {
   if (existing.length === 0) {
     throw new GateError(
       inputs.resultFile
-        ? `Result file "${inputs.resultFile}" does not exist (test command exited ${exitCode}). ` +
+        ? `Result file "${inputs.resultFile}" does not exist (test command ${describeExit(exitCode)}). ` +
             'Check the "result-file" input and that the command writes its results there.'
-        : `No JUnit XML result file found in "${inputs.workdir}" (test command exited ${exitCode}; ` +
+        : `No JUnit XML result file found in "${inputs.workdir}" (test command ${describeExit(exitCode)}; ` +
             `looked for ${AUTO_DETECT_PATTERNS.join(', ')}). Set the "result-file" input.`
     );
   }
@@ -261,7 +271,7 @@ function locateResultFile(inputs, snapshot, startedAt, exitCode) {
     throw new GateError(
       `Result file "${file}" is stale: it was not written by this run of the test command ` +
         `(last modified ${new Date(stat.mtimeMs).toISOString()}, command started ` +
-        `${new Date(startedAt).toISOString()} and exited ${exitCode}). ` +
+        `${new Date(startedAt).toISOString()} and ${describeExit(exitCode)}). ` +
         'Refusing to gate on results from an earlier run.'
     );
   }
@@ -322,7 +332,7 @@ function decideGate({ exitCode, tests, detection, quarantine, failOnFlaky }) {
         ? 'no test cases were parsed from the result file'
         : `none of the ${tests.length} parsed test(s) failed or errored`;
     reasons.push(
-      `Gate failed: test command exited ${exitCode} but ${parsed}, so nothing in the results ` +
+      `Gate failed: test command ${describeExit(exitCode)} but ${parsed}, so nothing in the results ` +
         'explains the failure. The command may have crashed, failed to build or been killed.'
     );
   }
@@ -335,9 +345,9 @@ function decideGate({ exitCode, tests, detection, quarantine, failOnFlaky }) {
   const excused = failing.filter((t) => flakyIds.has(t.id) || isQuarantined(quarantine, t.id));
   const message =
     excused.length === failing.length
-      ? `Test command exited ${exitCode} but all ${failing.length} failing test(s) are ` +
+      ? `Test command ${describeExit(exitCode)} but all ${failing.length} failing test(s) are ` +
         'quarantined/flaky — gate passes.'
-      : `Test command exited ${exitCode} with ${failing.length} failing test(s): ` +
+      : `Test command ${describeExit(exitCode)} with ${failing.length} failing test(s): ` +
         `${excused.length} quarantined/flaky, ${failing.length - excused.length} not yet ` +
         'classified as deterministic failures — gate passes.';
   return { reasons, message };
@@ -390,7 +400,7 @@ async function gate(deps, outputs) {
   const startedAt = now();
   const exitCode = await runCommand(deps, inputs);
   outputs.exitCode = exitCode;
-  core.info(`Test command exited ${exitCode}.`);
+  core.info(`Test command ${describeExit(exitCode)}.`);
 
   // --- 2. Locate and parse the results this run wrote ---
   const resultFile = locateResultFile(inputs, snapshot, startedAt, exitCode);
