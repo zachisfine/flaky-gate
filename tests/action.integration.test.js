@@ -134,6 +134,7 @@ describe('action entry point', () => {
     const r = runAction({ command: testCommand('pass.js', PASSING, 0) });
 
     expect(r.log).toContain('All 1 parsed test(s) passed. Gate passes.');
+    expect(r.log).toContain('## Flaky Gate Report');
     expect(r.status).toBe(0);
     expect(r.outputs).toEqual({
       'exit-code': '0',

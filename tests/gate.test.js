@@ -187,7 +187,7 @@ describe('passing run', () => {
     expect(readJson(t.paths.history).commits).toHaveProperty('abc123');
   });
 
-  test('writes the report to the step summary and saves it for the post step', async () => {
+  test('writes the report to the step summary, the log and the post step state', async () => {
     const summary = path.join(tmp, 'summary.md');
     const t = setup({
       env: { GITHUB_STEP_SUMMARY: summary },
@@ -200,6 +200,8 @@ describe('passing run', () => {
 
     expect(fs.readFileSync(summary, 'utf8')).toContain('## Flaky Gate Report');
     expect(t.core.calls.state.report).toContain('## Flaky Gate Report');
+    // The log is the only place the report shows when there is no step summary and no PR comment.
+    expect(t.core.calls.info).toContain(t.core.calls.state.report);
   });
 
   test('an unwritable step summary is a warning, not a failure', async () => {
