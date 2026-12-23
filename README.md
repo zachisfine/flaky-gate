@@ -376,7 +376,7 @@ For the events in the second row `GITHUB_SHA` is the head of the default or base
 
 Two things follow for the events in the first row:
 
-- For `pull_request` the SHA is the merge commit of the pull request with its base, so a re-run after the base branch moved is a different commit.
+- For `pull_request` the SHA is the merge commit of the pull request with its base. A new run after the base branch moved (for example after another push to the pull request) tests a different commit, even when the pull request's own head did not change; re-running an existing run keeps its SHA.
 - If a job triggered by one of these events checks out something other than `GITHUB_SHA` (another ref, another repository), the assumption does not hold for it: give that job [a history of its own](#recommended-the-actions-cache), or do not rely on same-commit evidence there.
 
 ### Failure messages

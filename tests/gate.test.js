@@ -1690,6 +1690,27 @@ describe('detection scenarios', () => {
       { sha: null, outcome: 'pass' },
       { sha: null, outcome: 'fail' },
     ]);
+    // The event is "push": its SHA would name the tested code, there just is
+    // none. The note about events whose SHA does not is not for this run.
+    expect(t.core.calls.info.join('\n')).not.toMatch(/does not identify the code under test/);
+  });
+
+  test('a test added to the quarantine is stamped with the time the command started, from the injected clock', async () => {
+    const STARTED_AT = Date.UTC(2026, 0, 15, 12, 0, 0);
+    const t = nextRun({
+      now: () => STARTED_AT,
+      command: () => {
+        writeResults(t.paths.result, [fail('t')]);
+        return 1;
+      },
+    });
+    writeHistory(t.paths.history, { 'suite::t': 'PFP' });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(readJson(t.paths.quarantine).quarantined['suite::t'].addedAt).toBe(
+      new Date(STARTED_AT).toISOString()
+    );
   });
 
   test('a failed quarantine write fails the step and reports nothing as quarantined', async () => {

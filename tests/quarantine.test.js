@@ -176,6 +176,18 @@ describe('planQuarantineUpdate', () => {
     });
   });
 
+  test('a flaky test that is already quarantined keeps its entry and is not reported as added', () => {
+    const existing = { reason: 'tracked in the bug tracker', addedAt: '2026-01-01T00:00:00.000Z' };
+    const result = plan({
+      quarantined: { 'a::known': existing },
+      outcomes: { 'a::known': 'fail' },
+      flaky: [{ testId: 'a::known', evidence: { kind: 'flips', flips: 2, runs: 5 } }],
+    });
+    expect(result.next.quarantined['a::known']).toEqual(existing);
+    expect(result.added).toEqual([]);
+    expect(result.changed).toBe(false);
+  });
+
   test('does not modify the quarantine it was given', () => {
     const quarantine = { version: 1, quarantined: { 'a::gone': { reason: 'r' } } };
     const before = JSON.parse(JSON.stringify(quarantine));

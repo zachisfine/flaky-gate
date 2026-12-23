@@ -30828,6 +30828,8 @@ function planQuarantineUpdate({ quarantine, outcomes, history, flaky, now }) {
   }
 
   for (const { testId, evidence } of flaky) {
+    // classifyRun never lists a quarantined test as flaky; for any other
+    // caller, an existing entry (possibly written by hand) is not replaced.
     if (isQuarantined(next, testId)) continue;
     next.quarantined[testId] = {
       reason: `auto-detected flaky: ${describeEvidence(evidence)}`,
@@ -30888,7 +30890,7 @@ function code(text) {
 function listSection(lines, title, intro, items, render) {
   if (items.length === 0) return;
   lines.push(`### ${title}`, '');
-  if (intro) lines.push(intro, '');
+  lines.push(intro, '');
   for (const item of items.slice(0, MAX_LISTED)) lines.push(`- ${render(item)}`);
   if (items.length > MAX_LISTED) lines.push(`- ...and ${items.length - MAX_LISTED} more`);
   lines.push('');

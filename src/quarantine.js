@@ -169,6 +169,8 @@ function planQuarantineUpdate({ quarantine, outcomes, history, flaky, now }) {
   }
 
   for (const { testId, evidence } of flaky) {
+    // classifyRun never lists a quarantined test as flaky; for any other
+    // caller, an existing entry (possibly written by hand) is not replaced.
     if (isQuarantined(next, testId)) continue;
     next.quarantined[testId] = {
       reason: `auto-detected flaky: ${describeEvidence(evidence)}`,

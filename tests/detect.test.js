@@ -94,6 +94,15 @@ describe('mixedCommit', () => {
   test('never matches runs whose commit is unknown', () => {
     expect(mixedCommit(window('PF', [null, null]))).toBeNull();
   });
+
+  test('runs without a commit do not hide a mix on a known commit later in the window', () => {
+    expect(mixedCommit(window('PFPF', [null, null, 'a', 'a']))).toBe('a');
+    expect(mixedCommit(window('PPFF', [null, 'a', null, 'a']))).toBe('a');
+  });
+
+  test.each([[''], [undefined]])('a commit recorded as %p is unknown too', (sha) => {
+    expect(mixedCommit(window('PF', [sha, sha]))).toBeNull();
+  });
 });
 
 describe('flakyEvidence', () => {
@@ -132,6 +141,25 @@ describe('flakyEvidence', () => {
 
   test('a regression across two commits is not same-commit evidence', () => {
     expect(flakyEvidence(window('PPFF', ['a', 'a', 'b', 'b']), DEFAULTS)).toBeNull();
+  });
+
+  // A window that mixes events: runs recorded without a commit
+  // (pull_request_target, workflow_run, ...) next to runs of push. The threshold
+  // is out of reach, so only the same-commit rule can give evidence.
+  describe('window with runs recorded without a commit', () => {
+    const NO_FLIPS = { minRuns: 3, quarantineThreshold: 5 };
+
+    test('a pass and a failure without a commit do not stop a later same-commit mix from being found', () => {
+      expect(flakyEvidence(window('PFPF', [null, null, 'A', 'A']), NO_FLIPS)).toEqual({
+        kind: 'same-commit',
+        sha: 'A',
+      });
+    });
+
+    test('a pass and a failure without a commit are not same-commit evidence themselves', () => {
+      expect(flakyEvidence(window('PFPP', [null, null, 'A', 'A']), NO_FLIPS)).toBeNull();
+      expect(flakyEvidence(window('PFPF', [null, null, 'A', 'B']), NO_FLIPS)).toBeNull();
+    });
   });
 });
 
