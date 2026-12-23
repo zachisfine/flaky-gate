@@ -1072,6 +1072,25 @@ describe('errors after the results are parsed', () => {
     expect(t.core.calls.outputs['exit-code']).toBe(0);
   });
 
+  test('a gate failure and a failed history write are both reported, in that order', async () => {
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = setup({
+      inputs: { 'history-file': path.join(blocker, 'history.json') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 9;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(2);
+    expect(t.core.calls.failed[0]).toMatch(/^Gate failed: test command exited 9 /);
+    expect(t.core.calls.failed[1]).toMatch(/^Could not write history file /);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(9);
+  });
+
   test('an unexpected error fails the step with a prefixed message and keeps outputs', async () => {
     const core = makeCore({
       command: 'run-tests',
