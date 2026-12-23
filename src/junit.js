@@ -33,8 +33,11 @@ function normalizeMessage(msg) {
 
 /**
  * Parse JUnit XML text into normalized test records.
- * Returns { tests: Array<{id, name, classname, outcome, message, duration}> }
+ * Returns { tests: Array<{id, outcome, message, failureType}> }, one record per
+ * <testcase> element (the same id can appear more than once).
  * Outcome: 'pass' | 'fail' | 'error' | 'skipped'
+ * `message` and `failureType` describe a failure for the report only; no
+ * decision depends on them.
  */
 function parseJunit(xmlText) {
   const tests = [];
@@ -50,7 +53,6 @@ function parseJunit(xmlText) {
     const attrs = parseAttributes(attrsStr);
     const name = attrs.name || '(unnamed)';
     const classname = attrs.classname || attrs['class'] || attrs.suite || '';
-    const time = parseFloat(attrs.time || '0');
     const id = classname ? `${classname}::${name}` : name;
 
     let outcome = 'pass';
@@ -79,7 +81,7 @@ function parseJunit(xmlText) {
       }
     }
 
-    tests.push({ id, name, classname, outcome, message, failureType, duration: time });
+    tests.push({ id, outcome, message, failureType });
   }
 
   return { tests };

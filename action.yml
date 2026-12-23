@@ -1,5 +1,5 @@
 name: Flaky Gate
-description: Run a test suite, detect flaky tests, and fail only on deterministic failures.
+description: Run a test suite, detect flaky tests from recorded history, and fail on every failure that is not flaky or quarantined.
 
 inputs:
   command:
@@ -14,27 +14,27 @@ inputs:
     required: false
     default: ''
   history-file:
-    description: 'Path to JSON file tracking test outcomes across commits'
+    description: 'Path to the JSON file holding the last 20 outcomes of each test, with their commit SHAs. It must be kept between runs (see the README, for example with actions/cache) for flaky tests to be recognised; without it every failing test that is not quarantined fails the step.'
     required: false
     default: '.flaky-gate-history.json'
   quarantine-threshold:
-    description: 'Failures out of runs before a test is auto-quarantined as flaky'
+    description: 'Number of changes between pass and fail within the recorded outcomes of a test that class it as flaky. Whole number of at least 1; with 1 every plain regression counts as flaky. Mixed outcomes on the same commit always count as flaky.'
     required: false
     default: '2'
   min-runs:
-    description: 'Minimum recorded runs before quarantine logic applies'
+    description: 'Number of recorded runs of a test (this run included) needed before its pass/fail changes can class it as flaky. Whole number from 1 to 20.'
     required: false
     default: '3'
   quarantine-file:
-    description: 'Path to JSON list of quarantined (flaky) test IDs'
+    description: 'Path to the JSON file of quarantined test ids. A quarantined test that fails does not fail the step unless fail-on-flaky is set.'
     required: false
     default: '.flaky-gate-quarantine.json'
   update-quarantine:
-    description: 'Write detected flaky tests back to the quarantine file'
+    description: 'Maintain the quarantine file: add tests newly detected as flaky, release tests whose last 20 recorded runs all passed, and drop tests absent from 50 runs in a row. With false the file is only read.'
     required: false
     default: 'true'
   fail-on-flaky:
-    description: 'Fail the step when a flaky test is detected (default false)'
+    description: 'Also fail the step when a flaky or quarantined test failed in this run (default false)'
     required: false
     default: 'false'
   result-format:
@@ -50,11 +50,11 @@ outputs:
   exit-code:
     description: 'Exit code of the test command (-1 if it was not run, could not be started or was killed without one)'
   flaky-count:
-    description: 'Number of tests detected as flaky in this run'
+    description: 'Number of tests that failed in this run without blocking the gate: flaky by their history, or quarantined'
   deterministic-failures:
-    description: 'Number of non-flaky (gate-blocking) failures'
+    description: 'Number of tests that failed in this run and block the gate (not quarantined, no evidence of flakiness)'
   quarantined-count:
-    description: 'Total number of quarantined tests after this run'
+    description: 'Number of entries in the quarantine file after this run'
 
 runs:
   using: 'node24'

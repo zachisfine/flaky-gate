@@ -26,7 +26,7 @@ Add this to any workflow that runs tests:
     result-file: junit.xml
 ```
 
-That's it. Your build now fails only on **deterministic** failures. Flaky tests are detected, quarantined, and reported — but they no longer block your merge.
+A test that fails in this run fails the step unless it is quarantined or its recorded history shows that it is flaky. That history lives in a JSON file, so flaky tests are only recognised once you [keep the state files between runs](#persisting-state-between-runs). Without them every failing test blocks, exactly as it would without flaky-gate.
 
 ---
 
@@ -47,11 +47,13 @@ That's it. Your build now fails only on **deterministic** failures. Flaky tests 
 ```
 
 1. **Runs your test command** — any language, any framework, as long as it emits JUnit XML
-2. **Parses results** — normalizes failure messages (strips durations, addresses, timestamps) so identical root causes match across runs
-3. **Tracks history** — records pass/fail outcomes per test across commits in a JSON file
-4. **Detects flaky** — a test with both passing and failing history is flaky
-5. **Quarantines** — flaky tests are moved to a quarantine list; their failures don't block the build
-6. **Gates** — deterministic failures (consistent, no pass history) fail the build
+2. **Parses results** — one outcome per test for this run: pass, fail (a failure or an error) or skipped
+3. **Tracks history** — appends the outcome and the commit SHA to a bounded per-test window in a JSON file
+4. **Classifies the tests that failed in this run** — quarantined, flaky by history, or blocking
+5. **Gates** — any blocking failure fails the step; flaky and quarantined failures are reported but do not block
+6. **Maintains the quarantine** — newly detected flaky tests are added, and tests that have been stable for a whole window are released
+
+Only tests that ran in this run are considered: what an older run recorded about a test that has since been fixed, deleted or renamed never fails or excuses anything. See [How detection works](#how-detection-works).
 
 The gate **fails closed**: when it cannot trust the results, the step fails. See [When the step fails](#when-the-step-fails).
 
@@ -59,12 +61,12 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 
 ## Why flaky tests destroy your CI
 
-| Scenario            | Without flaky-gate | With flaky-gate                         |
-| ------------------- | ------------------ | --------------------------------------- |
-| 1 flaky test fails  | ❌ Build fails     | ✅ Build passes, flaky test quarantined |
-| Real bug introduced | ❌ Build fails     | ❌ Build fails (correctly)              |
-| Flaky test passes   | ✅ Build passes    | ✅ Build passes                         |
-| Team trust in CI    | Erodes over time   | Restored — red means broken             |
+| Scenario               | Without flaky-gate | With flaky-gate                         |
+| ---------------------- | ------------------ | --------------------------------------- |
+| Known flaky test fails | ❌ Build fails     | ✅ Build passes, flaky test quarantined |
+| Real bug introduced    | ❌ Build fails     | ❌ Build fails (correctly)              |
+| Flaky test passes      | ✅ Build passes    | ✅ Build passes                         |
+| Team trust in CI       | Erodes over time   | Restored — red means broken             |
 
 ---
 
@@ -103,19 +105,21 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 
 ## Inputs
 
-| Input                  | Required | Default                       | Description                                                                   |
-| ---------------------- | -------- | ----------------------------- | ----------------------------------------------------------------------------- |
-| `command`              | ✅       | —                             | Test command to run, [through a shell](#the-command-runs-in-a-shell)          |
-| `workdir`              |          | `.`                           | Working directory for the command                                             |
-| `result-file`          |          | (auto)                        | Path to the JUnit XML file the command writes; it must be written by this run |
-| `history-file`         |          | `.flaky-gate-history.json`    | Cross-run outcome history                                                     |
-| `quarantine-file`      |          | `.flaky-gate-quarantine.json` | Quarantined test list                                                         |
-| `min-runs`             |          | `3`                           | Minimum runs before quarantine applies                                        |
-| `quarantine-threshold` |          | `2`                           | Failures needed to auto-quarantine                                            |
-| `update-quarantine`    |          | `true`                        | Write newly detected flaky tests to quarantine                                |
-| `fail-on-flaky`        |          | `false`                       | Also fail on flaky tests (not just deterministic)                             |
-| `result-format`        |          | `junit`                       | Result file format. Only `junit` is supported; any other value fails the step |
-| `github-token`         |          | `''`                          | Token for posting PR report comments. Not passed on to the test command       |
+| Input                  | Required | Default                       | Description                                                                                                                                         |
+| ---------------------- | -------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command`              | ✅       | —                             | Test command to run, [through a shell](#the-command-runs-in-a-shell)                                                                                |
+| `workdir`              |          | `.`                           | Working directory for the command                                                                                                                   |
+| `result-file`          |          | (auto)                        | Path to the JUnit XML file the command writes; it must be written by this run                                                                       |
+| `history-file`         |          | `.flaky-gate-history.json`    | Recent outcomes per test. [Must be kept between runs](#persisting-state-between-runs) for flaky tests to be recognised                              |
+| `quarantine-file`      |          | `.flaky-gate-quarantine.json` | Tests whose failures do not block the gate                                                                                                          |
+| `min-runs`             |          | `3`                           | Recorded runs of a test (this run included) needed before its pass/fail flips can class it as flaky. Whole number, 1 to 20                          |
+| `quarantine-threshold` |          | `2`                           | Pass/fail flips within a test's recorded window that class it as flaky. Whole number of at least 1; `1` excuses every plain regression              |
+| `update-quarantine`    |          | `true`                        | Maintain the quarantine file: add newly detected flaky tests, release stable ones, drop tests that no longer run. `false` leaves the file untouched |
+| `fail-on-flaky`        |          | `false`                       | Also fail the step when a flaky or quarantined test failed in this run                                                                              |
+| `result-format`        |          | `junit`                       | Result file format. Only `junit` is supported; any other value fails the step                                                                       |
+| `github-token`         |          | `''`                          | Token for posting PR report comments. Not passed on to the test command                                                                             |
+
+`history-file` and `quarantine-file` are resolved against the directory the action runs in (the repository root in a normal job), not against `workdir`.
 
 ### The command runs in a shell
 
@@ -142,7 +146,7 @@ The command inherits the step's environment except for the `github-token` input 
 
 ### When the step fails
 
-Besides deterministic test failures (and flaky tests when `fail-on-flaky` is set), the step fails whenever the results cannot be trusted:
+Besides blocking test failures (and flaky or quarantined failures when `fail-on-flaky` is set), the step fails whenever the results cannot be trusted:
 
 - **The command cannot be started** — for example `workdir` does not exist or is not a directory. A `workdir` that is there but cannot be inspected is reported with the underlying error (`the working directory "<workdir>" could not be inspected: EACCES: permission denied ...`) rather than as missing.
 - **The command has more than one line on Windows** — `cmd.exe` would silently run only the first line, so nothing is run.
@@ -151,9 +155,12 @@ Besides deterministic test failures (and flaky tests when `fail-on-flaky` is set
 - **The result file cannot be read** — for example a report written by a container as another user. The error names the path and the underlying cause instead of reporting the file as missing: `Could not read result file "<path>" ...: EACCES: permission denied ...` when the file itself is unreadable, or `Could not read result directory "<dir>" ...: EACCES: permission denied ...` when a report directory searched by auto-detection cannot be listed. If another auto-detected location does hold a result file, the unreadable location is still named: in the error when that file is stale, and in a warning when it is fresh and the gate goes on to use it.
 - **The result file is stale** — it was not written by this run of the command (unchanged since before the command started, or dated before it). Stale results are never recorded in the history.
 - **`result-format` is not supported.**
+- **`min-runs` or `quarantine-threshold` is not a whole number of at least 1** — the step fails before the command runs instead of quietly using a different rule.
 - **The history or quarantine file cannot be written.**
 
-A non-zero exit that _is_ explained by failing tests is handled by the flaky/deterministic classification as usual.
+A history or quarantine file that exists but cannot be used (unreadable, not valid JSON, an older format) does not fail the step by itself: a warning names the file, it is treated as empty, and so no test is excused because of it.
+
+A non-zero exit that _is_ explained by failing tests is handled by the classification described in [How detection works](#how-detection-works).
 
 ---
 
@@ -162,11 +169,11 @@ A non-zero exit that _is_ explained by failing tests is handled by the flaky/det
 | Output                   | Description                                                                                           |
 | ------------------------ | ----------------------------------------------------------------------------------------------------- |
 | `exit-code`              | Exit code of the test command; `-1` if it was not run, could not be started or was killed without one |
-| `flaky-count`            | Tests detected as flaky this run                                                                      |
-| `deterministic-failures` | Non-flaky failures                                                                                    |
-| `quarantined-count`      | Total quarantined tests after this run                                                                |
+| `deterministic-failures` | Tests that failed in this run and block the gate (not quarantined, no evidence of flakiness)          |
+| `flaky-count`            | Tests that failed in this run and do not block the gate: flaky by history, or quarantined             |
+| `quarantined-count`      | Entries in the quarantine file after this run, whether or not those tests ran                         |
 
-All four outputs are set on every run, including when the step fails.
+All four outputs are set on every run, including when the step fails. Every test that failed in this run is counted in exactly one of `deterministic-failures` and `flaky-count`; a test that passed or was skipped is counted in neither. The step summary shows the same numbers.
 
 Use outputs in later steps:
 
@@ -177,8 +184,63 @@ Use outputs in later steps:
     command: npm test
 
 - if: steps.gate.outputs.flaky-count > 0
-  run: echo "${{ steps.gate.outputs.flaky-count }} flaky tests detected"
+  run: echo "${{ steps.gate.outputs.flaky-count }} flaky or quarantined test(s) failed"
 ```
+
+---
+
+## Persisting state between runs
+
+flaky-gate decides from two files: the history (`history-file`) and the quarantine (`quarantine-file`). A runner starts from a fresh checkout, so unless you carry those files from one run to the next, every run starts with an empty history and **every failing test blocks**. That is safe, but nothing is ever recognised as flaky.
+
+### Recommended: the Actions cache
+
+Restore the files before the gate and save them afterwards, also when the gate fails:
+
+```yaml
+- name: Restore flaky-gate state
+  uses: actions/cache/restore@v6
+  with:
+    path: |
+      .flaky-gate-history.json
+      .flaky-gate-quarantine.json
+    key: flaky-gate-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+    restore-keys: |
+      flaky-gate-${{ github.job }}-
+
+- name: Test with flaky gate
+  uses: zachisfine/flaky-gate@v1
+  with:
+    command: npm test
+    result-file: junit.xml
+
+- name: Save flaky-gate state
+  if: always()
+  uses: actions/cache/save@v6
+  with:
+    path: |
+      .flaky-gate-history.json
+      .flaky-gate-quarantine.json
+    key: flaky-gate-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+```
+
+How this works:
+
+- A cache entry cannot be overwritten, so the key is unique per run and attempt: each run saves a new entry. The exact key never exists at restore time, so `restore-keys` picks the most recent entry with the prefix.
+- `if: always()` on the save step matters: the runs in which tests fail are the ones the history needs most.
+- Re-running a failed job records a second outcome for the same commit. A test that fails and then passes on the same commit is the strongest evidence of flakiness there is.
+- Caches are scoped by branch. A run can restore entries saved on its own branch or on the default branch, and a pull request saves into a scope only that pull request can read. So run the workflow on pushes to the default branch as well: that is the history every pull request starts from, and a pull request cannot alter it.
+- Give each job its own key prefix (the example uses `github.job`; add the matrix values for a matrix job), otherwise jobs that run different test sets would share one history.
+- GitHub evicts caches that are not read for 7 days and trims the oldest ones when the repository goes over its cache quota. Losing the state is safe: the gate is simply strict again until the history has built up.
+- Add both files to `.gitignore` so they are not committed by accident.
+
+### Alternative: committing the files
+
+You can also commit one or both files, for example a hand-maintained quarantine list used with `update-quarantine: 'false'`. Know what that means before you do:
+
+- **Whoever can change the files can open the gate.** A pull request that adds a test to the quarantine file, or edits the history so that a test looks flaky, makes its own failures non-blocking. Committed state files need the same review as the workflow file itself (for example a `CODEOWNERS` rule). State kept in the cache cannot be edited by the code under test in this way.
+- The action only writes the files into the workspace. It never commits or pushes; that would be a separate step of your own, with write permission, on every run.
+- With `update-quarantine` on, the quarantine file is rewritten while a quarantined test is absent from the results, so a committed copy shows up as modified.
 
 ---
 
@@ -187,7 +249,10 @@ Use outputs in later steps:
 ```yaml
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 jobs:
   test:
@@ -202,6 +267,16 @@ jobs:
 
       - run: npm ci
 
+      - name: Restore flaky-gate state
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .flaky-gate-history.json
+            .flaky-gate-quarantine.json
+          key: flaky-gate-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            flaky-gate-${{ github.job }}-
+
       - name: Run tests with flaky gate
         id: gate
         uses: zachisfine/flaky-gate@v1
@@ -210,11 +285,20 @@ jobs:
           result-file: junit.xml
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Comment on PR if flaky tests found
-        if: steps.gate.outputs.flaky-count > 0
+      - name: Save flaky-gate state
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .flaky-gate-history.json
+            .flaky-gate-quarantine.json
+          key: flaky-gate-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Note flaky failures
+        if: always() && steps.gate.outputs.flaky-count > 0
         run: |
-          echo "⚠️ ${{ steps.gate.outputs.flaky-count }} flaky test(s) detected"
-          echo "Quarantined: ${{ steps.gate.outputs.quarantined-count }}"
+          echo "⚠️ ${{ steps.gate.outputs.flaky-count }} flaky or quarantined test(s) failed"
+          echo "Quarantined in total: ${{ steps.gate.outputs.quarantined-count }}"
 ```
 
 ---
@@ -236,55 +320,82 @@ flaky-gate works with any framework that emits JUnit XML:
 
 ## How detection works
 
-A test is **flaky** when it produces both passing and failing outcomes across recorded runs. The detector uses pure statistics — no ML, no guessing:
+Pure bookkeeping — no ML, no guessing, and the failure message is never part of the decision.
+
+### What is recorded
+
+For every test that passed or failed in a run, the history file gets one entry: the outcome and the commit SHA. A JUnit `<failure>` and an `<error>` are both a fail. Per test only the last **20** outcomes are kept (the window), so old results age out by themselves, and a test that has not appeared in the last 50 recorded runs is dropped from the file.
+
+- **Skipped tests** record nothing: a skip creates no entry, changes no state and never blocks, whatever the test did before.
+- **A test id that appears more than once in one result file** (retries, parameterised cases with the same name) counts once for that run, as failed if any of its entries failed. Passing and failing within a single run is deliberately _not_ treated as evidence of flakiness: reporters reuse one id for different cases, and a retry plugin that reruns a failing test would otherwise excuse a real failure. A warning lists the duplicated ids.
+
+### Which failures block
+
+Each test that **failed in this run** lands in exactly one group:
+
+| Group       | When                                                                 | Blocks the gate           |
+| ----------- | -------------------------------------------------------------------- | ------------------------- |
+| Quarantined | Its id is in the quarantine file                                     | Only with `fail-on-flaky` |
+| Flaky       | Not quarantined, and its history holds evidence of flakiness (below) | Only with `fail-on-flaky` |
+| Blocking    | Everything else, including any test with no history                  | Always                    |
+
+Evidence of flakiness is one of:
+
+1. **Mixed outcomes on the same commit** — the window holds both a pass and a fail recorded for one commit SHA (a re-run of the job, or two runs of the same commit). The code did not change, the outcome did.
+2. **Repeated flips** — the window holds at least `min-runs` outcomes and at least `quarantine-threshold` changes between pass and fail.
 
 ```
-Test: user.login
-  Run 1: ✅ pass
-  Run 2: ❌ fail (timeout after 5000ms)
-  Run 3: ✅ pass
-  Run 4: ❌ fail (timeout after 4800ms)
-
-  → 2 passes + 2 failures = FLAKY
-  → Quarantined after quarantine-threshold failures
+P P P P P P P P F     1 flip   → blocking   a regression after a long passing streak
+F F F F               0 flips  → blocking   consistently broken
+F                     0 flips  → blocking   first failure, no history
+P F P F               3 flips  → flaky
+F(abc123) after P(abc123)      → flaky      passed and failed on the same commit
 ```
 
-Failure messages are normalized before comparison:
+With the defaults a regression (one flip) blocks, and so does every later failure of that test until it is fixed. A fix (`F F P`) is one flip too, and since passing tests are never classified it needs no special handling.
 
-- Durations (`500ms`, `2.3s`) → `<N>`
-- Memory addresses (`0x7fff...`) → `<ADDR>`
-- Timestamps (`2026-12-22T10:30:00Z`) → `<TS>`
-- Temp paths (`/tmp/...`) → `<TMP>`
+Things to know:
 
-This means the same root cause (e.g., a timeout that varies in duration) is recognized as identical across runs.
+- **No history means strict.** The first run, a lost cache, or a history file that cannot be read all behave the same: every failing test that is not quarantined blocks.
+- **Flips cannot tell a flaky test from a twice-broken one.** A test that failed, was fixed and failed again within the window (`P F P F`, or `F P F`) has 2 flips and is classed as flaky with the default threshold. Raise `quarantine-threshold` to demand more evidence; `1` treats every plain regression as flaky and is rarely what you want.
+- **`min-runs` cannot exceed the window of 20**; a larger value switches the flip rule off (a warning says so). It does not apply to same-commit evidence.
+- **A run without a commit SHA** records its outcomes without one, and they never count as same-commit evidence.
+- History written by an earlier version of flaky-gate (totals per test instead of a window) cannot be converted, because totals do not say in which order or on which commit the outcomes happened. Such a file is discarded with a warning and rebuilt from this run on.
+
+Failure messages are shown in the report with durations, addresses, timestamps and temp paths replaced by placeholders (`<N>`, `<ADDR>`, `<TS>`, `<TMP>`). That is cosmetic only.
 
 ---
 
 ## Quarantine file
 
-Quarantined tests are stored in `.flaky-gate-quarantine.json`:
+Quarantined tests still run and are still reported; their failures just do not block (unless `fail-on-flaky` is set). The file is keyed by test id:
 
 ```json
 {
   "version": 1,
   "quarantined": {
     "user.test::login": {
-      "reason": "auto-detected flaky",
-      "addedAt": "2026-12-22T10:30:00Z"
-    }
-  },
-  "detected": {
-    "user.test::login": {
-      "runs": 5,
-      "passes": 2,
-      "failures": 3,
-      "detectedAt": "2026-12-22T10:30:00Z"
-    }
+      "reason": "auto-detected flaky: 3 pass/fail flips in the last 6 runs",
+      "addedAt": "2026-12-22T10:30:00.000Z"
+    },
+    "checkout.test::applies coupon": {}
   }
 }
 ```
 
-Commit this file to your repo so the quarantine persists across CI runs.
+You can add entries by hand; only the id is needed, in the form shown in the report (`<classname>::<name>`).
+
+With `update-quarantine: 'true'` (the default) the action maintains the file after each run:
+
+- **Added** — a test that failed in this run with evidence of flakiness.
+- **Released** — a quarantined test that passed in this run and whose whole window is passing: 20 recorded passes in a row. From then on its failures block again. Release needs the history file; without it nothing is ever released.
+- **Dropped** — an entry whose test has not appeared in the results for 50 runs in a row (deleted or renamed). The count is kept in the entry as `missedRuns` and starts over when the test shows up again. A run that parsed no tests at all, and a run in which the test was skipped, change nothing.
+
+With `update-quarantine: 'false'` the file is only read: flaky tests are still detected and excused by their history, but nothing is added, released or dropped.
+
+A quarantined test that turns into a real, permanent failure keeps being excused until it is released or you remove the entry: that is what quarantine means. The report lists every quarantined test that failed, and `fail-on-flaky: 'true'` turns those failures into a red build when you want a strict run.
+
+The file has to be [kept between runs](#persisting-state-between-runs) like the history. A file that is not valid JSON, or has no `quarantined` object, is ignored with a warning: no test is treated as quarantined.
 
 ---
 

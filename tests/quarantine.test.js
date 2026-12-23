@@ -1,0 +1,254 @@
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const {
+  EXPIRE_AFTER_MISSED_RUNS,
+  emptyQuarantine,
+  loadQuarantine,
+  isQuarantined,
+  quarantinedCount,
+  planQuarantineUpdate,
+  saveQuarantine,
+} = require('../src/quarantine');
+const { WINDOW_SIZE } = require('../src/history');
+
+const NOW = new Date('2026-12-22T10:30:00.000Z');
+const EMPTY = { version: 1, quarantined: {} };
+
+const run = (entries) => new Map(Object.entries(entries).map(([id, outcome]) => [id, { outcome }]));
+const passes = (n) => Array.from({ length: n }, () => ({ sha: null, outcome: 'pass' }));
+const historyWith = (tests) => ({
+  version: 2,
+  runs: 100,
+  tests: Object.fromEntries(
+    Object.entries(tests).map(([id, outcomes]) => [id, { lastRun: 100, outcomes }])
+  ),
+});
+
+function plan({ quarantined = {}, outcomes = {}, tests = {}, flaky = [] }) {
+  return planQuarantineUpdate({
+    quarantine: { version: 1, quarantined },
+    outcomes: run(outcomes),
+    history: historyWith(tests),
+    flaky,
+    now: NOW,
+  });
+}
+
+describe('loadQuarantine', () => {
+  let dir;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-quarantine-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function write(contents) {
+    const file = path.join(dir, 'quarantine.json');
+    fs.writeFileSync(file, typeof contents === 'string' ? contents : JSON.stringify(contents));
+    return file;
+  }
+
+  test('is empty without a notice when there is no file', () => {
+    expect(loadQuarantine('')).toEqual({ quarantine: EMPTY, notice: null });
+    expect(loadQuarantine(path.join(dir, 'missing.json'))).toEqual({
+      quarantine: EMPTY,
+      notice: null,
+    });
+  });
+
+  test('loads entries keyed by test id', () => {
+    const stored = {
+      version: 1,
+      quarantined: { 'a::t': { reason: 'known flaky', addedAt: '2026-12-01T00:00:00.000Z' } },
+    };
+    expect(loadQuarantine(write(stored))).toEqual({ quarantine: stored, notice: null });
+  });
+
+  test('accepts hand-written entries without any detail', () => {
+    const { quarantine } = loadQuarantine(write({ quarantined: { 'a::t': null, 'a::u': true } }));
+    expect(quarantine).toEqual({ version: 1, quarantined: { 'a::t': {}, 'a::u': {} } });
+  });
+
+  test('drops the "detected" map that older versions wrote', () => {
+    const { quarantine, notice } = loadQuarantine(
+      write({ version: 1, quarantined: { 'a::t': {} }, detected: { 'a::u': { detections: 4 } } })
+    );
+    expect(notice).toBeNull();
+    expect(quarantine).toEqual({ version: 1, quarantined: { 'a::t': {} } });
+  });
+
+  test.each([
+    ['invalid JSON', '{ nope', /is not valid JSON/],
+    ['an array', '[]', /does not have a "quarantined" object/],
+    [
+      'a list of ids instead of an object',
+      '{"quarantined":["a::t"]}',
+      /does not have a "quarantined" object/,
+    ],
+  ])('%s quarantines nothing and says so', (_name, contents, pattern) => {
+    const { quarantine, notice } = loadQuarantine(write(contents));
+    expect(quarantine).toEqual(EMPTY);
+    expect(notice).toMatch(pattern);
+    expect(notice).toMatch(/no test is treated as quarantined/);
+  });
+
+  test('an unreadable path quarantines nothing and says so', () => {
+    const { quarantine, notice } = loadQuarantine(dir);
+    expect(quarantine).toEqual(EMPTY);
+    expect(notice).toMatch(/could not be read/);
+  });
+
+  test('ids that collide with Object.prototype members are not quarantined by accident', () => {
+    const { quarantine } = loadQuarantine(write({ quarantined: { 'a::t': {} } }));
+    expect(isQuarantined(quarantine, 'constructor')).toBe(false);
+    expect(isQuarantined(quarantine, 'toString')).toBe(false);
+    expect(isQuarantined(quarantine, 'a::t')).toBe(true);
+    expect(quarantinedCount(quarantine)).toBe(1);
+  });
+
+  test('saveQuarantine creates missing directories and round-trips', () => {
+    const file = path.join(dir, 'nested', 'quarantine.json');
+    const quarantine = emptyQuarantine();
+    quarantine.quarantined['a::t'] = { reason: 'r', addedAt: NOW.toISOString() };
+    saveQuarantine(file, quarantine);
+    expect(loadQuarantine(file)).toEqual({ quarantine, notice: null });
+  });
+});
+
+describe('planQuarantineUpdate', () => {
+  test('nothing to do leaves the quarantine unchanged', () => {
+    const result = plan({ quarantined: { 'a::q': { reason: 'r' } }, outcomes: { 'a::q': 'fail' } });
+    expect(result).toEqual({
+      next: { version: 1, quarantined: { 'a::q': { reason: 'r' } } },
+      added: [],
+      released: [],
+      expired: [],
+      changed: false,
+    });
+  });
+
+  test('adds a failing flaky test with the evidence as the reason', () => {
+    const result = plan({
+      outcomes: { 'a::flaky': 'fail' },
+      flaky: [{ testId: 'a::flaky', evidence: { kind: 'flips', flips: 2, runs: 5 } }],
+    });
+    expect(result.added).toEqual(['a::flaky']);
+    expect(result.changed).toBe(true);
+    expect(result.next.quarantined['a::flaky']).toEqual({
+      reason: 'auto-detected flaky: 2 pass/fail flips in the last 5 runs',
+      addedAt: '2026-12-22T10:30:00.000Z',
+    });
+  });
+
+  test('does not modify the quarantine it was given', () => {
+    const quarantine = { version: 1, quarantined: { 'a::gone': { reason: 'r' } } };
+    const before = JSON.parse(JSON.stringify(quarantine));
+    planQuarantineUpdate({
+      quarantine,
+      outcomes: run({ 'a::flaky': 'fail' }),
+      history: historyWith({}),
+      flaky: [{ testId: 'a::flaky', evidence: { kind: 'same-commit', sha: 'abc' } }],
+      now: NOW,
+    });
+    expect(quarantine).toEqual(before);
+  });
+
+  test('releases a test that passed once its whole window is passing', () => {
+    const result = plan({
+      quarantined: { 'a::healed': { reason: 'r' }, 'a::other': {} },
+      outcomes: { 'a::healed': 'pass', 'a::other': 'fail' },
+      tests: { 'a::healed': passes(WINDOW_SIZE) },
+    });
+    expect(result.released).toEqual(['a::healed']);
+    expect(result.changed).toBe(true);
+    expect(Object.keys(result.next.quarantined)).toEqual(['a::other']);
+  });
+
+  test.each([
+    ['the window is not full yet', passes(WINDOW_SIZE - 1)],
+    [
+      'a failure is still in the window',
+      [{ sha: null, outcome: 'fail' }, ...passes(WINDOW_SIZE - 1)],
+    ],
+    ['there is no history for the test', null],
+  ])('keeps a passing quarantined test while %s', (_name, outcomes) => {
+    const result = plan({
+      quarantined: { 'a::q': { reason: 'r' } },
+      outcomes: { 'a::q': 'pass' },
+      tests: outcomes ? { 'a::q': outcomes } : {},
+    });
+    expect(result.released).toEqual([]);
+    expect(result.changed).toBe(false);
+    expect(result.next.quarantined['a::q']).toEqual({ reason: 'r' });
+  });
+
+  test('a skipped quarantined test is left exactly as it was', () => {
+    const result = plan({
+      quarantined: { 'a::q': { reason: 'r', missedRuns: 7 } },
+      outcomes: { 'a::q': 'skipped', 'a::other': 'pass' },
+      tests: { 'a::q': passes(WINDOW_SIZE) },
+    });
+    expect(result.changed).toBe(false);
+    expect(result.next.quarantined['a::q']).toEqual({ reason: 'r', missedRuns: 7 });
+  });
+
+  test('counts the runs a quarantined test is absent from', () => {
+    const first = plan({
+      quarantined: { 'a::gone': { reason: 'r' } },
+      outcomes: { 'a::t': 'pass' },
+    });
+    expect(first.changed).toBe(true);
+    expect(first.expired).toEqual([]);
+    expect(first.next.quarantined['a::gone']).toEqual({ reason: 'r', missedRuns: 1 });
+
+    const second = plan({
+      quarantined: first.next.quarantined,
+      outcomes: { 'a::t': 'pass' },
+    });
+    expect(second.next.quarantined['a::gone'].missedRuns).toBe(2);
+  });
+
+  test('drops an entry whose test has been absent for EXPIRE_AFTER_MISSED_RUNS runs', () => {
+    const result = plan({
+      quarantined: { 'a::gone': { reason: 'r', missedRuns: EXPIRE_AFTER_MISSED_RUNS - 1 } },
+      outcomes: { 'a::t': 'pass' },
+    });
+    expect(result.expired).toEqual(['a::gone']);
+    expect(result.next.quarantined).toEqual({});
+    expect(result.changed).toBe(true);
+  });
+
+  test('a test that shows up again starts counting from zero', () => {
+    const result = plan({
+      quarantined: { 'a::back': { reason: 'r', missedRuns: 12 } },
+      outcomes: { 'a::back': 'fail' },
+    });
+    expect(result.changed).toBe(true);
+    expect(result.next.quarantined['a::back']).toEqual({ reason: 'r' });
+  });
+
+  test('a run without any test case neither counts absences nor expires anything', () => {
+    const result = plan({
+      quarantined: { 'a::q': { reason: 'r', missedRuns: EXPIRE_AFTER_MISSED_RUNS - 1 } },
+      outcomes: {},
+    });
+    expect(result.changed).toBe(false);
+    expect(result.expired).toEqual([]);
+    expect(result.next.quarantined['a::q'].missedRuns).toBe(EXPIRE_AFTER_MISSED_RUNS - 1);
+  });
+
+  test('a damaged missedRuns value counts as zero', () => {
+    const result = plan({
+      quarantined: { 'a::gone': { missedRuns: 'lots' } },
+      outcomes: { 'a::t': 'pass' },
+    });
+    expect(result.next.quarantined['a::gone'].missedRuns).toBe(1);
+  });
+});

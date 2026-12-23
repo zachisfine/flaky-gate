@@ -1,75 +1,112 @@
 'use strict';
 
 /**
- * Flaky detection — pure statistics, no AI.
+ * Classification of the tests that failed in the current run.
  *
- * A test is flaky when it has produced BOTH passing and failing outcomes
- * across recorded runs. Deterministic failures are those that fail with a
- * consistent normalized message and never pass.
+ * Red means broken: a failing test blocks the gate unless
+ *   1. it is in the quarantine file, or
+ *   2. its recorded outcomes hold positive evidence that it is flaky.
  *
- * Options:
- *   minRuns              minimum recorded runs before quarantine applies
- *   quarantineThreshold  failures required to auto-quarantine
- *   quarantine           quarantine file state (to check membership)
+ * Evidence of flakiness, judged on the test's window of recent outcomes
+ * (which includes the current run):
+ *
+ *   - same commit: the test both passed and failed on one commit sha, i.e. a
+ *     re-run of the same code gave a different answer; or
+ *   - flips: the outcome changed between pass and fail at least
+ *     `quarantineThreshold` times, over at least `minRuns` recorded runs.
+ *
+ * A regression (pass, pass, fail, fail) and a fix (fail, fail, pass) are one
+ * flip each, so neither is flaky with a threshold of 2 or more. A failing test
+ * without history has no evidence and blocks: the gate fails closed.
+ *
+ * Only tests that failed in this run are classified. Tests that passed, were
+ * skipped or did not run are never reported, counted or able to block, and the
+ * failure message plays no part in the decision.
  */
 
-function detectFlaky(history, options = {}) {
-  const minRuns = options.minRuns ?? 3;
-  const quarantine = options.quarantine || null;
-
-  const flaky = [];
-  const deterministicFailures = [];
-  const quarantined = [];
-
-  for (const [testId, entry] of Object.entries(history.tests)) {
-    const hasFailures = entry.failures > 0;
-    const hasPasses = entry.passes > 0;
-    const isQuarantined =
-      quarantine &&
-      typeof quarantine.quarantined === 'object' &&
-      Object.prototype.hasOwnProperty.call(quarantine.quarantined, testId);
-
-    const flakyByHistory = hasFailures && hasPasses && entry.runs >= 1;
-
-    if (flakyByHistory) {
-      const detail = {
-        testId,
-        runs: entry.runs,
-        passes: entry.passes,
-        failures: entry.failures,
-        distinctMessages: Object.keys(entry.failureMessages || {}).length,
-        quarantined: isQuarantined,
-      };
-      flaky.push(detail);
-      if (isQuarantined) quarantined.push(detail);
-    }
-
-    // Deterministic failure: currently failing, no pass history, and enough
-    // runs to trust the signal. Skipped when below minRuns.
-    const failingNow = entry.lastOutcome === 'fail' || entry.lastOutcome === 'error';
-
-    if (failingNow && !hasPasses && entry.runs >= minRuns) {
-      const msgs = Object.entries(entry.failureMessages || {});
-      const repeatedSameMessage = entry.failures >= 2 && msgs.length === 1;
-      const singleRunFailure = entry.runs === 1 && entry.failures === 1;
-
-      if (repeatedSameMessage || (minRuns <= 1 && singleRunFailure)) {
-        deterministicFailures.push({
-          testId,
-          message: msgs.length ? msgs[0][0] : '(no message)',
-          failures: entry.failures,
-        });
-      }
-    }
+/** Number of pass<->fail changes between consecutive outcomes. */
+function countFlips(outcomes) {
+  let flips = 0;
+  for (let i = 1; i < outcomes.length; i += 1) {
+    if (outcomes[i].outcome !== outcomes[i - 1].outcome) flips += 1;
   }
-
-  // New quarantine candidates: flaky by history, not yet quarantined,
-  // with enough failures to trust the signal.
-  const newCandidates = flaky.filter(
-    (f) => !f.quarantined && f.failures >= (options.quarantineThreshold ?? 2)
-  );
-
-  return { flaky, deterministicFailures, quarantined, newCandidates };
+  return flips;
 }
 
-module.exports = { detectFlaky };
+/** The first commit sha with both a pass and a failure in the window, or null. */
+function mixedCommit(outcomes) {
+  const seen = new Map();
+  for (const { sha, outcome } of outcomes) {
+    // Runs without a known commit cannot be matched to each other.
+    if (!sha) continue;
+    if (seen.has(sha) && seen.get(sha) !== outcome) return sha;
+    if (!seen.has(sha)) seen.set(sha, outcome);
+  }
+  return null;
+}
+
+/**
+ * @param {Array<{sha: string|null, outcome: 'pass'|'fail'}>} outcomes oldest first
+ * @returns {null | {kind: 'same-commit', sha: string} | {kind: 'flips', flips: number, runs: number}}
+ */
+function flakyEvidence(outcomes, { minRuns, quarantineThreshold }) {
+  const sha = mixedCommit(outcomes);
+  if (sha) return { kind: 'same-commit', sha };
+
+  const flips = countFlips(outcomes);
+  if (outcomes.length >= minRuns && flips >= quarantineThreshold) {
+    return { kind: 'flips', flips, runs: outcomes.length };
+  }
+  return null;
+}
+
+function describeEvidence(evidence) {
+  if (evidence.kind === 'same-commit') {
+    return `passed and failed on the same commit (${evidence.sha.slice(0, 12)})`;
+  }
+  return `${evidence.flips} pass/fail flips in the last ${evidence.runs} runs`;
+}
+
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+/**
+ * Classify the failing tests of this run.
+ *
+ * @param {object} args
+ * @param {Map<string, {outcome: string, message: string}>} args.outcomes merged outcomes of this run
+ * @param {object} args.history     history with this run already recorded
+ * @param {object} args.quarantine  quarantine as it was before this run
+ * @param {number} args.minRuns
+ * @param {number} args.quarantineThreshold
+ * @returns {{
+ *   blocking: Array<{testId: string, message: string}>,
+ *   flaky: Array<{testId: string, message: string, evidence: object}>,
+ *   quarantined: Array<{testId: string, message: string}>
+ * }} `blocking` fails the gate, `flaky` has evidence and is not quarantined,
+ *    `quarantined` was already in the quarantine file. Every failing test of
+ *    the run is in exactly one list.
+ */
+function classifyRun({ outcomes, history, quarantine, minRuns, quarantineThreshold }) {
+  const blocking = [];
+  const flaky = [];
+  const quarantined = [];
+
+  for (const [testId, { outcome, message }] of outcomes) {
+    if (outcome !== 'fail') continue;
+
+    if (hasOwn(quarantine.quarantined, testId)) {
+      quarantined.push({ testId, message });
+      continue;
+    }
+    const entry = hasOwn(history.tests, testId) ? history.tests[testId] : null;
+    const evidence = entry ? flakyEvidence(entry.outcomes, { minRuns, quarantineThreshold }) : null;
+    if (evidence) flaky.push({ testId, message, evidence });
+    else blocking.push({ testId, message });
+  }
+
+  return { blocking, flaky, quarantined };
+}
+
+module.exports = { classifyRun, flakyEvidence, countFlips, mixedCommit, describeEvidence };

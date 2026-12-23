@@ -4,6 +4,9 @@
  * Gate logic: run the test command, read the results it wrote, update the
  * history/quarantine state and decide whether the step passes.
  *
+ * Red means broken: a test that fails in this run blocks the gate unless it is
+ * quarantined or its history holds evidence that it is flaky (see ./detect).
+ *
  * The gate fails closed. Anything that prevents it from trusting the results
  * (the command could not be started, no result file, a result file this run
  * did not write, an unsupported format, a non-zero exit that no failing test
@@ -18,15 +21,15 @@ const fs = require('fs');
 const path = require('path');
 
 const { parseJunit } = require('./junit');
-const { loadHistory, recordRun, saveHistory } = require('./history');
+const { mergeOutcomes, countOutcomes } = require('./results');
+const { loadHistory, recordRun, saveHistory, WINDOW_SIZE } = require('./history');
 const {
   loadQuarantine,
-  isQuarantined,
-  addToQuarantine,
-  recordDetection,
+  quarantinedCount,
+  planQuarantineUpdate,
   saveQuarantine,
 } = require('./quarantine');
-const { detectFlaky } = require('./detect');
+const { classifyRun } = require('./detect');
 const { buildReport } = require('./report');
 
 /** Parsers by `result-format` value. Only formats listed here are accepted. */
@@ -80,6 +83,21 @@ function describeExit(exitCode) {
     : `exited ${exitCode}`;
 }
 
+/**
+ * Read an input that must be a whole number of at least 1. Anything else is
+ * rejected: a threshold of 0 would class every failing test as flaky, and a
+ * value that is not a number would silently switch the check off.
+ */
+function readCount(core, name, fallback) {
+  const raw = (core.getInput(name) || '').trim();
+  if (raw === '') return fallback;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) {
+    throw new GateError(`Input "${name}" must be a whole number of at least 1, got "${raw}".`);
+  }
+  return value;
+}
+
 function readInputs(core) {
   return {
     command: core.getInput('command', { required: true }),
@@ -88,8 +106,6 @@ function readInputs(core) {
     historyPath: core.getInput('history-file') || '.flaky-gate-history.json',
     quarantinePath: core.getInput('quarantine-file') || '.flaky-gate-quarantine.json',
     resultFormat: (core.getInput('result-format') || 'junit').trim().toLowerCase(),
-    minRuns: parseInt(core.getInput('min-runs') || '3', 10),
-    quarantineThreshold: parseInt(core.getInput('quarantine-threshold') || '2', 10),
     updateQuarantine: parseBool(core.getInput('update-quarantine'), true),
     failOnFlaky: parseBool(core.getInput('fail-on-flaky'), false),
     githubToken: core.getInput('github-token'),
@@ -399,47 +415,70 @@ function parseResultFile(resultFile, parse) {
 
 // --- Gate decision ---------------------------------------------------------
 
-function isFailing(test) {
-  return test.outcome === 'fail' || test.outcome === 'error';
+function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`;
+}
+
+/** At most five test ids, for a one-line message. */
+function listIds(items) {
+  const ids = items.map((item) => item.testId);
+  const shown = ids.slice(0, 5).join(', ');
+  return ids.length > 5 ? `${shown} and ${ids.length - 5} more` : shown;
 }
 
 /** Pass message for a run without failing tests; says only what the results show. */
-function passMessage(tests) {
-  const total = tests.length;
-  if (total === 0) {
+function passMessage(counts) {
+  if (counts.total === 0) {
     return 'No test cases were parsed from the result file, so there is nothing to fail on. Gate passes.';
   }
-  const passed = tests.filter((t) => t.outcome === 'pass').length;
-  if (passed === total) return `All ${total} parsed test(s) passed. Gate passes.`;
+  if (counts.passed === counts.total) {
+    return `All ${counts.total} parsed test(s) passed. Gate passes.`;
+  }
   return (
-    `No failing tests among ${total} parsed test(s) ` +
-    `(${passed} passed, ${total - passed} skipped). Gate passes.`
+    `No failing tests among ${counts.total} parsed test(s) ` +
+    `(${counts.passed} passed, ${counts.skipped} skipped). Gate passes.`
   );
 }
 
 /**
  * Decide whether the gate passes.
- * Returns { reasons, message }: `reasons` lists why the gate fails (empty when
- * it passes) and `message` describes a pass.
+ *
+ * @param {object} args
+ * @param {number} args.exitCode  exit code of the test command
+ * @param {{total: number, passed: number, failed: number, skipped: number}} args.counts
+ *   merged outcomes of this run
+ * @param {{blocking: object[], flaky: object[], quarantined: object[]}} args.classification
+ *   the failing tests of this run (see ./detect)
+ * @param {boolean} args.failOnFlaky
+ * @returns {{ reasons: string[], message: string }} `reasons` lists why the gate
+ *   fails (empty when it passes) and `message` describes a pass.
  */
-function decideGate({ exitCode, tests, detection, quarantine, failOnFlaky }) {
-  const failing = tests.filter(isFailing);
-  const deterministic = detection.deterministicFailures.length;
-  const flaky = detection.flaky.length;
+function decideGate({ exitCode, counts, classification, failOnFlaky }) {
+  const { blocking, flaky, quarantined } = classification;
+  const excused = flaky.length + quarantined.length;
   const reasons = [];
 
-  if (deterministic > 0 || (failOnFlaky && flaky > 0)) {
-    reasons.push(`Gate failed: ${deterministic} deterministic failure(s), ${flaky} flaky test(s).`);
+  if (blocking.length > 0) {
+    reasons.push(
+      `Gate failed: ${plural(blocking.length, 'test')} failed in this run with no evidence of ` +
+        `flakiness: ${listIds(blocking)}.`
+    );
+  }
+  if (failOnFlaky && excused > 0) {
+    reasons.push(
+      `Gate failed: fail-on-flaky is set and ${plural(excused, 'flaky or quarantined test')} ` +
+        `failed in this run: ${listIds([...flaky, ...quarantined])}.`
+    );
   }
 
   // A non-zero exit must be accounted for by at least one failing test in the
   // results of this run. Otherwise the command crashed, failed to compile, was
   // killed or failed for a reason the results do not show.
-  if (exitCode !== 0 && failing.length === 0) {
+  if (exitCode !== 0 && counts.failed === 0) {
     const parsed =
-      tests.length === 0
+      counts.total === 0
         ? 'no test cases were parsed from the result file'
-        : `none of the ${tests.length} parsed test(s) failed or errored`;
+        : `none of the ${counts.total} parsed test(s) failed or errored`;
     reasons.push(
       `Gate failed: test command ${describeExit(exitCode)} but ${parsed}, so nothing in the results ` +
         'explains the failure. The command may have crashed, failed to build or been killed.'
@@ -447,19 +486,16 @@ function decideGate({ exitCode, tests, detection, quarantine, failOnFlaky }) {
   }
 
   if (reasons.length > 0) return { reasons, message: '' };
+  if (counts.failed === 0) return { reasons, message: passMessage(counts) };
 
-  if (failing.length === 0) return { reasons, message: passMessage(tests) };
-
-  const flakyIds = new Set(detection.flaky.map((f) => f.testId));
-  const excused = failing.filter((t) => flakyIds.has(t.id) || isQuarantined(quarantine, t.id));
-  const message =
-    excused.length === failing.length
-      ? `Test command ${describeExit(exitCode)} but all ${failing.length} failing test(s) are ` +
-        'quarantined/flaky — gate passes.'
-      : `Test command ${describeExit(exitCode)} with ${failing.length} failing test(s): ` +
-        `${excused.length} quarantined/flaky, ${failing.length - excused.length} not yet ` +
-        'classified as deterministic failures — gate passes.';
-  return { reasons, message };
+  // Every failing test is flaky or quarantined, and fail-on-flaky is off.
+  return {
+    reasons,
+    message:
+      `Test command ${describeExit(exitCode)}; ${plural(counts.failed, 'test')} failed in this run and ` +
+      `none blocks the gate (${flaky.length} flaky by history, ${quarantined.length} quarantined). ` +
+      'Gate passes.',
+  };
 }
 
 // --- Orchestration ---------------------------------------------------------
@@ -483,6 +519,43 @@ function emitReport({ core, env }, report) {
   core.info(report);
 }
 
+const NO_QUARANTINE_CHANGES = Object.freeze({ added: [], released: [], expired: [] });
+
+/**
+ * Write the quarantine changes of this run, if there are any.
+ * Returns { quarantine, changes, error }: the quarantine as it now is on disk,
+ * the changes that were written, and the write error if the write failed (in
+ * which case the quarantine is unchanged and no change is reported).
+ */
+function persistQuarantine(inputs, quarantine, update) {
+  if (!update || !update.changed) return { quarantine, changes: NO_QUARANTINE_CHANGES };
+  try {
+    saveQuarantine(inputs.quarantinePath, update.next);
+  } catch (error) {
+    return { quarantine, changes: NO_QUARANTINE_CHANGES, error };
+  }
+  const { added, released, expired } = update;
+  return { quarantine: update.next, changes: { added, released, expired } };
+}
+
+function logQuarantineChanges(core, { added, released, expired }) {
+  if (added.length > 0) {
+    core.info(`Quarantined ${plural(added.length, 'flaky test')}: ${added.join(', ')}.`);
+  }
+  if (released.length > 0) {
+    core.info(
+      `Released ${plural(released.length, 'test')} from quarantine (the last ${WINDOW_SIZE} runs ` +
+        `passed): ${released.join(', ')}.`
+    );
+  }
+  if (expired.length > 0) {
+    core.info(
+      `Dropped ${plural(expired.length, 'test')} that no longer run(s) from quarantine: ` +
+        `${expired.join(', ')}.`
+    );
+  }
+}
+
 async function gate(deps, outputs) {
   const { core, github, now } = deps;
   const inputs = readInputs(core);
@@ -491,9 +564,19 @@ async function gate(deps, outputs) {
 
   // Loaded before anything can fail below, so that quarantined-count reports
   // the existing quarantine on every early failure.
-  const quarantine = loadQuarantine(inputs.quarantinePath);
-  const quarantinedOnDisk = Object.keys(quarantine.quarantined).length;
-  outputs.quarantinedCount = quarantinedOnDisk;
+  const loadedQuarantine = loadQuarantine(inputs.quarantinePath);
+  if (loadedQuarantine.notice) core.warning(loadedQuarantine.notice);
+  outputs.quarantinedCount = quarantinedCount(loadedQuarantine.quarantine);
+
+  const minRuns = readCount(core, 'min-runs', 3);
+  const quarantineThreshold = readCount(core, 'quarantine-threshold', 2);
+  if (minRuns > WINDOW_SIZE) {
+    core.warning(
+      `min-runs is ${minRuns}, but only the last ${WINDOW_SIZE} runs of a test are kept: no test can ` +
+        'be classed as flaky by its pass/fail flips. Use a value of at most ' +
+        `${WINDOW_SIZE}.`
+    );
+  }
 
   const parse = Object.prototype.hasOwnProperty.call(RESULT_PARSERS, inputs.resultFormat)
     ? RESULT_PARSERS[inputs.resultFormat]
@@ -526,63 +609,83 @@ async function gate(deps, outputs) {
   }
   core.info(`Parsed ${tests.length} tests from ${resultFile}`);
 
-  // --- 3. Record this run and detect flaky tests ---
-  const history = loadHistory(inputs.historyPath);
-  recordRun(history, github.context.sha || 'local', tests);
-
-  const detection = detectFlaky(history, {
-    minRuns: inputs.minRuns,
-    quarantine,
-    quarantineThreshold: inputs.quarantineThreshold,
-  });
-
-  const quarantineChanged = inputs.updateQuarantine && detection.newCandidates.length > 0;
-  if (quarantineChanged) {
-    for (const candidate of detection.newCandidates) {
-      addToQuarantine(quarantine, candidate.testId, 'auto-detected flaky');
-      recordDetection(quarantine, candidate.testId, {
-        runs: candidate.runs,
-        passes: candidate.passes,
-        failures: candidate.failures,
-      });
-    }
+  // One outcome per test id; everything below looks only at these tests.
+  const { outcomes, duplicateIds } = mergeOutcomes(tests);
+  if (duplicateIds.length > 0) {
+    core.warning(
+      `${plural(duplicateIds.length, 'test id')} appear(s) more than once in the results; each is ` +
+        'counted once for this run, as failed if any of its entries failed: ' +
+        `${duplicateIds.slice(0, 5).join(', ')}${duplicateIds.length > 5 ? ', ...' : ''}.`
+    );
   }
+  const counts = countOutcomes(outcomes);
 
-  outputs.flakyCount = detection.flaky.length;
-  outputs.deterministicFailures = detection.deterministicFailures.length;
-  outputs.quarantinedCount = Object.keys(quarantine.quarantined).length;
+  // --- 3. Record this run and classify the tests that failed in it ---
+  const loadedHistory = loadHistory(inputs.historyPath);
+  if (loadedHistory.notice) core.warning(loadedHistory.notice);
+  if (!loadedHistory.found) {
+    core.info(
+      `No history file at "${inputs.historyPath}": this run starts with an empty history, so every ` +
+        'failing test that is not quarantined blocks the gate. Flaky tests are only recognised ' +
+        'when the history file is kept between runs.'
+    );
+  }
+  const history = recordRun(loadedHistory.history, github.context.sha || null, outcomes);
 
-  // --- 4. Report ---
-  const passed = tests.filter((t) => t.outcome === 'pass').length;
-  emitReport(deps, buildReport({ run: { total: tests.length, passed }, detection }));
+  const classification = classifyRun({
+    outcomes,
+    history,
+    quarantine: loadedQuarantine.quarantine,
+    minRuns,
+    quarantineThreshold,
+  });
+  outputs.deterministicFailures = classification.blocking.length;
+  outputs.flakyCount = classification.flaky.length + classification.quarantined.length;
 
-  // --- 5. Gate decision ---
+  // --- 4. Gate decision ---
   const { reasons, message } = decideGate({
     exitCode,
-    tests,
-    detection,
-    quarantine,
+    counts,
+    classification,
     failOnFlaky: inputs.failOnFlaky,
   });
 
-  // --- 6. Persist state; a failed write fails the step but not the other write ---
-  if (quarantineChanged) {
-    try {
-      saveQuarantine(inputs.quarantinePath, quarantine);
-      core.info(`Quarantined ${detection.newCandidates.length} flaky test(s).`);
-    } catch (e) {
-      // Nothing new was quarantined: report what the quarantine file still holds.
-      outputs.quarantinedCount = quarantinedOnDisk;
-      reasons.push(
-        `Could not write quarantine file "${inputs.quarantinePath}": ${errorMessage(e)}`
-      );
-    }
+  // --- 5. Persist state; a failed write fails the step but not the other write ---
+  const update = inputs.updateQuarantine
+    ? planQuarantineUpdate({
+        quarantine: loadedQuarantine.quarantine,
+        outcomes,
+        history,
+        flaky: classification.flaky,
+        now: new Date(startedAt),
+      })
+    : null;
+  const persisted = persistQuarantine(inputs, loadedQuarantine.quarantine, update);
+  if (persisted.error) {
+    reasons.push(
+      `Could not write quarantine file "${inputs.quarantinePath}": ${errorMessage(persisted.error)}`
+    );
   }
+  logQuarantineChanges(core, persisted.changes);
+  outputs.quarantinedCount = quarantinedCount(persisted.quarantine);
+
   try {
     saveHistory(inputs.historyPath, history);
   } catch (e) {
     reasons.push(`Could not write history file "${inputs.historyPath}": ${errorMessage(e)}`);
   }
+
+  // --- 6. Report what was decided and what was actually written ---
+  emitReport(
+    deps,
+    buildReport({
+      counts,
+      classification,
+      quarantineChanges: persisted.changes,
+      quarantinedTotal: outputs.quarantinedCount,
+      updateQuarantine: inputs.updateQuarantine,
+    })
+  );
 
   if (reasons.length > 0) {
     for (const reason of reasons) core.setFailed(reason);

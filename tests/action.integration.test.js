@@ -151,16 +151,91 @@ describe('action entry point', () => {
 
     expect(r.outputs['exit-code']).toBe('3');
     expect(r.log).toContain('Test command exited 3.');
-    // One failing test below min-runs explains the exit, so the gate passes.
-    expect(r.status).toBe(0);
+    // The failing test has no history, so nothing excuses it.
+    expect(r.status).toBe(1);
   });
 
-  test('a deterministic failure fails the step', () => {
-    const r = runAction({ command: testCommand('fail.js', FAILING, 1), 'min-runs': '1' });
+  test('a failing test without history fails the step', () => {
+    const r = runAction({ command: testCommand('fail.js', FAILING, 1) });
 
     expect(r.status).toBe(1);
-    expect(r.log).toContain('::error::Gate failed: 1 deterministic failure(s), 0 flaky test(s).');
-    expect(r.outputs).toMatchObject({ 'exit-code': '1', 'deterministic-failures': '1' });
+    expect(r.log).toContain(
+      '::error::Gate failed: 1 test failed in this run with no evidence of flakiness: s::bad.'
+    );
+    expect(r.outputs).toMatchObject({
+      'exit-code': '1',
+      'deterministic-failures': '1',
+      'flaky-count': '0',
+      'quarantined-count': '0',
+    });
+    expect(fs.existsSync(r.files.quarantine)).toBe(false);
+  });
+
+  test('state kept between runs: a re-run of one commit with a different outcome is flaky', () => {
+    const sha = { GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567' };
+    const nextRun = (name, xml, code, env) => {
+      fs.rmSync(path.join(tmp, 'junit.xml'), { force: true });
+      return runAction({ command: testCommand(name, xml, code) }, env);
+    };
+
+    // Green on the commit, then red on a re-run of the same commit.
+    expect(nextRun('run1.js', PASSING.replace('"ok"', '"bad"'), 0, sha).status).toBe(0);
+    const flaky = nextRun('run2.js', FAILING, 1, sha);
+    expect(flaky.status).toBe(0);
+    expect(flaky.outputs).toMatchObject({
+      'deterministic-failures': '0',
+      'flaky-count': '1',
+      'quarantined-count': '1',
+    });
+    expect(flaky.log).toContain('passed and failed on the same commit (0123456789ab)');
+    const quarantine = JSON.parse(fs.readFileSync(flaky.files.quarantine, 'utf8'));
+    expect(Object.keys(quarantine.quarantined)).toEqual(['s::bad']);
+
+    // On a later commit the quarantined test may fail without blocking...
+    const later = { GITHUB_SHA: 'fedcba9876543210fedcba9876543210fedcba98' };
+    const quarantined = nextRun('run3.js', FAILING, 1, later);
+    expect(quarantined.status).toBe(0);
+    expect(quarantined.outputs).toMatchObject({ 'flaky-count': '1', 'quarantined-count': '1' });
+
+    // ...unless fail-on-flaky is set.
+    fs.rmSync(path.join(tmp, 'junit.xml'), { force: true });
+    const strict = runAction(
+      { command: testCommand('run4.js', FAILING, 1), 'fail-on-flaky': 'true' },
+      later
+    );
+    expect(strict.status).toBe(1);
+    expect(strict.log).toContain(
+      '::error::Gate failed: fail-on-flaky is set and 1 flaky or quarantined test failed in this run: s::bad.'
+    );
+
+    const history = JSON.parse(fs.readFileSync(strict.files.history, 'utf8'));
+    expect(history.version).toBe(2);
+    expect(history.runs).toBe(4);
+    expect(history.tests['s::bad'].outcomes.map((o) => o.outcome)).toEqual([
+      'pass',
+      'fail',
+      'fail',
+      'fail',
+    ]);
+  });
+
+  test.each([
+    ['min-runs', '0'],
+    ['quarantine-threshold', 'two'],
+  ])('an invalid %s fails the step before the command runs', (name, value) => {
+    const marker = path.join(tmp, 'ran');
+    const command = script(
+      'mark.js',
+      `require('fs').writeFileSync(${JSON.stringify(marker)}, '');`
+    );
+    const r = runAction({ command, [name]: value });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toContain(
+      `::error::Input "${name}" must be a whole number of at least 1, got "${value}".`
+    );
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
   });
 
   test('a non-zero exit with only passing results fails the step', () => {

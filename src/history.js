@@ -4,93 +4,205 @@ const fs = require('fs');
 const path = require('path');
 
 /**
- * History store: JSON file mapping test ID -> outcome history.
+ * History store: a JSON file with a bounded window of recent outcomes per test.
  *
- * Shape:
+ * Shape (version 2):
  * {
- *   "version": 1,
- *   "commits": { "<sha>": "<ISO timestamp>" },
+ *   "version": 2,
+ *   "runs": 42,                      // number of runs recorded so far
  *   "tests": {
  *     "<testId>": {
- *       "runs": 5,
- *       "passes": 3,
- *       "failures": 2,
- *       "lastOutcome": "fail",
- *       "failureMessages": { "<normalized msg>": 2 }
+ *       "lastRun": 42,               // value of "runs" when the test last ran
+ *       "outcomes": [                // oldest first, at most WINDOW_SIZE
+ *         { "sha": "<commit sha or null>", "outcome": "pass" | "fail" }
+ *       ]
  *     }
  *   }
  * }
+ *
+ * Only what the flaky decision needs is stored: the order of passes and
+ * failures and the commit each one was observed on. `fail` covers both JUnit
+ * failures and errors; failure messages are not stored because they play no
+ * part in any decision.
+ *
+ * Version 1 files held lifetime counters, which cannot be turned into an
+ * ordered window, so they are discarded and the history starts empty. An empty
+ * history exempts nothing: every failing test blocks the gate.
  */
 
-const VERSION = 1;
+const VERSION = 2;
 
-function loadHistory(historyPath) {
-  if (!historyPath || !fs.existsSync(historyPath)) {
-    return { version: VERSION, commits: {}, tests: {} };
-  }
-  try {
-    const data = JSON.parse(fs.readFileSync(historyPath, 'utf8'));
-    if (data.version !== VERSION) {
-      // Future migration point; reset is safe for a scaffold.
-      return { version: VERSION, commits: {}, tests: {} };
-    }
-    return data;
-  } catch {
-    return { version: VERSION, commits: {}, tests: {} };
-  }
+/** Outcomes kept per test. Older outcomes age out of every decision. */
+const WINDOW_SIZE = 20;
+
+/** A test that has not run for this many recorded runs is forgotten. */
+const STALE_AFTER_RUNS = 50;
+
+/** Upper bound on tracked tests; the least recently run are dropped first. */
+const MAX_TESTS = 5000;
+
+const OUTCOMES = new Set(['pass', 'fail']);
+
+function emptyHistory() {
+  // No prototype, so a test id such as "constructor" is an ordinary key.
+  return { version: VERSION, runs: 0, tests: Object.create(null) };
 }
 
-function recordRun(history, commitSha, tests) {
-  const now = new Date().toISOString();
-  history.commits[commitSha] = now;
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
-  for (const test of tests) {
-    let entry = history.tests[test.id];
-    if (!entry) {
-      entry = { runs: 0, passes: 0, failures: 0, lastOutcome: 'pass', failureMessages: {} };
-      history.tests[test.id] = entry;
+function isCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * A stored commit id is shown in the report, so only plain identifiers are
+ * accepted from the file; anything else is treated as "commit unknown".
+ */
+function isSha(value) {
+  return typeof value === 'string' && /^[\w.-]{1,64}$/.test(value);
+}
+
+/** Keep the well-formed part of a stored entry; null when nothing is usable. */
+function sanitizeEntry(entry, runs) {
+  if (!isPlainObject(entry) || !Array.isArray(entry.outcomes)) return null;
+  const outcomes = entry.outcomes
+    .filter((o) => isPlainObject(o) && OUTCOMES.has(o.outcome))
+    .map((o) => ({ sha: isSha(o.sha) ? o.sha : null, outcome: o.outcome }))
+    .slice(-WINDOW_SIZE);
+  if (outcomes.length === 0) return null;
+  const lastRun = isCount(entry.lastRun) && entry.lastRun <= runs ? entry.lastRun : runs;
+  return { lastRun, outcomes };
+}
+
+/**
+ * Load the history file.
+ *
+ * Never throws: a file that is missing, unreadable, malformed or in an older
+ * format yields an empty history, which is the strict choice (nothing is
+ * exempt from the gate without recorded evidence).
+ *
+ * @returns {{ history: object, found: boolean, notice: string|null }}
+ *   `found` is false when there is no file; `notice` explains why an existing
+ *   file was not used, or is null.
+ */
+function loadHistory(historyPath) {
+  const fresh = (found, notice) => ({ history: emptyHistory(), found, notice });
+  if (!historyPath) return fresh(false, null);
+
+  let text;
+  try {
+    text = fs.readFileSync(historyPath, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return fresh(false, null);
+    return fresh(
+      true,
+      `History file "${historyPath}" could not be read (${e && e.message ? e.message : e}); ` +
+        'starting with an empty history.'
+    );
+  }
+
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return fresh(
+      true,
+      `History file "${historyPath}" is not valid JSON; starting with an empty history.`
+    );
+  }
+  if (!isPlainObject(data) || data.version !== VERSION) {
+    const version = isPlainObject(data) ? JSON.stringify(data.version) : 'unknown';
+    return fresh(
+      true,
+      `History file "${historyPath}" has format version ${version}, not ${VERSION}; ` +
+        'its contents cannot be converted, so the history starts empty.'
+    );
+  }
+
+  const history = emptyHistory();
+  history.runs = isCount(data.runs) ? data.runs : 0;
+  if (isPlainObject(data.tests)) {
+    for (const [id, entry] of Object.entries(data.tests)) {
+      const clean = sanitizeEntry(entry, history.runs);
+      if (clean) history.tests[id] = clean;
     }
-    if (test.outcome === 'skipped') {
-      // Skipped is neither pass nor fail — don't pollute the history.
-      continue;
+  }
+  return { history, found: true, notice: null };
+}
+
+/**
+ * Record one run: append this run's outcome to the window of every test that
+ * passed or failed. Skipped tests are left exactly as they were: no entry is
+ * created and nothing about an existing entry changes.
+ *
+ * @param {object} history   as returned by loadHistory
+ * @param {string|null} sha  commit the run tested; null when unknown
+ * @param {Map<string, {outcome: string}>} outcomes  merged outcomes (./results)
+ */
+function recordRun(history, sha, outcomes) {
+  // A run without any test case says nothing about any test: do not let it
+  // push the tests that exist towards being forgotten.
+  if (outcomes.size === 0) return history;
+
+  history.runs += 1;
+  for (const [id, { outcome }] of outcomes) {
+    if (!OUTCOMES.has(outcome)) continue;
+    const entry = Object.hasOwn(history.tests, id)
+      ? history.tests[id]
+      : { lastRun: history.runs, outcomes: [] };
+    entry.outcomes.push({ sha: sha || null, outcome });
+    if (entry.outcomes.length > WINDOW_SIZE) {
+      entry.outcomes.splice(0, entry.outcomes.length - WINDOW_SIZE);
     }
-    entry.runs += 1;
-    if (test.outcome === 'pass') {
-      entry.passes += 1;
-    } else {
-      entry.failures += 1;
-      const key = test.message || test.failureType || 'unknown';
-      entry.failureMessages[key] = (entry.failureMessages[key] || 0) + 1;
-    }
-    entry.lastOutcome = test.outcome;
+    entry.lastRun = history.runs;
+    history.tests[id] = entry;
   }
 
   pruneHistory(history);
   return history;
 }
 
+/** Forget tests that no longer run and keep the file within MAX_TESTS. */
 function pruneHistory(history) {
-  // Keep at most 100 commits and 5000 tests to bound file size.
-  const commitKeys = Object.keys(history.commits).sort((a, b) =>
-    (history.commits[b] || '').localeCompare(history.commits[a] || '')
-  );
-  for (const sha of commitKeys.slice(100)) {
-    delete history.commits[sha];
+  for (const [id, entry] of Object.entries(history.tests)) {
+    if (history.runs - entry.lastRun >= STALE_AFTER_RUNS) delete history.tests[id];
   }
 
-  const testIds = Object.keys(history.tests);
-  if (testIds.length > 5000) {
-    const keep = new Set(testIds.slice(0, 5000));
-    for (const id of testIds) {
-      if (!keep.has(id)) delete history.tests[id];
-    }
+  const ids = Object.keys(history.tests);
+  if (ids.length > MAX_TESTS) {
+    // Stable sort: among tests that ran equally recently, the first ones stay.
+    ids.sort((a, b) => history.tests[b].lastRun - history.tests[a].lastRun);
+    for (const id of ids.slice(MAX_TESTS)) delete history.tests[id];
   }
+  return history;
+}
+
+/** True when the test's window is full and every outcome in it is a pass. */
+function isStable(history, testId) {
+  const entry = Object.hasOwn(history.tests, testId) ? history.tests[testId] : null;
+  return Boolean(
+    entry &&
+    entry.outcomes.length >= WINDOW_SIZE &&
+    entry.outcomes.every((o) => o.outcome === 'pass')
+  );
 }
 
 function saveHistory(historyPath, history) {
-  const dir = path.dirname(historyPath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(path.dirname(historyPath), { recursive: true });
   fs.writeFileSync(historyPath, JSON.stringify(history, null, 2));
 }
 
-module.exports = { loadHistory, recordRun, saveHistory, pruneHistory };
+module.exports = {
+  VERSION,
+  WINDOW_SIZE,
+  STALE_AFTER_RUNS,
+  MAX_TESTS,
+  emptyHistory,
+  loadHistory,
+  recordRun,
+  pruneHistory,
+  isStable,
+  saveHistory,
+};

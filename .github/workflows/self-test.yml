@@ -35,13 +35,34 @@ jobs:
       - name: Verify dist/ matches a fresh build
         run: npm run check-dist
 
+      # The gate's state lives in the cache, as the README recommends: a cache
+      # entry cannot be overwritten, so every run saves under a new key and
+      # restores the most recent one.
+      - name: Restore flaky-gate state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .flaky-gate-history.json
+            .flaky-gate-quarantine.json
+          key: flaky-gate-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            flaky-gate-${{ github.job }}-
+
       - name: Dogfood — run flaky-gate against its own tests
+        id: gate
         uses: ./
         with:
           command: npm test -- --reporters=default --reporters=jest-junit
           result-file: 'junit.xml'
-          min-runs: '1'
-          quarantine-threshold: '1'
-          update-quarantine: 'false'
         env:
           JEST_JUNIT_OUTPUT_FILE: junit.xml
+
+      # Also after a failed gate: those runs are the ones the history needs.
+      - name: Save flaky-gate state
+        if: always() && steps.gate.outputs.exit-code != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .flaky-gate-history.json
+            .flaky-gate-quarantine.json
+          key: flaky-gate-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}

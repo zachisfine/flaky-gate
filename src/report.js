@@ -1,61 +1,126 @@
 'use strict';
 
+const { describeEvidence } = require('./detect');
+
 /**
- * PR report generation — markdown for GitHub step summary and comments.
+ * Report generation: markdown for the GitHub step summary and the PR comment.
+ *
+ * Every number comes from the same values as the action outputs, and the
+ * quarantine sections describe what was actually written to the quarantine
+ * file in this run.
  */
 
-function buildReport({ run, detection }) {
+const MAX_LISTED = 25;
+
+/** A test id or message as inline code that cannot break a list or a table. */
+function code(text) {
+  const clean = String(text)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/`/g, "'")
+    .replace(/\|/g, '\\|');
+  return `\`${clean}\``;
+}
+
+function listSection(lines, title, intro, items, render) {
+  if (items.length === 0) return;
+  lines.push(`### ${title}`, '');
+  if (intro) lines.push(intro, '');
+  for (const item of items.slice(0, MAX_LISTED)) lines.push(`- ${render(item)}`);
+  if (items.length > MAX_LISTED) lines.push(`- ...and ${items.length - MAX_LISTED} more`);
+  lines.push('');
+}
+
+function withMessage({ testId, message }) {
+  return message ? `${code(testId)}: ${message}` : code(testId);
+}
+
+/**
+ * @param {object} args
+ * @param {{total: number, passed: number, failed: number, skipped: number}} args.counts
+ *   merged outcomes of this run
+ * @param {{blocking: object[], flaky: object[], quarantined: object[]}} args.classification
+ * @param {{added: string[], released: string[], expired: string[]}} args.quarantineChanges
+ *   changes written to the quarantine file in this run (empty lists when none)
+ * @param {number} args.quarantinedTotal  entries in the quarantine file after this run
+ * @param {boolean} args.updateQuarantine value of the update-quarantine input
+ */
+function buildReport({
+  counts,
+  classification,
+  quarantineChanges,
+  quarantinedTotal,
+  updateQuarantine,
+}) {
+  const { blocking, flaky, quarantined } = classification;
+  const { added, released, expired } = quarantineChanges;
+  const addedIds = new Set(added);
   const lines = [];
-  const { flaky, deterministicFailures, newCandidates, quarantined } = detection;
 
-  lines.push('## Flaky Gate Report');
-  lines.push('');
-  lines.push(`| Metric | Value |`);
-  lines.push(`| --- | --- |`);
-  lines.push(`| Tests recorded this run | ${run.total} |`);
-  lines.push(`| Passing | ${run.passed} |`);
-  lines.push(`| Failing (deterministic) | ${deterministicFailures.length} |`);
-  lines.push(`| Flaky (mixed outcomes) | ${flaky.length} |`);
-  lines.push(`| Currently quarantined | ${quarantined.length} |`);
-  lines.push(`| New quarantine candidates | ${newCandidates.length} |`);
+  lines.push('## Flaky Gate Report', '');
+  lines.push('| Metric | Value |', '| --- | --- |');
+  lines.push(`| Tests in this run | ${counts.total} |`);
+  lines.push(`| Passed | ${counts.passed} |`);
+  lines.push(`| Skipped | ${counts.skipped} |`);
+  lines.push(`| Failed | ${counts.failed} |`);
+  lines.push(`| Failed, blocking (\`deterministic-failures\`) | ${blocking.length} |`);
+  lines.push(
+    `| Failed, flaky or quarantined (\`flaky-count\`) | ${flaky.length + quarantined.length} |`
+  );
+  lines.push(`| Added to quarantine in this run | ${added.length} |`);
+  lines.push(`| Removed from quarantine in this run | ${released.length + expired.length} |`);
+  lines.push(`| Quarantined in total (\`quarantined-count\`) | ${quarantinedTotal} |`);
   lines.push('');
 
-  if (deterministicFailures.length > 0) {
-    lines.push('### Deterministic failures (gate-blocking)');
-    lines.push('');
-    for (const f of deterministicFailures.slice(0, 20)) {
-      lines.push(`- \`${f.testId}\` — ${f.message} (${f.failures} run(s) failing)`);
-    }
-    if (deterministicFailures.length > 20) {
-      lines.push(`- ...and ${deterministicFailures.length - 20} more`);
-    }
-    lines.push('');
-  }
+  listSection(
+    lines,
+    'Blocking failures',
+    'These tests failed in this run and nothing shows them to be flaky.',
+    blocking,
+    withMessage
+  );
 
   if (flaky.length > 0) {
-    lines.push('### Flaky tests detected');
-    lines.push('');
-    lines.push('| Test | Runs | Pass | Fail | Quarantined |');
-    lines.push('| --- | --- | --- | --- | --- |');
-    for (const f of flaky.slice(0, 25)) {
-      lines.push(
-        `| \`${f.testId}\` | ${f.runs} | ${f.passes} | ${f.failures} | ${f.quarantined ? 'yes' : 'no'} |`
-      );
+    lines.push('### Flaky failures', '');
+    lines.push(
+      'These tests failed in this run and their recorded outcomes show them to be flaky. ' +
+        'They fail the gate only when `fail-on-flaky` is set.',
+      ''
+    );
+    lines.push('| Test | Evidence | Quarantine |', '| --- | --- | --- |');
+    for (const f of flaky.slice(0, MAX_LISTED)) {
+      const state = addedIds.has(f.testId)
+        ? 'added in this run'
+        : updateQuarantine
+          ? 'not added (the quarantine file was not written)'
+          : 'not added (`update-quarantine` is off)';
+      lines.push(`| ${code(f.testId)} | ${describeEvidence(f.evidence)} | ${state} |`);
     }
-    if (flaky.length > 25) {
-      lines.push(`| ...and ${flaky.length - 25} more | | | | |`);
-    }
+    if (flaky.length > MAX_LISTED) lines.push(`| ...and ${flaky.length - MAX_LISTED} more | | |`);
     lines.push('');
   }
 
-  if (newCandidates.length > 0) {
-    lines.push('### Newly quarantined');
-    lines.push('');
-    for (const c of newCandidates) {
-      lines.push(`- \`${c.testId}\` moved to quarantine`);
-    }
-    lines.push('');
-  }
+  listSection(
+    lines,
+    'Quarantined failures',
+    'These tests failed in this run and were already in the quarantine file. ' +
+      'They fail the gate only when `fail-on-flaky` is set.',
+    quarantined,
+    withMessage
+  );
+  listSection(
+    lines,
+    'Released from quarantine',
+    'Every recorded run in the history window of these tests passed.',
+    released,
+    code
+  );
+  listSection(
+    lines,
+    'Dropped from quarantine',
+    'These tests have not been part of the results for a long time.',
+    expired,
+    code
+  );
 
   return lines.join('\n');
 }
