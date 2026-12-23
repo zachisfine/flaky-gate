@@ -256,12 +256,12 @@ npm test               # run the Jest suite
 npm run lint           # ESLint (flat config)
 npm run format         # format with Prettier (format:check only verifies)
 npm run build          # bundle dist/index.js and dist/post/index.js
-npm run check-dist     # rebuild and fail if dist/ differs from what is committed
+npm run check-dist     # clean rebuild; fail if dist/ differs from what is committed
 ```
 
 The action runs on Node 24 (`runs.using` in `action.yml`); `.node-version` and `engines` in `package.json` track it.
 
-`dist/` is committed because GitHub runs the bundle directly. After changing anything under `src/` or bumping a dependency, run `npm run build` and commit the result — CI runs lint, the format check, the tests and `check-dist`, and fails when the bundle is stale. `.gitattributes` forces LF line endings so the build is identical on every platform.
+`dist/` is committed because GitHub runs the bundle directly. After changing anything under `src/` or bumping a dependency, run `npm run clean && npm run build` and commit the result — CI runs lint, the format check, the tests and `check-dist`, and fails when the bundle is stale. `.gitattributes` forces LF line endings so the build is identical on every platform.
 
 ---
 
