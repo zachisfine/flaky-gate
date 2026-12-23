@@ -101,6 +101,10 @@ describe('loadQuarantine', () => {
     ],
     ['ids at the top level', '{"a::t":{}}', /does not have a "quarantined" object/],
     ['a null "quarantined"', '{"quarantined":null}', /does not have a "quarantined" object/],
+    ['a top-level null', 'null', /does not have a "quarantined" object/],
+    ['a top-level number', '3', /does not have a "quarantined" object/],
+    ['a top-level string', '"x"', /does not have a "quarantined" object/],
+    ['a top-level boolean', 'true', /does not have a "quarantined" object/],
   ])('%s quarantines nothing and says so', (_name, contents, pattern) => {
     const { quarantine, notice } = loadQuarantine(write(contents));
     expect(quarantine).toEqual(EMPTY);

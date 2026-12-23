@@ -814,6 +814,26 @@ describe('non-zero exit explained by failing tests', () => {
     ]);
     expect(t.core.calls.outputs['deterministic-failures']).toBe(8);
   });
+
+  test.each([
+    [5, 'suite::t0, suite::t1, suite::t2, suite::t3, suite::t4.'],
+    [6, 'suite::t0, suite::t1, suite::t2, suite::t3, suite::t4 and 1 more.'],
+  ])('%i blocking tests: the error line names five and counts the rest', async (count, tail) => {
+    const t = setup({
+      command: () => {
+        writeResults(
+          t.paths.result,
+          Array.from({ length: count }, (_, i) => ({ name: `t${i}`, outcome: 'fail' }))
+        );
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([
+      `Gate failed: ${count} tests failed in this run with no evidence of flakiness: ${tail}`,
+    ]);
+  });
 });
 
 /**
@@ -1063,6 +1083,26 @@ describe('detection scenarios', () => {
       quarantineIds: null,
       warns:
         /^7 test ids appear\(s\) more than once in the results; .*: suite::d1, suite::d2, suite::d3, suite::d4, suite::d5, \.\.\.\.$/,
+    },
+    {
+      name: 'six duplicated ids: the warning lists five and marks the cut',
+      results: ['d1', 'd2', 'd3', 'd4', 'd5', 'd6'].flatMap((name) => [pass(name), pass(name)]),
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      warns:
+        /^6 test ids appear\(s\) more than once in the results; .*: suite::d1, suite::d2, suite::d3, suite::d4, suite::d5, \.\.\.\.$/,
+    },
+    {
+      name: 'five duplicated ids: the warning lists all of them, without a cut',
+      results: ['d1', 'd2', 'd3', 'd4', 'd5'].flatMap((name) => [pass(name), pass(name)]),
+      exit: 0,
+      fails: [],
+      outputs: { flaky: 0, blocking: 0, quarantined: 0 },
+      quarantineIds: null,
+      warns:
+        /^5 test ids appear\(s\) more than once in the results; .*: suite::d1, suite::d2, suite::d3, suite::d4, suite::d5\.$/,
     },
     {
       name: 'duplicate id in one run, failing twice: one blocking failure, one history entry',
@@ -1385,12 +1425,16 @@ describe('detection scenarios', () => {
     let t = await step();
     expect(t.core.calls.outputs['quarantined-count']).toBe(1);
     expect(readJson(t.paths.quarantine).quarantined['suite::deleted'].missedRuns).toBe(49);
+    expect(t.core.calls.info.join('\n')).not.toMatch(/Dropped \d+ test/);
 
     t = await step();
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.outputs['quarantined-count']).toBe(0);
     expect(readJson(t.paths.quarantine).quarantined).toEqual({});
     expect(t.core.calls.state.report).toContain('### Dropped from quarantine');
+    expect(t.core.calls.info).toContain(
+      'Dropped 1 test that no longer run(s) from quarantine: suite::deleted.'
+    );
   });
 
   test('a history file in the old format is discarded: nothing in it excuses a failure', async () => {
@@ -1490,6 +1534,7 @@ describe('detection scenarios', () => {
         '{"quarantined":["suite::manual"]}',
         /does not have a "quarantined" object/,
       ],
+      ['a file holding only null', 'null', /does not have a "quarantined" object/],
     ];
 
     test.each(UNUSABLE)(

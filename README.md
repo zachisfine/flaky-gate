@@ -325,9 +325,9 @@ Pure bookkeeping — no ML, no guessing, and the failure message is never part o
 
 ### What is recorded
 
-For every test that passed or failed in a run, the history file gets one entry: the outcome and the commit the run tested ([when that is known](#which-commit-a-run-is-recorded-under)). A JUnit `<failure>` and an `<error>` are both a fail. Per test only the last **20** outcomes are kept (the window), so old results age out by themselves, and a test that has not appeared in the last 50 recorded runs is dropped from the file.
+For every test that passed or failed in a run, the history file gets one entry: the outcome and the commit the run tested ([when that is known](#which-commit-a-run-is-recorded-under)). A JUnit `<failure>` and an `<error>` are both a fail. Per test only the last **20** outcomes are kept (the window), so old results age out by themselves, and a test that has not passed or failed in the last 50 recorded runs (for example because it was deleted, renamed or skipped all that time) is dropped from the file.
 
-- **Skipped tests** record nothing: a skip creates no entry, changes no state and never blocks, whatever the test did before.
+- **Skipped tests** record nothing: a skip creates no entry, adds no outcome and never blocks, whatever the test did before. A skip does not count as running either, so a test skipped for 50 recorded runs in a row loses its history and starts again without any when it is re-enabled (its next failure blocks).
 - **A test id that appears more than once in one result file** (retries, parameterised cases with the same name) counts once for that run, as failed if any of its entries failed. Passing and failing within a single run is deliberately _not_ treated as evidence of flakiness: reporters reuse one id for different cases, and a retry plugin that reruns a failing test would otherwise excuse a real failure. A warning lists the duplicated ids.
 
 ### Which failures block
@@ -358,7 +358,7 @@ With the defaults a regression (one flip) blocks, and so does every later failur
 Things to know:
 
 - **No history means strict.** The first run, a lost cache, or a history file that cannot be read all behave the same: every failing test that is not quarantined blocks.
-- **Flips cannot tell a flaky test from a twice-broken one.** A test that failed, was fixed and failed again within the window (`P F P F`, or `F P F`) has 2 flips and is classed as flaky with the default threshold. Raise `quarantine-threshold` to demand more evidence; `1` treats every plain regression as flaky and is rarely what you want.
+- **Flips cannot tell a flaky test from a twice-broken one.** A test that failed, was fixed and failed again within the window (`F P F` has 2 flips, `P F P F` has 3) is classed as flaky with the default threshold. Raise `quarantine-threshold` to demand more evidence; `1` treats every plain regression as flaky and is rarely what you want.
 - **The window limits both thresholds.** 20 recorded outcomes hold at most 19 flips, so a `min-runs` above 20 or a `quarantine-threshold` above 19 can never be met: either switches the flip rule off, and a warning says so. Neither applies to same-commit evidence.
 - **A run without a known commit** records its outcomes without one, and they never count as same-commit evidence. See below.
 - History written by an earlier version of flaky-gate (totals per test instead of a window) cannot be converted, because totals do not say in which order or on which commit the outcomes happened. Such a file is discarded with a warning and rebuilt from this run on.
@@ -376,7 +376,7 @@ For the events in the second row `GITHUB_SHA` is the head of the default or base
 
 Two things follow for the events in the first row:
 
-- For `pull_request` the SHA is the merge commit of the pull request with its base. A new run after the base branch moved (for example after another push to the pull request) tests a different commit, even when the pull request's own head did not change; re-running an existing run keeps its SHA.
+- For `pull_request` the SHA is the merge commit of the pull request with its base. A new run after the base branch moved tests a different commit even when the pull request's own head did not change (for example after closing and reopening it); re-running an existing run keeps its SHA.
 - If a job triggered by one of these events checks out something other than `GITHUB_SHA` (another ref, another repository), the assumption does not hold for it: give that job [a history of its own](#recommended-the-actions-cache), or do not rely on same-commit evidence there.
 
 ### Failure messages

@@ -30370,7 +30370,10 @@ const VERSION = 2;
 /** Outcomes kept per test. Older outcomes age out of every decision. */
 const WINDOW_SIZE = 20;
 
-/** A test that has not run for this many recorded runs is forgotten. */
+/**
+ * A test that has not passed or failed for this many recorded runs is forgotten.
+ * A skip is not a run of the test: one that is skipped all that time goes too.
+ */
 const STALE_AFTER_RUNS = 50;
 
 /** Upper bound on tracked tests; the least recently run are dropped first. */
@@ -30470,7 +30473,8 @@ function loadHistory(historyPath) {
 /**
  * Record one run: append this run's outcome to the window of every test that
  * passed or failed. Skipped tests are left exactly as they were: no entry is
- * created and nothing about an existing entry changes.
+ * created and nothing about an existing entry changes, so a skip does not keep
+ * an entry from going stale either.
  *
  * @param {object} history   as returned by loadHistory
  * @param {string|null} sha  commit the run tested; null when unknown

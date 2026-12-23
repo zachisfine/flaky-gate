@@ -269,6 +269,25 @@ describe('recordRun', () => {
     expect(history.tests['a::kept']).toBeDefined();
   });
 
+  test('a test that is skipped in every run is forgotten after STALE_AFTER_RUNS runs', () => {
+    const history = emptyHistory();
+    recordRun(history, 'sha0', run({ 'a::off': 'pass', 'a::kept': 'pass' }));
+    recordRun(history, 'sha0', run({ 'a::off': 'fail', 'a::kept': 'pass' }));
+    const before = JSON.parse(JSON.stringify(history.tests['a::off']));
+    for (let i = 1; i < STALE_AFTER_RUNS; i += 1)
+      recordRun(history, `s${i}`, run({ 'a::off': 'skipped', 'a::kept': 'pass' }));
+    // A skip neither adds an outcome nor counts as a run of the test.
+    expect(history.tests['a::off']).toEqual(before);
+
+    recordRun(history, 'last', run({ 'a::off': 'skipped', 'a::kept': 'pass' }));
+    expect(history.tests['a::off']).toBeUndefined();
+    expect(history.tests['a::kept']).toBeDefined();
+
+    // Re-enabled, it starts without any history.
+    recordRun(history, 'back', run({ 'a::off': 'fail', 'a::kept': 'pass' }));
+    expect(history.tests['a::off'].outcomes).toEqual([{ sha: 'back', outcome: 'fail' }]);
+  });
+
   test('test ids that collide with Object.prototype members are recorded', () => {
     const history = emptyHistory();
     recordRun(history, 'sha1', run({ constructor: 'fail', toString: 'pass' }));
