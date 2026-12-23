@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report-3.0.xsd" version="3.0" name="com.example.OrderServiceTest" time="0.321" tests="4" errors="1" skipped="1" failures="1">
+  <properties>
+    <property name="java.vendor" value="Eclipse Adoptium"/>
+    <property name="line.separator" value="&#10;"/>
+  </properties>
+  <testcase name="createsOrder" classname="com.example.OrderServiceTest" time="0.012"/>
+  <testcase name="rejectsEmptyCart" classname="com.example.OrderServiceTest" time="0.004">
+    <failure message="expected: &lt;400&gt; but was: &lt;200&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: expected: <400> but was: <200>
+	at com.example.OrderServiceTest.rejectsEmptyCart(OrderServiceTest.java:41)
+]]></failure>
+    <system-out><![CDATA[2026-03-04 10:11:12 INFO  <skipped/> not really </testcase>
+]]></system-out>
+  </testcase>
+  <testcase name="loadsCatalog" classname="com.example.OrderServiceTest" time="0.002">
+    <error type="java.lang.IllegalStateException"><![CDATA[java.lang.IllegalStateException: catalog missing
+	at com.example.Catalog.load(Catalog.java:12)
+]]></error>
+  </testcase>
+  <testcase name="shipsAbroad" classname="com.example.OrderServiceTest" time="0">
+    <skipped message="disabled until customs API exists"/>
+  </testcase>
+</testsuite>

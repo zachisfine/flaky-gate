@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="4" failures="1" errors="0" time="0.014000">
+	<testsuite tests="3" failures="1" time="0.008000" name="example.com/shop/cart" timestamp="2026-03-04T10:11:12Z">
+		<properties>
+			<property name="go.version" value="go1.24.1 linux/amd64"></property>
+		</properties>
+		<testcase classname="example.com/shop/cart" name="TestAdd" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/cart" name="TestTotal/with_tax&#x9;" time="0.000000">
+			<failure message="Failed" type="">=== RUN   TestTotal/with_tax&#xA;    cart_test.go:31: total = 41, want 42&#xA;--- FAIL: TestTotal/with_tax (0.00s)&#xA;</failure>
+		</testcase>
+		<testcase classname="example.com/shop/cart" name="TestRemote" time="0.000000">
+			<skipped message="=== RUN   TestRemote&#xA;    cart_test.go:40: no network&#xA;--- SKIP: TestRemote (0.00s)&#xA;"></skipped>
+		</testcase>
+	</testsuite>
+	<testsuite tests="1" failures="0" time="0.006000" name="example.com/shop/money" timestamp="2026-03-04T10:11:12Z">
+		<testcase classname="example.com/shop/money" name="TestAdd" time="0.000000"></testcase>
+	</testsuite>
+</testsuites>

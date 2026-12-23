@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="1" failures="1" skipped="1" tests="5" time="0.412" timestamp="2026-03-04T10:11:12.123456+00:00" hostname="runner"><testcase classname="tests.test_math" name="test_add" time="0.001" /><testcase classname="tests.test_math" name="test_div[1-0]" time="0.002"><failure message="ZeroDivisionError: division by zero">a = 1, b = 0
+
+    def test_div(a, b):
+&gt;       assert a / b == 1
+E       ZeroDivisionError: division by zero
+
+tests/test_math.py:9: ZeroDivisionError</failure></testcase><testcase classname="tests.test_math" name="test_slow" time="0.000"><skipped type="pytest.skip" message="needs network">tests/test_math.py:12: needs network</skipped></testcase><testcase classname="tests.test_db" name="test_query" time="0.003"><error message="failed on setup with &quot;ConnectionError: db down&quot;">@pytest.fixture
+    def db():
+&gt;       raise ConnectionError("db down")
+E       ConnectionError: db down</error></testcase><testcase classname="tests.test_io.TestFiles" name="test_read" time="0.004"><system-out>wrote &lt;skipped&gt; marker</system-out></testcase></testsuite></testsuites>

@@ -194,6 +194,62 @@ describe('loadHistory', () => {
 });
 
 describe('recordRun', () => {
+  describe('a test that failed and then passed when re-run within the run', () => {
+    const flakyRun = (id) => new Map([[id, { outcome: 'pass', message: '', flaky: true }]]);
+
+    test('is recorded as a failure followed by a pass on the same commit', () => {
+      const history = emptyHistory();
+      recordRun(history, 'sha1', flakyRun('a::t'));
+
+      expect(history.runs).toBe(1);
+      expect(history.tests['a::t']).toEqual({
+        lastRun: 1,
+        outcomes: [
+          { sha: 'sha1', outcome: 'fail' },
+          { sha: 'sha1', outcome: 'pass' },
+        ],
+      });
+    });
+
+    test('the two entries are evidence that the test is flaky', () => {
+      const { flakyEvidence } = require('../src/detect');
+      const history = emptyHistory();
+      recordRun(history, 'sha1', flakyRun('a::t'));
+      recordRun(history, 'sha1', run({ 'a::steady': 'pass' }));
+
+      const options = { minRuns: 5, quarantineThreshold: 3 };
+      expect(flakyEvidence(history.tests['a::t'].outcomes, options)).toBeTruthy();
+      expect(flakyEvidence(history.tests['a::steady'].outcomes, options)).toBeNull();
+    });
+
+    test('the window still holds at most WINDOW_SIZE outcomes', () => {
+      const history = emptyHistory();
+      for (let i = 0; i < WINDOW_SIZE; i += 1) recordRun(history, `s${i}`, run({ 'a::t': 'pass' }));
+      recordRun(history, 'last', flakyRun('a::t'));
+
+      expect(history.tests['a::t'].outcomes).toHaveLength(WINDOW_SIZE);
+      expect(history.tests['a::t'].outcomes.slice(-2)).toEqual([
+        { sha: 'last', outcome: 'fail' },
+        { sha: 'last', outcome: 'pass' },
+      ]);
+      expect(isStable(history, 'a::t')).toBe(false);
+    });
+
+    test('the mark is ignored on a failing or skipped test', () => {
+      const history = emptyHistory();
+      recordRun(
+        history,
+        'sha1',
+        new Map([
+          ['a::f', { outcome: 'fail', flaky: true }],
+          ['a::s', { outcome: 'skipped', flaky: true }],
+        ])
+      );
+      expect(outcomesOf(history, 'a::f')).toEqual(['fail']);
+      expect(history.tests['a::s']).toBeUndefined();
+    });
+  });
+
   test('appends one outcome per test, with the commit it was seen on', () => {
     const history = emptyHistory();
     recordRun(history, 'sha1', run({ 'a::t1': 'pass', 'a::t2': 'fail' }));

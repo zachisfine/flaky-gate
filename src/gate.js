@@ -9,8 +9,9 @@
  *
  * The gate fails closed. Anything that prevents it from trusting the results
  * (the command could not be started, no result file, a result file this run
- * did not write, an unsupported format, a non-zero exit that no failing test
- * explains) fails the step instead of passing it.
+ * did not write, a result file that is not a well-formed report, an
+ * unsupported format, a non-zero exit that no failing test explains) fails the
+ * step instead of passing it.
  *
  * Nothing here loads the @actions/* toolkit: `run` receives it as an argument
  * so the logic can be exercised with fakes. src/index.js wires in the real one.
@@ -20,7 +21,8 @@ const childProcess = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-const { parseJunit } = require('./junit');
+const { parseJunit, JunitError } = require('./junit');
+const { expandGlob, hasMagic, GlobError } = require('./glob');
 const { mergeOutcomes, countOutcomes } = require('./results');
 const { loadHistory, recordRun, saveHistory, WINDOW_SIZE } = require('./history');
 const {
@@ -32,7 +34,10 @@ const {
 const { classifyRun } = require('./detect');
 const { buildReport } = require('./report');
 
-/** Parsers by `result-format` value. Only formats listed here are accepted. */
+/**
+ * Parsers by `result-format` value. Only formats listed here are accepted.
+ * A parser takes the bytes of one result file and returns { tests }.
+ */
 const RESULT_PARSERS = { junit: parseJunit };
 
 /** Most pass/fail flips a full history window can hold. */
@@ -41,13 +46,28 @@ const MAX_FLIPS = WINDOW_SIZE - 1;
 /** Value of the `exit-code` output when the command produced no exit code. */
 const NO_EXIT_CODE = -1;
 
-/** Locations searched, relative to `workdir`, when `result-file` is not set. */
+/**
+ * Locations searched, relative to `workdir`, when `result-file` is not set.
+ * They are tried in this order; the first one that holds results written by
+ * this run is used, with every file it matches.
+ */
 const AUTO_DETECT_PATTERNS = [
   'junit.xml',
   'test-results/junit.xml',
   'results.xml',
   'surefire-reports/TEST-*.xml',
+  // Maven: one file per test class.
+  'target/surefire-reports/TEST-*.xml',
+  'target/failsafe-reports/TEST-*.xml',
+  // Gradle: build/test-results/<task>/TEST-<class>.xml
+  'build/test-results/*/TEST-*.xml',
 ];
+
+/**
+ * Largest result file that is read. The whole file is held in memory while it
+ * is parsed, so a runaway report is refused instead of exhausting the runner.
+ */
+const MAX_RESULT_FILE_BYTES = 256 * 1024 * 1024;
 
 /**
  * Slack for comparing a file's modification time with the wall clock: file
@@ -320,41 +340,58 @@ function checkWorkdir(workdir) {
   }
 }
 
+/** Entries of a directory, sorted by name; none when it is absent or unreadable. */
 function listDir(dir, problems) {
   try {
-    return fs.readdirSync(dir).sort();
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   } catch (e) {
     noteProblem(problems, 'directory', dir, e);
     return [];
   }
 }
 
+/** The entries of the `result-file` input: one path or pattern per line. */
+function resultFileEntries(resultFile) {
+  return String(resultFile || '')
+    .split(/\r\n|\r|\n/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 /**
- * Paths that may hold the results: the configured file, or the auto-detect list.
+ * Where the results may be: one group per entry of `result-file`, or one per
+ * auto-detect location when the input is empty. A group is
+ * { pattern, isPattern, files }: the entry as written, whether it has
+ * wildcards, and the paths it stands for (the path itself for a plain entry,
+ * whether or not it exists).
  * Directories that exist but could not be listed are added to `problems`, if given.
  */
-function resultFileCandidates({ resultFile, workdir }, problems) {
-  if (resultFile) return [resultFile];
+function resultGroups({ resultFile, workdir }, problems) {
+  const entries = resultFileEntries(resultFile);
+  const explicit = entries.length > 0;
+  const root = explicit ? '' : path.resolve(workdir);
+  const options = { listDir: (dir) => listDir(dir, problems), root };
 
-  const candidates = [];
-  for (const pattern of AUTO_DETECT_PATTERNS) {
-    const dir = path.resolve(workdir, path.dirname(pattern));
-    const base = path.basename(pattern);
-    if (base.includes('*')) {
-      const matcher = new RegExp(
-        `^${base
-          .split('*')
-          .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
-          .join('.*')}$`
-      );
-      for (const name of listDir(dir, problems)) {
-        if (matcher.test(name)) candidates.push(path.join(dir, name));
-      }
-    } else {
-      candidates.push(path.join(dir, base));
-    }
+  try {
+    return (explicit ? entries : AUTO_DETECT_PATTERNS).map((pattern) => {
+      const isPattern = hasMagic(pattern);
+      const plain = explicit ? pattern : path.join(root, pattern);
+      return { pattern, isPattern, files: isPattern ? expandGlob(pattern, options) : [plain] };
+    });
+  } catch (e) {
+    if (e instanceof GlobError) throw new GateError(`Input "result-file": ${e.message}.`);
+    throw e;
   }
-  return candidates;
+}
+
+/**
+ * Paths that may hold the results: the configured files, or the auto-detect list.
+ * Directories that exist but could not be listed are added to `problems`, if given.
+ */
+function resultFileCandidates(inputs, problems) {
+  return [...new Set(resultGroups(inputs, problems).flatMap((group) => group.files))];
 }
 
 /** Record what the candidate files look like before the command runs. */
@@ -378,73 +415,175 @@ function describeProblem({ kind, file, error }) {
   return `result ${kind} "${file}": ${errorMessage(error)}`;
 }
 
-/**
- * Find the result file written by this run. Throws a GateError when there is
- * none, when a candidate location could not be inspected and no result file
- * was found elsewhere, or when the only files present predate the command.
- * Every error names the locations that could not be inspected.
- *
- * Returns { file, problems }: the result file, and the candidate locations
- * that could not be inspected while it was found elsewhere.
- */
-function locateResultFile(inputs, snapshot, startedAt, exitCode) {
-  const problems = [];
-  const existing = resultFileCandidates(inputs, problems)
-    .map((file) => ({ file, stat: statFile(file, problems) }))
-    .filter(({ stat }) => stat);
-
-  if (existing.length === 0) {
-    if (problems.length > 0) {
-      // Something may well be there: say what went wrong instead of "not found".
-      const [{ kind, file, error }, ...others] = problems;
-      throw new GateError(
-        `Could not read result ${kind} "${file}" (test command ${describeExit(exitCode)}): ` +
-          errorMessage(error) +
-          others.map((p) => `. Also could not read ${describeProblem(p)}`).join('')
-      );
-    }
-    if (inputs.resultFile && isDirectory(inputs.resultFile)) {
-      throw new GateError(
-        `Result file "${inputs.resultFile}" is a directory, not a file (test command ${describeExit(exitCode)}). ` +
-          'Set "result-file" to the JUnit XML file the command writes.'
-      );
-    }
-    throw new GateError(
-      inputs.resultFile
-        ? `Result file "${inputs.resultFile}" does not exist (test command ${describeExit(exitCode)}). ` +
-            'Check the "result-file" input and that the command writes its results there.'
-        : `No JUnit XML result file found in "${inputs.workdir}" (test command ${describeExit(exitCode)}; ` +
-            `looked for ${AUTO_DETECT_PATTERNS.join(', ')}). Set the "result-file" input.`
+/** The error for an entry of `result-file` that names nothing this run could use. */
+function missingResultError({ pattern, isPattern }, exitCode) {
+  const exit = describeExit(exitCode);
+  if (isPattern) {
+    return new GateError(
+      `Result file pattern "${pattern}" matched no files (test command ${exit}). ` +
+        'Check the "result-file" input and that the command writes its results there.'
     );
   }
-
-  const fresh = existing.find(({ file, stat }) => !isStale(stat, snapshot.get(file), startedAt));
-  if (!fresh) {
-    const { file, stat } = existing[0];
-    throw new GateError(
-      `Result file "${file}" is stale: it was not written by this run of the test command ` +
-        `(last modified ${new Date(stat.mtimeMs).toISOString()}, command started ` +
-        `${new Date(startedAt).toISOString()} and ${describeExit(exitCode)}). ` +
-        'Refusing to gate on results from an earlier run.' +
-        // The results of this run may be in a place that could not be searched.
-        (problems.length > 0
-          ? ' The results of this run may be elsewhere: ' +
-            problems.map((p) => `could not read ${describeProblem(p)}`).join('; ') +
-            '.'
-          : '')
+  if (isDirectory(pattern)) {
+    return new GateError(
+      `Result file "${pattern}" is a directory, not a file (test command ${exit}). ` +
+        'Set "result-file" to the JUnit XML file the command writes.'
     );
   }
-  return { file: fresh.file, problems };
+  return new GateError(
+    `Result file "${pattern}" does not exist (test command ${exit}). ` +
+      'Check the "result-file" input and that the command writes its results there.'
+  );
 }
 
-function parseResultFile(resultFile, parse) {
-  let text;
-  try {
-    text = fs.readFileSync(resultFile, 'utf8');
-  } catch (e) {
-    throw new GateError(`Could not read result file "${resultFile}": ${errorMessage(e)}`);
+function staleResultError({ file, stat }, startedAt, exitCode, problems) {
+  return new GateError(
+    `Result file "${file}" is stale: it was not written by this run of the test command ` +
+      `(last modified ${new Date(stat.mtimeMs).toISOString()}, command started ` +
+      `${new Date(startedAt).toISOString()} and ${describeExit(exitCode)}). ` +
+      'Refusing to gate on results from an earlier run.' +
+      // The results of this run may be in a place that could not be searched.
+      (problems.length > 0
+        ? ' The results of this run may be elsewhere: ' +
+          problems.map((p) => `could not read ${describeProblem(p)}`).join('; ') +
+          '.'
+        : '')
+  );
+}
+
+/** The entries of `list` without repeats of the same file, however its path is written. */
+function uniqueFiles(list) {
+  const seen = new Set();
+  return list.filter(({ file }) => {
+    const key = path.resolve(file);
+    return !seen.has(key) && seen.add(key);
+  });
+}
+
+/**
+ * Find the result files written by this run.
+ *
+ * With `result-file` set, every entry must name at least one file this run
+ * wrote: a plain path that is missing or stale, or a pattern that matches
+ * nothing fresh, is an error, and so is any location that could not be
+ * inspected. A pattern may also match files from an earlier run next to fresh
+ * ones; those are left out and returned as `skipped`.
+ *
+ * Without it, the first auto-detect location that holds fresh files is used,
+ * with all of its fresh files. Throws when there is none, when a location could
+ * not be inspected and no result file was found elsewhere, or when the only
+ * files present predate the command.
+ *
+ * Every error names the locations that could not be inspected.
+ *
+ * Returns { files, skipped, unused, problems }: the result files as
+ * { file, stat }, the stale files that were left out, the fresh files in
+ * auto-detect locations after the one that was used, and the locations that
+ * could not be inspected while results were found elsewhere.
+ */
+function locateResultFiles(inputs, snapshot, startedAt, exitCode) {
+  const problems = [];
+  const explicit = resultFileEntries(inputs.resultFile).length > 0;
+
+  // Every directory is listed before any file is looked at, and each file is
+  // looked at once however many entries name it.
+  const groups = resultGroups(inputs, problems);
+  const stats = new Map();
+  const statOnce = (file) => {
+    if (!stats.has(file)) stats.set(file, statFile(file, problems));
+    return stats.get(file);
+  };
+  const located = groups.map((group) => ({
+    ...group,
+    existing: group.files
+      .map((file) => ({ file, stat: statOnce(file) }))
+      .filter(({ stat }) => stat),
+  }));
+  const existing = uniqueFiles(located.flatMap((group) => group.existing));
+
+  // Results may well be in a place that could not be searched: say what went
+  // wrong instead of "not found". Where the user named the locations, nothing
+  // is assumed about one that could not be read.
+  if (problems.length > 0 && (explicit || existing.length === 0)) {
+    const [{ kind, file, error }, ...others] = problems;
+    throw new GateError(
+      `Could not read result ${kind} "${file}" (test command ${describeExit(exitCode)}): ` +
+        errorMessage(error) +
+        others.map((p) => `. Also could not read ${describeProblem(p)}`).join('')
+    );
   }
-  return parse(text).tests;
+
+  const isFresh = ({ file, stat }) => !isStale(stat, snapshot.get(file), startedAt);
+
+  if (explicit) {
+    const files = [];
+    const skipped = [];
+    for (const group of located) {
+      if (group.existing.length === 0) throw missingResultError(group, exitCode);
+      const fresh = group.existing.filter(isFresh);
+      if (fresh.length === 0) {
+        throw staleResultError(group.existing[0], startedAt, exitCode, problems);
+      }
+      files.push(...fresh);
+      skipped.push(...group.existing.filter((entry) => !isFresh(entry)));
+    }
+    return { files: uniqueFiles(files), skipped: uniqueFiles(skipped), unused: [], problems };
+  }
+
+  if (existing.length === 0) {
+    throw new GateError(
+      `No JUnit XML result file found in "${inputs.workdir}" (test command ${describeExit(exitCode)}; ` +
+        `looked for ${AUTO_DETECT_PATTERNS.join(', ')}). Set the "result-file" input.`
+    );
+  }
+  const chosen = located.find((group) => group.existing.some(isFresh));
+  if (!chosen) throw staleResultError(existing[0], startedAt, exitCode, problems);
+  return {
+    files: chosen.existing.filter(isFresh),
+    skipped: chosen.existing.filter((entry) => !isFresh(entry)),
+    unused: uniqueFiles(
+      located.filter((group) => group !== chosen).flatMap((group) => group.existing.filter(isFresh))
+    ),
+    problems,
+  };
+}
+
+/**
+ * Read and parse one result file. A file that cannot be read, is too large or
+ * is not a well-formed report is a GateError: the gate does not guess at
+ * results it could not read in full.
+ */
+function parseResultFile({ file, stat }, parse) {
+  if (stat.size > MAX_RESULT_FILE_BYTES) {
+    throw new GateError(
+      `Result file "${file}" is too large to read (${stat.size} bytes; the limit is ` +
+        `${MAX_RESULT_FILE_BYTES} bytes).`
+    );
+  }
+  let bytes;
+  try {
+    bytes = fs.readFileSync(file);
+  } catch (e) {
+    throw new GateError(`Could not read result file "${file}": ${errorMessage(e)}`);
+  }
+  try {
+    return parse(bytes).tests;
+  } catch (e) {
+    if (e instanceof JunitError) {
+      throw new GateError(
+        `Result file "${file}" is not a usable JUnit XML report: ${e.message}. ` +
+          'It may have been cut short or written in another format; the gate does not guess ' +
+          'at results it cannot read in full.'
+      );
+    }
+    throw e;
+  }
+}
+
+/** At most five names, for a one-line message. */
+function listSome(names) {
+  const shown = names.slice(0, 5).join(', ');
+  return names.length > 5 ? `${shown} and ${names.length - 5} more` : shown;
 }
 
 // --- Gate decision ---------------------------------------------------------
@@ -455,9 +594,7 @@ function plural(count, noun) {
 
 /** At most five test ids, for a one-line message. */
 function listIds(items) {
-  const ids = items.map((item) => item.testId);
-  const shown = ids.slice(0, 5).join(', ');
-  return ids.length > 5 ? `${shown} and ${ids.length - 5} more` : shown;
+  return listSome(items.map((item) => item.testId));
 }
 
 /** Pass message for a run without failing tests; says only what the results show. */
@@ -644,18 +781,42 @@ async function gate(deps, outputs) {
   core.info(`Test command ${describeExit(exitCode)}.`);
 
   // --- 2. Locate and parse the results this run wrote ---
-  const { file: resultFile, problems } = locateResultFile(inputs, snapshot, startedAt, exitCode);
-  for (const problem of problems) {
+  const located = locateResultFiles(inputs, snapshot, startedAt, exitCode);
+  const resultFiles = located.files.map(({ file }) => file);
+  const single = resultFiles.length === 1;
+  for (const problem of located.problems) {
     core.warning(
       `Could not read ${describeProblem(problem)}. Results there, if any, are not part of ` +
-        `this gate; it uses "${resultFile}".`
+        `this gate; it uses ${single ? `"${resultFiles[0]}"` : `${resultFiles.length} other result files`}.`
     );
   }
-  const tests = parseResultFile(resultFile, parse);
+  if (located.skipped.length > 0) {
+    core.warning(
+      `${plural(located.skipped.length, 'result file')} not written by this run of the test command ` +
+        `(left over from an earlier run) and not part of this gate: ` +
+        `${listSome(located.skipped.map(({ file }) => file))}.`
+    );
+  }
+  if (located.unused.length > 0) {
+    core.warning(
+      `${plural(located.unused.length, 'more result file')} from this run found in another ` +
+        `location and not part of this gate: ${listSome(located.unused.map(({ file }) => file))}. ` +
+        'Without "result-file" only the first location that has results is read; list every ' +
+        'location in "result-file" to gate on all of them.'
+    );
+  }
+  let tests = [];
+  for (const resultFile of located.files) {
+    tests = tests.concat(parseResultFile(resultFile, parse));
+  }
   if (tests.length === 0) {
     core.warning('No test cases parsed from result file.');
   }
-  core.info(`Parsed ${tests.length} tests from ${resultFile}`);
+  core.info(
+    single
+      ? `Parsed ${tests.length} tests from ${resultFiles[0]}`
+      : `Parsed ${tests.length} tests from ${resultFiles.length} result files: ${listSome(resultFiles)}`
+  );
 
   // One outcome per test id; everything below looks only at these tests.
   const { outcomes, duplicateIds } = mergeOutcomes(tests);
@@ -667,6 +828,13 @@ async function gate(deps, outputs) {
     );
   }
   const counts = countOutcomes(outcomes);
+  const retried = [...outcomes].filter(([, merged]) => merged.flaky).map(([id]) => id);
+  if (retried.length > 0) {
+    core.info(
+      `${plural(retried.length, 'test')} failed and then passed when re-run within this run; ` +
+        `each is recorded as a failure followed by a pass: ${listSome(retried)}.`
+    );
+  }
 
   // --- 3. Record this run and classify the tests that failed in it ---
   const loadedHistory = loadHistory(inputs.historyPath);
