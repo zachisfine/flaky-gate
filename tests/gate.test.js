@@ -116,6 +116,13 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
+/** A quarantine file with one entry, for checking quarantined-count on early failures. */
+const ONE_QUARANTINED = {
+  version: 1,
+  quarantined: { 'suite::shaky': { reason: 'manual', addedAt: '2026-01-01T00:00:00.000Z' } },
+  detected: {},
+};
+
 function expectAllOutputsSet(core) {
   expect(Object.keys(core.calls.outputs).sort()).toEqual(OUTPUT_NAMES);
   for (const name of OUTPUT_NAMES) {
@@ -483,6 +490,17 @@ describe('missing result file', () => {
 
     expect(t.core.calls.failed[0]).toContain('does not exist');
   });
+
+  test('quarantined-count still reports the existing quarantine', async () => {
+    const t = setup({ command: () => 1 });
+    saveQuarantine(t.paths.quarantine, ONE_QUARANTINED);
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain('does not exist');
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['quarantined-count']).toBe(1);
+  });
 });
 
 describe('stale result file', () => {
@@ -501,6 +519,18 @@ describe('stale result file', () => {
       expect(fs.existsSync(t.paths.history)).toBe(false);
     }
   );
+
+  test('quarantined-count still reports the existing quarantine', async () => {
+    const t = setup({ command: () => 0 });
+    writeResults(t.paths.result, [{ name: 'a' }]);
+    saveQuarantine(t.paths.quarantine, ONE_QUARANTINED);
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/is stale/);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['quarantined-count']).toBe(1);
+  });
 
   test('a file created during the run but dated before it is rejected', async () => {
     const t = setup({
@@ -579,6 +609,55 @@ describe('stale result file', () => {
 
     expect(t.core.calls.failed).toEqual([]);
     expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a']);
+  });
+
+  describe('a pre-existing file rewritten by the command, with explicit times', () => {
+    const STARTED_AT = Date.UTC(2026, 0, 15, 12, 0, 0);
+
+    function setTime(file, ms) {
+      const time = new Date(ms);
+      fs.utimesSync(file, time, time);
+    }
+
+    test('a rewrite of the same size with a newer modification time is accepted', async () => {
+      const cases = [{ name: 'a' }, { name: 'b' }];
+      const t = setup({
+        now: () => STARTED_AT,
+        command: () => {
+          writeResults(t.paths.result, cases);
+          setTime(t.paths.result, STARTED_AT + 1000);
+          return 0;
+        },
+      });
+      writeResults(t.paths.result, cases);
+      setTime(t.paths.result, STARTED_AT - 60 * 60 * 1000);
+      const sizeBefore = fs.statSync(t.paths.result).size;
+      await t.go();
+
+      expect(fs.statSync(t.paths.result).size).toBe(sizeBefore);
+      expect(t.core.calls.failed).toEqual([]);
+      expect(Object.keys(readJson(t.paths.history).tests).sort()).toEqual(['suite::a', 'suite::b']);
+      expect(readJson(t.paths.history).tests['suite::a'].runs).toBe(1);
+    });
+
+    test('a rewrite of a different size with the same modification time is accepted', async () => {
+      const t = setup({
+        now: () => STARTED_AT,
+        command: () => {
+          writeResults(t.paths.result, [{ name: 'a' }]);
+          setTime(t.paths.result, STARTED_AT);
+          return 0;
+        },
+      });
+      writeResults(t.paths.result, [{ name: 'a-much-longer-name' }]);
+      setTime(t.paths.result, STARTED_AT);
+      const sizeBefore = fs.statSync(t.paths.result).size;
+      await t.go();
+
+      expect(fs.statSync(t.paths.result).size).not.toBe(sizeBefore);
+      expect(t.core.calls.failed).toEqual([]);
+      expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a']);
+    });
   });
 
   test('auto-detection skips a stale candidate in favour of a fresh one', async () => {

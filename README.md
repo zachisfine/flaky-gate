@@ -119,7 +119,7 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 
 ### The command runs in a shell
 
-`command` is executed like a workflow `run:` step, so `&&`, pipes, redirects, `VAR=value cmd` and environment variable expansion all work:
+`command` is executed like a workflow `run:` step, so `&&`, pipes, redirects and environment variable expansion work; with bash and sh, `VAR=value cmd` works too:
 
 | Runner          | Shell                                                  |
 | --------------- | ------------------------------------------------------ |
@@ -134,7 +134,7 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
     result-file: junit.xml
 ```
 
-With `pipefail`, a failing `go test` still makes the pipeline exit non-zero. On Windows the command must be a single `cmd.exe` line (use `%VAR%`, not `$VAR`). `cmd.exe /C` would run only the first line of a multi-line value, so a `command` containing a line break (for example a `command: |` block with several lines) fails the step on Windows before anything runs: join the commands with `&&`, or put them in a script and run that. Multi-line commands work with bash and sh. To use another shell on Windows, invoke it explicitly, for example `command: bash -c "..."` or `command: bash ./ci/test.sh`.
+With `pipefail`, a failing `go test` still makes the pipeline exit non-zero. On Windows the command must be a single `cmd.exe` line: use `%VAR%`, not `$VAR`, and `set VAR=value&& cmd` instead of `VAR=value cmd` (no space before `&&`, or the space becomes part of the value). `cmd.exe /C` would run only the first line of a multi-line value, so a `command` containing a line break (for example a `command: |` block with several lines) fails the step on Windows before anything runs: join the commands with `&&`, or put them in a script and run that. Multi-line commands work with bash and sh. To use another shell on Windows, invoke it explicitly, for example `command: bash -c "..."` or `command: bash ./ci/test.sh`.
 
 The command inherits the step's environment except for the `github-token` input (`INPUT_GITHUB-TOKEN`), which is removed so the token given for PR comments is not readable by your tests.
 
