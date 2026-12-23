@@ -47,21 +47,7 @@ inputs:
     required: false
     default: ''
 
-outputs:
-  exit-code:
-    description: 'Exit code of the wrapped test command'
-    value: ${{ steps.run-tests.outputs.exit_code }}
-  flaky-count:
-    description: 'Number of tests detected as flaky this run'
-    value: ${{ steps.detect.outputs.flaky_count }}
-  deterministic-failures:
-    description: 'Number of non-flaky test failures'
-    value: ${{ steps.detect.outputs.deterministic_failures }}
-  quarantined-count:
-    description: 'Total tests in the quarantine file after this run'
-    value: ${{ steps.detect.outputs.quarantined_count }}
-
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'dist/index.js'
   post: 'dist/post/index.js'
