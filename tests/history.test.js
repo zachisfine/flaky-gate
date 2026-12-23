@@ -159,6 +159,58 @@ describe('loadHistory', () => {
     });
   });
 
+  const REPAIRED =
+    '1 test entry with invalid outcomes, commit ids or run numbers kept without the invalid parts';
+  const passes = (sha) => [
+    { sha, outcome: 'pass' },
+    { sha: 'ok', outcome: 'fail' },
+  ];
+
+  test('an entry whose only damage is an invalid commit id is reported and kept without it', () => {
+    const file = write({
+      version: 2,
+      runs: 3,
+      tests: { 'a::b': { lastRun: 2, outcomes: passes('bad sha!') } },
+    });
+    const { history, notice } = loadHistory(file);
+
+    expect(notice).toBe(
+      `History file "${file}" is damaged: ${REPAIRED}. ` +
+        'What could be read is used, and the file is rewritten from it.'
+    );
+    expect(history.tests['a::b']).toEqual({
+      lastRun: 2,
+      outcomes: [
+        { sha: null, outcome: 'pass' },
+        { sha: 'ok', outcome: 'fail' },
+      ],
+    });
+  });
+
+  test.each([
+    ['greater than "runs"', 4],
+    ['a string', '2'],
+    ['negative', -1],
+    ['missing', undefined],
+  ])(
+    'an entry whose only damage is a "lastRun" that is %s is reported and counted as just run',
+    (_name, lastRun) => {
+      const file = write({
+        version: 2,
+        runs: 3,
+        tests: { 'a::b': { lastRun, outcomes: passes('abc') } },
+      });
+      const { history, notice } = loadHistory(file);
+
+      expect(notice).toBe(
+        `History file "${file}" is damaged: ${REPAIRED}. ` +
+          'What could be read is used, and the file is rewritten from it.'
+      );
+      expect(history.runs).toBe(3);
+      expect(history.tests['a::b']).toEqual({ lastRun: 3, outcomes: passes('abc') });
+    }
+  );
+
   test.each([
     ['no "tests"', { version: 2, runs: 3 }],
     ['an array as "tests"', { version: 2, runs: 3, tests: [] }],
@@ -528,14 +580,20 @@ describe('pruneHistory', () => {
   });
 
   test('a single run with more than MAX_TESTS tests keeps all of them and nothing else', () => {
+    // More earlier tests than the run overshoots the limit by: none of them
+    // may stay, although dropping as many as the overshoot would be enough to
+    // look like a cut.
+    const earlier = Array.from({ length: 20 }, (_, i) => `earlier::t${i}`);
     const history = emptyHistory();
-    recordRun(history, 'sha0', run({ 'earlier::t': 'pass' }));
+    recordRun(history, 'sha0', run(Object.fromEntries(earlier.map((id) => [id, 'pass']))));
     const big = new Map();
     for (let i = 0; i < MAX_TESTS + 10; i += 1) big.set(`t${i}`, { outcome: 'pass' });
     recordRun(history, 'sha1', big);
 
-    expect(Object.keys(history.tests)).toHaveLength(MAX_TESTS + 10);
-    expect(history.tests['earlier::t']).toBeUndefined();
+    const ids = Object.keys(history.tests);
+    expect(ids).toHaveLength(MAX_TESTS + 10);
+    expect(ids.filter((id) => id.startsWith('earlier::'))).toEqual([]);
+    expect(ids.every((id) => big.has(id))).toBe(true);
   });
 });
 

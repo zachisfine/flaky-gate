@@ -128,6 +128,8 @@ Only the [auto-detected result locations](#result-files) are looked up under `wo
 
 This is how paths have always been resolved, so no workflow has to change. Missing parent directories of `history-file` and `quarantine-file` are created.
 
+Log lines, warnings and errors show the **resolved, absolute path** of `workdir`, of the state files and of every result file, not the value as written in the workflow: with `result-file: packages/api/junit.xml` the log reads `Parsed 12 tests from /home/runner/work/repo/repo/packages/api/junit.xml`, and a missing file is reported as `Result file "/home/runner/work/repo/repo/packages/api/junit.xml" does not exist`. A message therefore always says where a file was looked for or written. A `result-file` pattern is not a path and is quoted as written; when a relative one matches nothing, the message names the directory it was searched from (`Result file pattern "reports/*.xml" matched no files in "/home/runner/work/repo/repo"`).
+
 ### True or false inputs
 
 `update-quarantine` and `fail-on-flaky` take `true` or `false` in any letter case; `yes`, `on` and `1` are accepted for true, and `no`, `off` and `0` for false. Leaving the input out or empty gives its default. Any other value (a typo such as `ture`, for example) fails the step before the command runs, with an error that names the input, instead of being read as one or the other.
@@ -283,6 +285,8 @@ How this works:
 - Add both files to `.gitignore` so they are not committed by accident.
 
 Both files are written in one step: the new content goes to `<file>.tmp` next to the file, which is then renamed over it. A run that is cancelled or runs out of disk space while writing therefore leaves the previous file intact, never half a file. A leftover `<file>.tmp` from such a run is harmless and is overwritten by the next one.
+
+A state file may be a symbolic link, for example into a directory that outlives the job on a self-hosted runner. The file the link leads to is the one that is replaced, with its `.tmp` next to it, and the link stays a link; a link to a file that does not exist yet creates that file, provided its directory exists.
 
 ### Alternative: committing the files
 
@@ -481,6 +485,8 @@ Quarantined tests still run and are still reported; their failures just do not b
 ```
 
 You can add entries by hand; only the id is needed, in the form shown in the report (see [Test ids](#test-ids)). Any id is safe to use, including names such as `__proto__`, `constructor` or `toString`.
+
+The value of an entry is an object, `{}` when there is nothing to say. An entry written with any other value (`"some.test::name": "flaky, see ticket 123"`, `null`, `true`, a number, a list) still quarantines its test, and a warning names the file and the first such ids. The value itself cannot be kept: a text becomes the entry's `reason`, anything else is read as `{}`, and the file is written that way the next time the action saves it.
 
 `version` is the format of the file and is written on every save. A hand-written file may leave it out; a file that states any other version is [not used](#an-unusable-quarantine-file).
 

@@ -89,6 +89,163 @@ describe('writeJsonFile', () => {
     expect(renamed).toEqual([[temporaryPath(file), file]]);
   });
 
+  describe('a state file that is a symbolic link', () => {
+    // Creating a link needs a privilege on Windows that a CI runner or a
+    // developer machine may not have.
+    const canLink = (() => {
+      const probe = fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-link-'));
+      try {
+        fs.writeFileSync(path.join(probe, 'target'), '');
+        fs.symlinkSync(path.join(probe, 'target'), path.join(probe, 'link'), 'file');
+        return true;
+      } catch {
+        return false;
+      } finally {
+        fs.rmSync(probe, { recursive: true, force: true });
+      }
+    })();
+    const linkTest = canLink ? test : test.skip;
+
+    let persist;
+    let real;
+    let link;
+
+    beforeEach(() => {
+      persist = path.join(dir, 'persist');
+      fs.mkdirSync(persist);
+      real = path.join(persist, 'history.json');
+      link = path.join(dir, 'work', 'history.json');
+      fs.mkdirSync(path.dirname(link));
+    });
+
+    const isLink = (file) => fs.lstatSync(file).isSymbolicLink();
+
+    linkTest('is written through: the linked file gets the data and the link stays', () => {
+      fs.writeFileSync(real, '{"old":true}');
+      fs.symlinkSync(real, link, 'file');
+      writeJsonFile(link, { old: false });
+
+      expect(isLink(link)).toBe(true);
+      expect(isLink(real)).toBe(false);
+      expect(JSON.parse(fs.readFileSync(real, 'utf8'))).toEqual({ old: false });
+      expect(JSON.parse(fs.readFileSync(link, 'utf8'))).toEqual({ old: false });
+      // The temporary file was next to the linked file, and is gone.
+      expect(fs.readdirSync(persist)).toEqual(['history.json']);
+      expect(fs.readdirSync(path.dirname(link))).toEqual(['history.json']);
+    });
+
+    linkTest('a relative link is followed from the directory it is in', () => {
+      fs.writeFileSync(real, '{"old":true}');
+      fs.symlinkSync(path.join('..', 'persist', 'history.json'), link, 'file');
+      writeJsonFile(link, { old: false });
+
+      expect(isLink(link)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(real, 'utf8'))).toEqual({ old: false });
+    });
+
+    linkTest('a link to a file that does not exist yet creates that file', () => {
+      fs.symlinkSync(real, link, 'file');
+      writeJsonFile(link, { first: true });
+
+      expect(isLink(link)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(real, 'utf8'))).toEqual({ first: true });
+      expect(fs.readdirSync(persist)).toEqual(['history.json']);
+    });
+
+    linkTest('a link to a link is followed to the file at the end', () => {
+      fs.writeFileSync(real, '{"old":true}');
+      const middle = path.join(dir, 'middle.json');
+      fs.symlinkSync(real, middle, 'file');
+      fs.symlinkSync(middle, link, 'file');
+      writeJsonFile(link, { old: false });
+
+      expect(isLink(link)).toBe(true);
+      expect(isLink(middle)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(real, 'utf8'))).toEqual({ old: false });
+    });
+
+    linkTest('a failed write leaves the linked file and the link as they were', () => {
+      fs.writeFileSync(real, '{"old":true}');
+      fs.symlinkSync(real, link, 'file');
+      const io = {
+        ...fs,
+        renameSync: () => {
+          throw denied('rename');
+        },
+      };
+
+      expect(() => writeJsonFile(link, { old: false }, io)).toThrow(/EACCES/);
+      expect(isLink(link)).toBe(true);
+      expect(fs.readFileSync(real, 'utf8')).toBe('{"old":true}');
+      expect(fs.readdirSync(persist)).toEqual(['history.json']);
+    });
+  });
+
+  // Runs everywhere: the same resolution with the file system stood in for.
+  test('the temporary file is written next to the file a link leads to', () => {
+    const file = path.join(dir, 'work', 'state.json');
+    const target = path.join(dir, 'persist', 'state.json');
+    const written = [];
+    const renamed = [];
+    const io = {
+      mkdirSync: () => {},
+      realpathSync: (p) => {
+        if (p === file) return target;
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      readlinkSync: () => {
+        throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
+      },
+      writeFileSync: (p) => written.push(p),
+      renameSync: (from, to) => renamed.push([from, to]),
+      rmSync: () => {},
+    };
+    writeJsonFile(file, {}, io);
+
+    expect(written).toEqual([temporaryPath(target)]);
+    expect(renamed).toEqual([[temporaryPath(target), target]]);
+  });
+
+  test('a link whose target does not exist is followed by reading the link', () => {
+    const file = path.join(dir, 'work', 'state.json');
+    const target = path.join(dir, 'persist', 'state.json');
+    const renamed = [];
+    const io = {
+      mkdirSync: () => {},
+      realpathSync: () => {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      readlinkSync: (p) => {
+        if (p === file) return path.join('..', 'persist', 'state.json');
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      writeFileSync: () => {},
+      renameSync: (from, to) => renamed.push([from, to]),
+      rmSync: () => {},
+    };
+    writeJsonFile(file, {}, io);
+
+    expect(renamed).toEqual([[temporaryPath(target), target]]);
+  });
+
+  test('links that never end are given up on: the path itself is written', () => {
+    const file = path.join(dir, 'state.json');
+    const renamed = [];
+    const io = {
+      mkdirSync: () => {},
+      realpathSync: () => {
+        throw Object.assign(new Error('ELOOP'), { code: 'ELOOP' });
+      },
+      readlinkSync: (p) => p,
+      writeFileSync: () => {},
+      renameSync: (from, to) => renamed.push([from, to]),
+      rmSync: () => {},
+    };
+    writeJsonFile(file, {}, io);
+
+    expect(renamed).toEqual([[temporaryPath(file), file]]);
+  });
+
   test('a write that fails half way leaves the previous file intact and no temporary file', () => {
     const file = path.join(dir, 'state.json');
     fs.writeFileSync(file, '{"old":true}');

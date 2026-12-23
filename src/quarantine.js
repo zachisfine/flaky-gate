@@ -24,7 +24,9 @@ const { describeEvidence } = require('./detect');
  * Quarantined tests still run and are reported; a failure of one does not fail
  * the build unless fail-on-flaky is set. Entries can be added by hand: only the
  * test id key is required, and a file without "version" is read as the current
- * version. Any other version is not read (see loadQuarantine). The version is
+ * version. The value of an entry should be an object; one that is not still
+ * quarantines its test, but is reported and not kept as written (see
+ * loadQuarantine). Any other version is not read (see loadQuarantine). The version is
  * written on every save.
  *
  * Test ids are used as keys, so `quarantined` is an object without a
@@ -46,6 +48,15 @@ function emptyQuarantine() {
   return { version: VERSION, quarantined: Object.create(null) };
 }
 
+/** Test ids named in a warning about entries that are not objects. */
+const MAX_NAMED_IDS = 5;
+
+/** Ids for a warning: JSON-quoted, cut short, and only the first few. */
+function nameIds(ids) {
+  const named = ids.slice(0, MAX_NAMED_IDS).map((id) => JSON.stringify(id.slice(0, 80)));
+  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
+}
+
 /**
  * Load the quarantine file.
  *
@@ -54,12 +65,20 @@ function emptyQuarantine() {
  * test is exempt). Malformed includes a JSON object without a "quarantined"
  * object, and a list of ids in place of that object.
  *
- * @returns {{ quarantine: object, notice: string|null }} `notice` explains why
- *   an existing file was not used, or is null. A caller that gets a notice must
- *   not save over the file: it may hold entries this function could not read.
+ * In a usable file every key of "quarantined" is a quarantined test, whatever
+ * its value. A value that is not an object cannot be kept as it is, because an
+ * entry is an object: a text is taken as the entry's reason, anything else
+ * becomes an entry without details. That is reported in `warning`.
+ *
+ * @returns {{ quarantine: object, notice: string|null, warning: string|null }}
+ *   `notice` explains why an existing file was not used, or is null. A caller
+ *   that gets a notice must not save over the file: it may hold entries this
+ *   function could not read. `warning` says which entries of a file that is
+ *   used were not objects and how they were read, or is null; it does not stop
+ *   the file from being used or saved.
  */
 function loadQuarantine(quarantinePath) {
-  const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice });
+  const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice, warning: null });
   if (!quarantinePath) return fresh(null);
 
   let text;
@@ -101,10 +120,32 @@ function loadQuarantine(quarantinePath) {
   }
 
   const quarantine = emptyQuarantine();
+  const misshapen = [];
   for (const [id, entry] of Object.entries(data.quarantined)) {
-    quarantine.quarantined[id] = isPlainObject(entry) ? { ...entry } : {};
+    if (isPlainObject(entry)) {
+      quarantine.quarantined[id] = { ...entry };
+      continue;
+    }
+    misshapen.push(id);
+    // A note written in place of the entry is the best reason there is.
+    quarantine.quarantined[id] =
+      typeof entry === 'string' && entry.trim() !== '' ? { reason: entry } : {};
   }
-  return { quarantine, notice: null };
+  const count = misshapen.length;
+  return {
+    quarantine,
+    notice: null,
+    warning:
+      count > 0
+        ? `Quarantine file "${quarantinePath}": ${count} ` +
+          `${count === 1 ? 'entry has' : 'entries have'} a value that is not an object ` +
+          `(${nameIds(misshapen)}). ` +
+          `${count === 1 ? 'Its test is' : 'Their tests are'} still quarantined; a text value is ` +
+          'kept as the reason, any other value is read as an entry without details, and the ' +
+          'file is written that way the next time it is saved. Write each entry as ' +
+          '"<test id>": { "reason": "..." }.'
+        : null,
+  };
 }
 
 function isQuarantined(quarantine, testId) {

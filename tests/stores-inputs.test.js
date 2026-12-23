@@ -13,6 +13,7 @@ const os = require('os');
 const path = require('path');
 
 const { run, readBool, readCount } = require('../src/gate');
+const { loadHistory } = require('../src/history');
 
 const OUTPUT_NAMES = ['deterministic-failures', 'exit-code', 'flaky-count', 'quarantined-count'];
 const PROTOTYPE_IDS = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty'];
@@ -305,10 +306,25 @@ describe('state files that are damaged or in another format version', () => {
         },
       },
     });
-    // The rewritten file loads without a complaint on the next run.
-    const next = failingRun();
+    // The rewritten file loads without a complaint, here and in the next run.
+    expect(loadHistory(historyFile).notice).toBeNull();
+    // That run writes a report of another size: one identical to the report
+    // already there could be taken for a leftover of the first run, and the
+    // gate would then stop before it reads the history.
+    const next = setup({
+      inputs: { 'result-file': 'junit.xml' },
+      command: () => {
+        writeFile(path.join(tmp, 'junit.xml'), junit({ t: 'fail', u: 'pass', v: 'pass' }));
+        return 1;
+      },
+    });
     await next.go();
     expect(next.calls.warnings).toEqual([]);
+    expect(next.calls.failed).toEqual([]);
+    const reread = readJson(historyFile);
+    expect(reread.runs).toBe(5);
+    expect(Object.keys(reread.tests)).toEqual(['t', 'u', 'v']);
+    expect(reread.tests.t.outcomes).toHaveLength(5);
   });
 
   test.each([
@@ -367,6 +383,34 @@ describe('state files that are damaged or in another format version', () => {
       expectAllOutputsSet(t.calls);
     }
   );
+
+  test('quarantine entries that are not objects are reported, honoured and saved as entries', async () => {
+    const quarantineFile = path.join(tmp, '.flaky-gate-quarantine.json');
+    writeFile(
+      quarantineFile,
+      '{"version":1,"quarantined":{"t":"flaky, see ticket 123","gone":7,"u":{"reason":"manual"}}}'
+    );
+    const t = failingRun();
+    await t.go();
+
+    expect(t.calls.warnings).toEqual([
+      `Quarantine file "${quarantineFile}": 2 entries have a value that is not an object ` +
+        '("t", "gone"). Their tests are still quarantined; a text value is kept as the reason, ' +
+        'any other value is read as an entry without details, and the file is written that ' +
+        'way the next time it is saved. Write each entry as "<test id>": { "reason": "..." }.',
+    ]);
+    // The failing test is excused by its entry.
+    expect(t.calls.failed).toEqual([]);
+    expect(t.calls.outputs).toMatchObject({ 'flaky-count': 1, 'deterministic-failures': 0 });
+    expect(readJson(quarantineFile)).toEqual({
+      version: 1,
+      quarantined: {
+        t: { reason: 'flaky, see ticket 123' },
+        gone: { missedRuns: 1 },
+        u: { reason: 'manual' },
+      },
+    });
+  });
 
   test('every state file written carries its format version', async () => {
     writeHistory(path.join(tmp, '.flaky-gate-history.json'), ['t'], 'PFP');
@@ -629,7 +673,8 @@ describe('path inputs are resolved against the workspace, not against workdir', 
     await t.go();
 
     expect(t.calls.failed).toEqual([
-      'Result file "out/junit.xml" does not exist (test command exited 0). Check the ' +
+      `Result file "${path.join(workspace, 'out', 'junit.xml')}" does not exist ` +
+        '(test command exited 0). Check the ' +
         '"result-file" input and that the command writes its results there. Relative ' +
         `"result-file" paths are resolved against the workspace ("${workspace}"), not against ` +
         '"workdir": a file of that name exists under "workdir", so use ' +
@@ -646,12 +691,19 @@ describe('path inputs are resolved against the workspace, not against workdir', 
     });
     await missing.go();
     expect(missing.calls.failed).toHaveLength(1);
-    expect(missing.calls.failed[0]).toMatch(/^Result file "out\/other\.xml" does not exist/);
-    expect(missing.calls.failed[0]).not.toContain('workspace');
+    expect(missing.calls.failed[0]).toBe(
+      `Result file "${path.join(workspace, 'out', 'other.xml')}" does not exist ` +
+        '(test command exited 0). Check the "result-file" input and that the command writes ' +
+        'its results there.'
+    );
 
     const same = setup({ workspace, inputs: { 'result-file': 'nope.xml' } });
     await same.go();
-    expect(same.calls.failed[0]).not.toContain('workspace');
+    expect(same.calls.failed[0]).toBe(
+      `Result file "${path.join(workspace, 'nope.xml')}" does not exist ` +
+        '(test command exited 0). Check the "result-file" input and that the command writes ' +
+        'its results there.'
+    );
   });
 
   test('a result-file that names a directory in the workspace is reported as one', async () => {
@@ -663,8 +715,39 @@ describe('path inputs are resolved against the workspace, not against workdir', 
     await t.go();
 
     expect(t.calls.failed).toHaveLength(1);
-    expect(t.calls.failed[0]).toMatch(
-      /^Result file "packages\/api\/out" is a directory, not a file/
+    expect(t.calls.failed[0]).toBe(
+      `Result file "${path.join(pkg, 'out')}" is a directory, not a file (test command ` +
+        'exited 0). Set "result-file" to the JUnit XML file the command writes.'
+    );
+  });
+
+  test('a relative result-file pattern that matches nothing names the directory it was searched from', async () => {
+    const t = setup({
+      workspace,
+      inputs: { workdir: 'packages/api', 'result-file': 'reports/*.xml' },
+      command: writesReport({ t: 'pass' }, 0),
+    });
+    await t.go();
+
+    expect(t.calls.failed).toEqual([
+      `Result file pattern "reports/*.xml" matched no files in "${workspace}" (test command ` +
+        'exited 0). Check the "result-file" input and that the command writes its results there.',
+    ]);
+  });
+
+  test('messages show the resolved paths of the inputs, not the values as written', async () => {
+    const t = setup({
+      workspace,
+      inputs: { workdir: 'packages/api', 'result-file': 'packages/api/out/junit.xml' },
+      command: writesReport({ t: 'pass' }, 0),
+    });
+    await t.go();
+
+    expect(t.calls.failed).toEqual([]);
+    expect(t.calls.info).toContain(`Running: run-tests (workdir: ${pkg}, shell: sh)`);
+    expect(t.calls.info).toContain(`Parsed 1 tests from ${path.join(pkg, 'out', 'junit.xml')}`);
+    expect(t.calls.info.join('\n')).toContain(
+      `No history file at "${path.join(workspace, '.flaky-gate-history.json')}"`
     );
   });
 

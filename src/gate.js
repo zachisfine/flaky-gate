@@ -171,7 +171,8 @@ function testedCommit(context) {
 /**
  * The inputs that cannot be invalid. Path inputs are made absolute here, by
  * the one rule in ./paths, so that nothing below depends on the directory the
- * process happens to be in. The inputs that are validated (counts, booleans)
+ * process happens to be in. Messages show these resolved paths, not the values
+ * as written: a message then says where a file was looked for or written. The inputs that are validated (counts, booleans)
  * are read by `gate` once the quarantine has been loaded.
  */
 function readInputs(core, workspace) {
@@ -465,23 +466,29 @@ function workdirHint(pattern, { workspace, workdir }) {
   );
 }
 
-/** The error for an entry of `result-file` that names nothing this run could use. */
+/**
+ * The error for an entry of `result-file` that names nothing this run could
+ * use. A plain entry is shown as the path it was resolved to, like in every
+ * other message about a result file; a pattern is not a path and is shown as
+ * written, with the directory a relative one was searched from.
+ */
 function missingResultError({ pattern, isPattern, files }, exitCode, inputs) {
+  const searched = path.isAbsolute(pattern) ? '' : ` in "${inputs.workspace || process.cwd()}"`;
   const exit = describeExit(exitCode);
   if (isPattern) {
     return new GateError(
-      `Result file pattern "${pattern}" matched no files (test command ${exit}). ` +
+      `Result file pattern "${pattern}" matched no files${searched} (test command ${exit}). ` +
         'Check the "result-file" input and that the command writes its results there.'
     );
   }
   if (isDirectory(files[0])) {
     return new GateError(
-      `Result file "${pattern}" is a directory, not a file (test command ${exit}). ` +
+      `Result file "${files[0]}" is a directory, not a file (test command ${exit}). ` +
         'Set "result-file" to the JUnit XML file the command writes.'
     );
   }
   return new GateError(
-    `Result file "${pattern}" does not exist (test command ${exit}). ` +
+    `Result file "${files[0]}" does not exist (test command ${exit}). ` +
       'Check the "result-file" input and that the command writes its results there.' +
       workdirHint(pattern, inputs)
   );
@@ -824,6 +831,7 @@ async function gate(deps, outputs) {
         'Correct or delete it.'
     );
   }
+  if (loadedQuarantine.warning) core.warning(loadedQuarantine.warning);
   outputs.quarantinedCount = quarantinedCount(loadedQuarantine.quarantine);
 
   // Validated only now: a rejected value must still report the quarantine.

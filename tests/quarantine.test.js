@@ -58,10 +58,11 @@ describe('loadQuarantine', () => {
   }
 
   test('is empty without a notice when there is no file', () => {
-    expect(loadQuarantine('')).toEqual({ quarantine: EMPTY, notice: null });
+    expect(loadQuarantine('')).toEqual({ quarantine: EMPTY, notice: null, warning: null });
     expect(loadQuarantine(path.join(dir, 'missing.json'))).toEqual({
       quarantine: EMPTY,
       notice: null,
+      warning: null,
     });
   });
 
@@ -70,12 +71,78 @@ describe('loadQuarantine', () => {
       version: 1,
       quarantined: { 'a::t': { reason: 'known flaky', addedAt: '2026-12-01T00:00:00.000Z' } },
     };
-    expect(loadQuarantine(write(stored))).toEqual({ quarantine: stored, notice: null });
+    expect(loadQuarantine(write(stored))).toEqual({
+      quarantine: stored,
+      notice: null,
+      warning: null,
+    });
   });
 
   test('accepts hand-written entries without any detail', () => {
-    const { quarantine } = loadQuarantine(write({ quarantined: { 'a::t': null, 'a::u': true } }));
+    const { quarantine, notice, warning } = loadQuarantine(
+      write({ quarantined: { 'a::t': {}, 'a::u': {} } })
+    );
     expect(quarantine).toEqual({ version: 1, quarantined: { 'a::t': {}, 'a::u': {} } });
+    expect(notice).toBeNull();
+    expect(warning).toBeNull();
+  });
+
+  test('an entry whose value is not an object still quarantines its test, and is reported', () => {
+    const file = write({
+      version: 1,
+      quarantined: { 'a::t': null, 'a::ok': { reason: 'manual' }, 'a::u': true, 'a::v': 7 },
+    });
+    const { quarantine, notice, warning } = loadQuarantine(file);
+
+    expect(quarantine).toEqual({
+      version: 1,
+      quarantined: { 'a::t': {}, 'a::ok': { reason: 'manual' }, 'a::u': {}, 'a::v': {} },
+    });
+    // The file is usable: it may be saved over.
+    expect(notice).toBeNull();
+    expect(warning).toBe(
+      `Quarantine file "${file}": 3 entries have a value that is not an object ` +
+        '("a::t", "a::u", "a::v"). Their tests are still quarantined; a text value is kept as ' +
+        'the reason, any other value is read as an entry without details, and the file is ' +
+        'written that way the next time it is saved. Write each entry as ' +
+        '"<test id>": { "reason": "..." }.'
+    );
+  });
+
+  test('a note written in place of an entry is kept as its reason', () => {
+    const file = write({ quarantined: { 'mod::a': 'flaky, see ticket 123', 'mod::b': '  ' } });
+    const { quarantine, warning } = loadQuarantine(file);
+
+    expect(quarantine.quarantined).toEqual({
+      'mod::a': { reason: 'flaky, see ticket 123' },
+      'mod::b': {},
+    });
+    expect(warning).toContain('2 entries have a value that is not an object ("mod::a", "mod::b")');
+
+    saveQuarantine(file, quarantine);
+    expect(loadQuarantine(file)).toEqual({ quarantine, notice: null, warning: null });
+  });
+
+  test('a single entry that is not an object is reported in the singular', () => {
+    const file = write({ quarantined: { 'a::t': [] } });
+    expect(loadQuarantine(file).warning).toBe(
+      `Quarantine file "${file}": 1 entry has a value that is not an object ("a::t"). ` +
+        'Its test is still quarantined; a text value is kept as the reason, any other value is ' +
+        'read as an entry without details, and the file is written that way the next time it ' +
+        'is saved. Write each entry as "<test id>": { "reason": "..." }.'
+    );
+  });
+
+  test('the warning names at most five entries and cuts long ids short', () => {
+    const quarantined = {};
+    for (let i = 0; i < 7; i += 1) quarantined[`${'x'.repeat(200)}${i}`] = 1;
+    const { quarantine, warning } = loadQuarantine(write({ quarantined }));
+
+    expect(Object.keys(quarantine.quarantined)).toHaveLength(7);
+    expect(warning).toContain('7 entries have a value that is not an object');
+    expect(warning.match(/"x+"/g)).toHaveLength(5);
+    expect(warning).toContain(', ...)');
+    expect(warning.length).toBeLessThan(900);
   });
 
   test('drops the "detected" map that older versions wrote', () => {
@@ -142,7 +209,11 @@ describe('loadQuarantine', () => {
   });
 
   test('an empty "quarantined" object is a usable, empty quarantine', () => {
-    expect(loadQuarantine(write({ quarantined: {} }))).toEqual({ quarantine: EMPTY, notice: null });
+    expect(loadQuarantine(write({ quarantined: {} }))).toEqual({
+      quarantine: EMPTY,
+      notice: null,
+      warning: null,
+    });
   });
 
   // A path below a regular file reads as ENOTDIR on POSIX and as ENOENT on
@@ -155,6 +226,7 @@ describe('loadQuarantine', () => {
       expect(loadQuarantine(path.join(dir, 'blocker', 'quarantine.json'))).toEqual({
         quarantine: EMPTY,
         notice: null,
+        warning: null,
       });
     } finally {
       spy.mockRestore();
@@ -180,7 +252,7 @@ describe('loadQuarantine', () => {
     const quarantine = emptyQuarantine();
     quarantine.quarantined['a::t'] = { reason: 'r', addedAt: NOW.toISOString() };
     saveQuarantine(file, quarantine);
-    expect(loadQuarantine(file)).toEqual({ quarantine, notice: null });
+    expect(loadQuarantine(file)).toEqual({ quarantine, notice: null, warning: null });
   });
 
   test('saveQuarantine always writes the format version and nothing but the entries', () => {

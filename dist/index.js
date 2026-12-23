@@ -29716,7 +29716,8 @@ function testedCommit(context) {
 /**
  * The inputs that cannot be invalid. Path inputs are made absolute here, by
  * the one rule in ./paths, so that nothing below depends on the directory the
- * process happens to be in. The inputs that are validated (counts, booleans)
+ * process happens to be in. Messages show these resolved paths, not the values
+ * as written: a message then says where a file was looked for or written. The inputs that are validated (counts, booleans)
  * are read by `gate` once the quarantine has been loaded.
  */
 function readInputs(core, workspace) {
@@ -30010,23 +30011,29 @@ function workdirHint(pattern, { workspace, workdir }) {
   );
 }
 
-/** The error for an entry of `result-file` that names nothing this run could use. */
+/**
+ * The error for an entry of `result-file` that names nothing this run could
+ * use. A plain entry is shown as the path it was resolved to, like in every
+ * other message about a result file; a pattern is not a path and is shown as
+ * written, with the directory a relative one was searched from.
+ */
 function missingResultError({ pattern, isPattern, files }, exitCode, inputs) {
+  const searched = path.isAbsolute(pattern) ? '' : ` in "${inputs.workspace || process.cwd()}"`;
   const exit = describeExit(exitCode);
   if (isPattern) {
     return new GateError(
-      `Result file pattern "${pattern}" matched no files (test command ${exit}). ` +
+      `Result file pattern "${pattern}" matched no files${searched} (test command ${exit}). ` +
         'Check the "result-file" input and that the command writes its results there.'
     );
   }
   if (isDirectory(files[0])) {
     return new GateError(
-      `Result file "${pattern}" is a directory, not a file (test command ${exit}). ` +
+      `Result file "${files[0]}" is a directory, not a file (test command ${exit}). ` +
         'Set "result-file" to the JUnit XML file the command writes.'
     );
   }
   return new GateError(
-    `Result file "${pattern}" does not exist (test command ${exit}). ` +
+    `Result file "${files[0]}" does not exist (test command ${exit}). ` +
       'Check the "result-file" input and that the command writes its results there.' +
       workdirHint(pattern, inputs)
   );
@@ -30369,6 +30376,7 @@ async function gate(deps, outputs) {
         'Correct or delete it.'
     );
   }
+  if (loadedQuarantine.warning) core.warning(loadedQuarantine.warning);
   outputs.quarantinedCount = quarantinedCount(loadedQuarantine.quarantine);
 
   // Validated only now: a rejected value must still report the quarantine.
@@ -31654,7 +31662,9 @@ const { describeEvidence } = __nccwpck_require__(6974);
  * Quarantined tests still run and are reported; a failure of one does not fail
  * the build unless fail-on-flaky is set. Entries can be added by hand: only the
  * test id key is required, and a file without "version" is read as the current
- * version. Any other version is not read (see loadQuarantine). The version is
+ * version. The value of an entry should be an object; one that is not still
+ * quarantines its test, but is reported and not kept as written (see
+ * loadQuarantine). Any other version is not read (see loadQuarantine). The version is
  * written on every save.
  *
  * Test ids are used as keys, so `quarantined` is an object without a
@@ -31676,6 +31686,15 @@ function emptyQuarantine() {
   return { version: VERSION, quarantined: Object.create(null) };
 }
 
+/** Test ids named in a warning about entries that are not objects. */
+const MAX_NAMED_IDS = 5;
+
+/** Ids for a warning: JSON-quoted, cut short, and only the first few. */
+function nameIds(ids) {
+  const named = ids.slice(0, MAX_NAMED_IDS).map((id) => JSON.stringify(id.slice(0, 80)));
+  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
+}
+
 /**
  * Load the quarantine file.
  *
@@ -31684,12 +31703,20 @@ function emptyQuarantine() {
  * test is exempt). Malformed includes a JSON object without a "quarantined"
  * object, and a list of ids in place of that object.
  *
- * @returns {{ quarantine: object, notice: string|null }} `notice` explains why
- *   an existing file was not used, or is null. A caller that gets a notice must
- *   not save over the file: it may hold entries this function could not read.
+ * In a usable file every key of "quarantined" is a quarantined test, whatever
+ * its value. A value that is not an object cannot be kept as it is, because an
+ * entry is an object: a text is taken as the entry's reason, anything else
+ * becomes an entry without details. That is reported in `warning`.
+ *
+ * @returns {{ quarantine: object, notice: string|null, warning: string|null }}
+ *   `notice` explains why an existing file was not used, or is null. A caller
+ *   that gets a notice must not save over the file: it may hold entries this
+ *   function could not read. `warning` says which entries of a file that is
+ *   used were not objects and how they were read, or is null; it does not stop
+ *   the file from being used or saved.
  */
 function loadQuarantine(quarantinePath) {
-  const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice });
+  const fresh = (notice) => ({ quarantine: emptyQuarantine(), notice, warning: null });
   if (!quarantinePath) return fresh(null);
 
   let text;
@@ -31731,10 +31758,32 @@ function loadQuarantine(quarantinePath) {
   }
 
   const quarantine = emptyQuarantine();
+  const misshapen = [];
   for (const [id, entry] of Object.entries(data.quarantined)) {
-    quarantine.quarantined[id] = isPlainObject(entry) ? { ...entry } : {};
+    if (isPlainObject(entry)) {
+      quarantine.quarantined[id] = { ...entry };
+      continue;
+    }
+    misshapen.push(id);
+    // A note written in place of the entry is the best reason there is.
+    quarantine.quarantined[id] =
+      typeof entry === 'string' && entry.trim() !== '' ? { reason: entry } : {};
   }
-  return { quarantine, notice: null };
+  const count = misshapen.length;
+  return {
+    quarantine,
+    notice: null,
+    warning:
+      count > 0
+        ? `Quarantine file "${quarantinePath}": ${count} ` +
+          `${count === 1 ? 'entry has' : 'entries have'} a value that is not an object ` +
+          `(${nameIds(misshapen)}). ` +
+          `${count === 1 ? 'Its test is' : 'Their tests are'} still quarantined; a text value is ` +
+          'kept as the reason, any other value is read as an entry without details, and the ' +
+          'file is written that way the next time it is saved. Write each entry as ' +
+          '"<test id>": { "reason": "..." }.'
+        : null,
+  };
 }
 
 function isQuarantined(quarantine, testId) {
@@ -32098,6 +32147,35 @@ function temporaryPath(file) {
   return `${file}.tmp`;
 }
 
+/** Symbolic links followed from one state file path before giving up. */
+const MAX_LINKS = 40;
+
+/**
+ * The file that writing to `file` changes: `file` itself, or what it leads to
+ * when it is a symbolic link (a state file linked into a directory that
+ * outlives the job, say). A link whose target does not exist yet is followed
+ * as well, so that the first write creates the target instead of replacing the
+ * link. Whatever cannot be resolved is left to the write to report.
+ */
+function writeTarget(file, io) {
+  let target = file;
+  for (let followed = 0; followed < MAX_LINKS; followed += 1) {
+    try {
+      return io.realpathSync(target);
+    } catch {
+      // Not there (yet), or not resolvable: see whether it is a link itself.
+    }
+    let link;
+    try {
+      link = io.readlinkSync(target);
+    } catch {
+      return target;
+    }
+    target = path.resolve(path.dirname(target), link);
+  }
+  return file;
+}
+
 /**
  * Write `data` as JSON to `file`, creating missing parent directories.
  *
@@ -32106,19 +32184,26 @@ function temporaryPath(file) {
  * file intact instead of a truncated one. The temporary file has a fixed name,
  * so one left behind by a killed job is simply overwritten by the next write.
  *
+ * When `file` is a symbolic link, the target is the file the link leads to:
+ * the temporary file is written next to that file and renamed over it, and the
+ * link stays a link. Renaming over `file` itself would replace the link with a
+ * regular file and leave the linked file with its old contents.
+ *
  * @param {string} file
  * @param {unknown} data  anything JSON.stringify accepts
  * @param {object} [io]   file system functions; defaults to `fs`
  * @throws the file system error when the directory, the temporary file or the
- *   rename fails; the target is then unchanged and no temporary file is left
+ *   rename fails; the target is then unchanged and no temporary file is left.
+ *   A link to a file in a directory that does not exist fails that way too.
  */
 function writeJsonFile(file, data, io = fs) {
   const text = JSON.stringify(data, null, 2);
   io.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = temporaryPath(file);
+  const target = writeTarget(file, io);
+  const temporary = temporaryPath(target);
   try {
     io.writeFileSync(temporary, text);
-    io.renameSync(temporary, file);
+    io.renameSync(temporary, target);
   } catch (e) {
     try {
       io.rmSync(temporary, { force: true });
