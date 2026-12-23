@@ -21,7 +21,8 @@ const DEFAULT_DIR = 'dist';
 function cleanDist({ root = ROOT, dir = DEFAULT_DIR, rm = fs.rmSync } = {}) {
   const target = path.resolve(root, dir);
   const relative = path.relative(root, target);
-  if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) {
+  const outside = relative === '..' || relative.startsWith(`..${path.sep}`);
+  if (relative === '' || outside || path.isAbsolute(relative)) {
     throw new Error(`refusing to remove ${target}: not a directory inside ${root}`);
   }
   rm(target, { recursive: true, force: true });

@@ -12,11 +12,13 @@ const SCRIPTS = path.resolve(__dirname, '..', 'scripts');
 
 function gitStub(stdout, { status = 0, error, stderr = '' } = {}) {
   const calls = [];
-  const runGit = (args) => {
+  const options = [];
+  const runGit = (args, opts) => {
     calls.push(args);
+    options.push(opts);
     return { status, stdout, stderr, error };
   };
-  return { runGit, calls };
+  return { runGit, calls, options };
 }
 
 function collectLogs() {
@@ -28,11 +30,17 @@ function collectLogs() {
  * Environment for git in a temporary repository. It must not pick up the
  * contributor's git setup (commit signing, a global ignore file, ...) nor,
  * when the suite runs from a git hook, the repository that hook belongs to.
+ *
+ * `xdgConfigHome` must be a directory without a `git` subdirectory: git reads
+ * its default ignore and attributes files (`$XDG_CONFIG_HOME/git/ignore`, or
+ * `~/.config/git/ignore` when the variable is unset) whichever config file
+ * `GIT_CONFIG_GLOBAL` names.
  */
-function hermeticGitEnv(base, { globalConfig, ceiling }) {
+function hermeticGitEnv(base, { globalConfig, ceiling, xdgConfigHome }) {
   const env = { ...base };
   for (const name of Object.keys(env)) {
     if (
+      /^XDG_CONFIG_HOME$/i.test(name) ||
       /^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR|PREFIX|NAMESPACE)$/i.test(name) ||
       /^GIT_CONFIG_(COUNT|PARAMETERS|SYSTEM|KEY_\d+|VALUE_\d+)$/i.test(name)
     ) {
@@ -44,6 +52,7 @@ function hermeticGitEnv(base, { globalConfig, ceiling }) {
     GIT_CONFIG_GLOBAL: globalConfig,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CEILING_DIRECTORIES: ceiling,
+    XDG_CONFIG_HOME: xdgConfigHome,
   };
 }
 
@@ -147,6 +156,19 @@ describe('checkDist', () => {
     expect(checkDist({ runGit, log, error: log })).toEqual({ ok: true, changed: [] });
   });
 
+  test('runs git in the repository root, not in the working directory of the caller', () => {
+    const { runGit, options } = gitStub('');
+    const { log } = collectLogs();
+
+    checkDist({ runGit, log, error: log });
+    checkDist({ runGit, log, error: log, root: path.join(os.tmpdir(), 'elsewhere') });
+
+    expect(options).toEqual([
+      { cwd: path.resolve(__dirname, '..') },
+      { cwd: path.join(os.tmpdir(), 'elsewhere') },
+    ]);
+  });
+
   test('honours a custom bundle directory', () => {
     const { runGit, calls } = gitStub('');
     const { log } = collectLogs();
@@ -223,6 +245,16 @@ describe('cleanDist', () => {
       expect(rm).not.toHaveBeenCalled();
     }
   );
+
+  test.each(['..cache', '..build', '...', path.join('..cache', 'out'), path.join('out', '..x')])(
+    'accepts %s, whose name only starts with dots and which is inside the repository',
+    (dir) => {
+      const rm = jest.fn();
+
+      expect(cleanDist({ root, dir, rm })).toBe(path.join(root, dir));
+      expect(rm).toHaveBeenCalledWith(path.join(root, dir), { recursive: true, force: true });
+    }
+  );
 });
 
 describe('command line', () => {
@@ -240,34 +272,43 @@ describe('command line', () => {
     return spawnSync(process.execPath, [script, ...args], {
       cwd,
       encoding: 'utf8',
-      // Keep git from finding a repository above the temporary directory.
-      env: { ...env, GIT_CEILING_DIRECTORIES: path.dirname(cwd) },
+      // Keep git from finding a repository above the script's directory tree.
+      env: { ...env, GIT_CEILING_DIRECTORIES: path.dirname(path.dirname(path.dirname(script))) },
     });
   }
 
-  const checkDistScript = path.join(SCRIPTS, 'check-dist.js');
-
-  // clean-dist.js resolves the repository root from its own location, so a
-  // copy placed in the temporary repository cleans that repository.
-  function installCleanDist() {
-    const script = path.join(repo, 'scripts', 'clean-dist.js');
+  // Both scripts resolve the repository root from their own location, so a
+  // copy placed in a directory's scripts/ folder operates on that directory.
+  function install(name, root = repo) {
+    const script = path.join(root, 'scripts', name);
     fs.mkdirSync(path.dirname(script), { recursive: true });
-    fs.copyFileSync(path.join(SCRIPTS, 'clean-dist.js'), script);
+    fs.copyFileSync(path.join(SCRIPTS, name), script);
     return script;
   }
+
+  const installCleanDist = () => install('clean-dist.js');
+  let checkDistScript;
 
   beforeEach(() => {
     sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-cli-')));
     repo = path.join(sandbox, 'repo');
     const globalConfig = path.join(sandbox, 'gitconfig');
     fs.writeFileSync(globalConfig, '');
+    fs.mkdirSync(path.join(sandbox, 'xdg'));
 
-    env = hermeticGitEnv(process.env, { globalConfig, ceiling: sandbox });
+    env = hermeticGitEnv(process.env, {
+      globalConfig,
+      ceiling: sandbox,
+      xdgConfigHome: path.join(sandbox, 'xdg'),
+    });
 
     fs.mkdirSync(path.join(repo, 'dist'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'dist', 'index.js'), 'bundle\n');
     fs.writeFileSync(path.join(repo, 'dist', 'stale-chunk.js'), 'stale\n');
     fs.writeFileSync(path.join(repo, 'keep.js'), 'keep\n');
+    fs.mkdirSync(path.join(repo, 'src'));
+    fs.writeFileSync(path.join(repo, 'src', 'index.js'), 'source\n');
+    checkDistScript = install('check-dist.js');
     git('init', '--quiet');
     git('config', 'core.autocrlf', 'false');
     git('config', 'commit.gpgsign', 'false');
@@ -298,6 +339,24 @@ describe('command line', () => {
     expect(result.stderr).toMatch(/M {2}dist\/index\.js/);
     expect(result.status).toBe(1);
   });
+
+  test.each(['src', 'dist', 'scripts'])(
+    'checks the dist/ of the repository when it is run from %s/',
+    (subdir) => {
+      const cwd = path.join(repo, subdir);
+
+      const clean = run(checkDistScript, { cwd });
+      expect(clean.stderr).toBe('');
+      expect(clean.status).toBe(0);
+
+      fs.appendFileSync(path.join(repo, 'dist', 'index.js'), 'changed\n');
+      const stale = run(checkDistScript, { cwd });
+
+      expect(stale.stdout).toBe('');
+      expect(stale.stderr).toMatch(/M {2}dist\/index\.js/);
+      expect(stale.status).toBe(1);
+    }
+  );
 
   test('exits 1 and names an untracked bundle file', () => {
     fs.mkdirSync(path.join(repo, 'dist', 'post'));
@@ -365,10 +424,16 @@ describe('command line', () => {
       '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = nonexistent-gpg\n'
     );
     hostile.GIT_CONFIG_GLOBAL = hostileGlobal;
+    // git's default global ignore file, read whatever GIT_CONFIG_GLOBAL is.
+    const hostileXdg = path.join(sandbox, 'hostile-xdg');
+    fs.mkdirSync(path.join(hostileXdg, 'git'), { recursive: true });
+    fs.writeFileSync(path.join(hostileXdg, 'git', 'ignore'), 'dist/\n');
+    hostile.XDG_CONFIG_HOME = hostileXdg;
 
     env = hermeticGitEnv(hostile, {
       globalConfig: path.join(sandbox, 'gitconfig'),
       ceiling: sandbox,
+      xdgConfigHome: path.join(sandbox, 'xdg'),
     });
 
     expect(
@@ -379,11 +444,51 @@ describe('command line', () => {
     );
     expect(env.GIT_CONFIG_GLOBAL).toBe(path.join(sandbox, 'gitconfig'));
     expect(env.GIT_CONFIG_NOSYSTEM).toBe('1');
+    expect(Object.keys(env).filter((name) => /^XDG_CONFIG_HOME$/i.test(name))).toEqual([
+      'XDG_CONFIG_HOME',
+    ]);
+    expect(env.XDG_CONFIG_HOME).toBe(path.join(sandbox, 'xdg'));
 
     fs.appendFileSync(path.join(repo, 'keep.js'), 'more\n');
     git('commit', '--quiet', '--no-verify', '-am', 'y');
     expect(git('rev-list', '--count', 'HEAD').trim()).toBe('2');
     expect(run(checkDistScript).status).toBe(0);
+
+    // With the inherited ignore file in effect `git add` would skip dist/ and
+    // a new file there would be listed as ignored instead of untracked.
+    fs.writeFileSync(path.join(repo, 'dist', 'extra.js'), 'new\n');
+    expect(git('status', '--porcelain', '--', 'dist').trim()).toBe('?? dist/extra.js');
+    git('add', 'dist/extra.js');
+    expect(git('status', '--porcelain', '--', 'dist').trim()).toBe('A  dist/extra.js');
+  });
+
+  test('the fixture stages dist/ when the default global ignore file covers it', () => {
+    const hostileXdg = path.join(sandbox, 'hostile-xdg');
+    fs.mkdirSync(path.join(hostileXdg, 'git'), { recursive: true });
+    fs.writeFileSync(path.join(hostileXdg, 'git', 'ignore'), 'dist/\n');
+    const hostile = { ...process.env, XDG_CONFIG_HOME: hostileXdg };
+    const fresh = path.join(sandbox, 'fresh');
+    fs.mkdirSync(path.join(fresh, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(fresh, 'dist', 'index.js'), 'bundle\n');
+    const gitIn = (gitEnv, ...args) =>
+      spawnSync('git', args, { cwd: fresh, encoding: 'utf8', env: gitEnv }).stdout;
+
+    const hermetic = hermeticGitEnv(hostile, {
+      globalConfig: path.join(sandbox, 'gitconfig'),
+      ceiling: sandbox,
+      xdgConfigHome: path.join(sandbox, 'xdg'),
+    });
+    gitIn(hermetic, 'init', '--quiet');
+    gitIn(hermetic, 'add', '.');
+
+    expect(gitIn(hermetic, 'ls-files').trim()).toBe('dist/index.js');
+
+    // The same repository without the isolation, to show the ignore file is
+    // a real threat to the fixture: a new file in dist/ is ignored there.
+    const exposed = { ...hermetic, XDG_CONFIG_HOME: hostileXdg };
+    fs.writeFileSync(path.join(fresh, 'dist', 'new.js'), 'new\n');
+    expect(gitIn(exposed, 'status', '--porcelain', '--ignored')).toMatch(/^!! dist\/new\.js$/m);
+    expect(gitIn(hermetic, 'status', '--porcelain', '--ignored')).toMatch(/^\?\? dist\/new\.js$/m);
   });
 
   test('clean-dist removes dist/ and nothing else, exiting 0', () => {
@@ -432,7 +537,7 @@ describe('command line', () => {
   test('exits 2 with the git error outside a repository', () => {
     const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-nogit-')));
     try {
-      const result = run(checkDistScript, { cwd: outside });
+      const result = run(install('check-dist.js', outside), { cwd: outside });
 
       expect(result.stdout).toBe('');
       expect(result.stderr).toMatch(

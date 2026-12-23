@@ -13,15 +13,21 @@
  * rules (a global excludes file, `.git/info/exclude`) cover the output
  * directory. Only the working tree is compared with the index, so a rebuilt
  * bundle that is already staged for commit passes.
+ *
+ * git runs in the repository root, which is resolved from this file's
+ * location the same way `clean-dist.js` resolves it, so the check looks at
+ * the same directory whatever the caller's working directory is.
  */
 
 const { spawnSync } = require('child_process');
+const path = require('path');
 
+const ROOT = path.resolve(__dirname, '..');
 const DEFAULT_DIR = 'dist';
 const STATUS_ARGS = ['status', '--porcelain', '--untracked-files=all', '--ignored'];
 
-function defaultRunGit(args) {
-  return spawnSync('git', args, { encoding: 'utf8' });
+function defaultRunGit(args, { cwd } = {}) {
+  return spawnSync('git', args, { cwd, encoding: 'utf8' });
 }
 
 /**
@@ -41,8 +47,9 @@ function checkDist({
   log = console.log,
   error = console.error,
   dir = DEFAULT_DIR,
+  root = ROOT,
 } = {}) {
-  const result = runGit([...STATUS_ARGS, '--', dir]);
+  const result = runGit([...STATUS_ARGS, '--', dir], { cwd: root });
 
   if (result.error) {
     throw new Error(`git status failed: ${result.error.message}`);
