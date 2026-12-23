@@ -204,6 +204,8 @@ describe('several result files', () => {
     const t = setup({
       resultFile: 'a.xml\na.xml\n./a.xml\nsub/../a.xml',
       command: () => {
+        // "sub/.." only resolves on POSIX when the directory is there.
+        write('sub/note.txt', 'not a report');
         write('a.xml', junit('A', { ok: 'pass' }));
         return 0;
       },
@@ -512,6 +514,9 @@ describe('a report that cannot be read in full', () => {
 
   test('a report cut short fails the gate, whatever the exit code', async () => {
     for (const exitCode of [0, 1]) {
+      // Start each round without the report of the previous one: an identical
+      // file rewritten within the same clock tick looks unchanged.
+      fs.rmSync(rel('junit.xml'), { force: true });
       const t = setup({
         resultFile: 'junit.xml',
         command: () => {
