@@ -144,6 +144,16 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
+/**
+ * The report must reach all three places: the step summary file, the saved
+ * state the post step turns into a PR comment, and the step log.
+ */
+function expectReportEmitted(t, summary) {
+  expect(fs.readFileSync(summary, 'utf8')).toContain('## Flaky Gate Report');
+  expect(t.core.calls.state.report).toContain('## Flaky Gate Report');
+  expect(t.core.calls.info).toContain(t.core.calls.state.report);
+}
+
 /** A quarantine file with one entry, for checking quarantined-count on early failures. */
 const ONE_QUARANTINED = {
   version: 1,
@@ -216,6 +226,9 @@ describe('passing run', () => {
 
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.warnings.join('\n')).toMatch(/Could not write the step summary/);
+    // The report is not lost with the summary: it still goes to the post step and the log.
+    expect(t.core.calls.state.report).toContain('## Flaky Gate Report');
+    expect(t.core.calls.info).toContain(t.core.calls.state.report);
   });
 });
 
@@ -549,7 +562,9 @@ describe('non-zero exit not explained by the results', () => {
   });
 
   test('fails when every parsed test passed', async () => {
+    const summary = path.join(tmp, 'summary.md');
     const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
       command: () => {
         writeResults(t.paths.result, [
           { name: 'a' },
@@ -567,6 +582,8 @@ describe('non-zero exit not explained by the results', () => {
     );
     expect(t.core.calls.info.join('\n')).not.toMatch(/quarantined\/flaky/);
     expect(t.core.calls.outputs['exit-code']).toBe(137);
+    // A failing run still gets its report.
+    expectReportEmitted(t, summary);
   });
 
   test('exit 0 with zero parsed tests still only warns', async () => {
@@ -684,7 +701,9 @@ describe('non-zero exit explained by failing tests', () => {
   });
 
   test('fails on a deterministic failure', async () => {
+    const summary = path.join(tmp, 'summary.md');
     const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
       inputs: { 'min-runs': '1' },
       command: () => {
         writeResults(t.paths.result, [{ name: 'broken', outcome: 'fail' }]);
@@ -697,6 +716,10 @@ describe('non-zero exit explained by failing tests', () => {
       'Gate failed: 1 deterministic failure(s), 0 flaky test(s).',
     ]);
     expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'deterministic-failures': 1 });
+    // The error line only counts the failures; the report is what names the
+    // tests, so it must be written on a failing run too.
+    expectReportEmitted(t, summary);
+    expect(t.core.calls.state.report).toContain('broken');
   });
 
   test('fails on a deterministic failure even when the command exits 0', async () => {
