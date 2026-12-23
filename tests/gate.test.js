@@ -552,12 +552,41 @@ describe('missing result file', () => {
     expectAllOutputsSet(t.core);
   });
 
-  test('a directory at the result-file path is reported as missing', async () => {
-    const t = setup({ command: () => 0 });
-    fs.mkdirSync(t.paths.result);
+  test('a directory at the result-file path is reported as a directory, not as missing', async () => {
+    const reports = path.join(tmp, 'reports');
+    const t = setup({
+      inputs: { 'result-file': reports },
+      command: () => {
+        writeResults(path.join(reports, 'junit.xml'), [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    fs.mkdirSync(reports);
     await t.go();
 
-    expect(t.core.calls.failed[0]).toContain('does not exist');
+    expect(t.core.calls.failed).toEqual([
+      `Result file "${reports}" is a directory, not a file (test command exited 0). ` +
+        'Set "result-file" to the JUnit XML file the command writes.',
+    ]);
+    expect(t.core.calls.failed[0]).not.toContain('does not exist');
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(0);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+
+  test('a directory created by the command at the result-file path is reported as a directory', async () => {
+    const t = setup({
+      command: () => {
+        fs.mkdirSync(t.paths.result);
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(
+      `Result file "${t.paths.result}" is a directory, not a file (test command exited 1).`
+    );
   });
 
   test('quarantined-count still reports the existing quarantine', async () => {
@@ -645,6 +674,26 @@ describe('stale result file', () => {
         expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a']);
       }
     );
+
+    test('the start time is read before the command runs, not after it', async () => {
+      // The clock advances a minute while the command runs. The file is dated
+      // just after the start, so it is fresh only against the earlier reading.
+      let clock = STARTED_AT;
+      const t = setup({
+        now: () => clock,
+        command: () => {
+          writeResults(t.paths.result, [{ name: 'a' }]);
+          const mtime = new Date(STARTED_AT + 1000);
+          fs.utimesSync(t.paths.result, mtime, mtime);
+          clock = STARTED_AT + 60000;
+          return 0;
+        },
+      });
+      await t.go();
+
+      expect(t.core.calls.failed).toEqual([]);
+      expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a']);
+    });
 
     test.each([-3000, -60000])(
       'a new file dated %i ms from the command start is rejected as stale',

@@ -29684,6 +29684,14 @@ function statFile(file) {
   }
 }
 
+function isDirectory(file) {
+  try {
+    return fs.statSync(file).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function listDir(dir) {
   try {
     return fs.readdirSync(dir).sort();
@@ -29743,6 +29751,12 @@ function locateResultFile(inputs, snapshot, startedAt, exitCode) {
     .filter(({ stat }) => stat);
 
   if (existing.length === 0) {
+    if (inputs.resultFile && isDirectory(inputs.resultFile)) {
+      throw new GateError(
+        `Result file "${inputs.resultFile}" is a directory, not a file (test command ${describeExit(exitCode)}). ` +
+          'Set "result-file" to the JUnit XML file the command writes.'
+      );
+    }
     throw new GateError(
       inputs.resultFile
         ? `Result file "${inputs.resultFile}" does not exist (test command ${describeExit(exitCode)}). ` +
