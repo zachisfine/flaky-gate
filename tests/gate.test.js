@@ -738,6 +738,9 @@ describe('resultFileCandidates', () => {
     fs.writeFileSync(path.join(surefire, 'TEST-b.xml'), '');
     fs.writeFileSync(path.join(surefire, 'TEST-a.xml'), '');
     fs.writeFileSync(path.join(surefire, 'notes.txt'), '');
+    // Neither of these is a surefire report: the pattern is anchored at both ends.
+    fs.writeFileSync(path.join(surefire, 'old-TEST-a.xml'), '');
+    fs.writeFileSync(path.join(surefire, 'TEST-a.xml.bak'), '');
 
     expect(resultFileCandidates({ resultFile: '', workdir: tmp })).toEqual([
       path.join(tmp, 'junit.xml'),
@@ -774,6 +777,19 @@ describe('result-format', () => {
       expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
     }
   );
+
+  test('quarantined-count still reports the existing quarantine', async () => {
+    const t = setup({ inputs: { 'result-format': 'tap' }, command: () => 0 });
+    saveQuarantine(t.paths.quarantine, ONE_QUARANTINED);
+    await t.go();
+
+    expect(t.exec.calls).toEqual([]);
+    expect(t.core.calls.failed).toEqual([
+      'Unsupported result-format "tap". Supported values: junit.',
+    ]);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['quarantined-count']).toBe(1);
+  });
 
   test('accepts JUnit in any letter case', async () => {
     const t = setup({

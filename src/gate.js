@@ -368,6 +368,13 @@ async function gate(deps, outputs) {
   const { core, github, now } = deps;
   const inputs = readInputs(core);
 
+  if (inputs.githubToken) core.setSecret(inputs.githubToken);
+
+  // Loaded before anything can fail below, so that quarantined-count reports
+  // the existing quarantine on every early failure.
+  const quarantine = loadQuarantine(inputs.quarantinePath);
+  outputs.quarantinedCount = Object.keys(quarantine.quarantined).length;
+
   const parse = Object.prototype.hasOwnProperty.call(RESULT_PARSERS, inputs.resultFormat)
     ? RESULT_PARSERS[inputs.resultFormat]
     : null;
@@ -377,11 +384,6 @@ async function gate(deps, outputs) {
         `Supported values: ${Object.keys(RESULT_PARSERS).join(', ')}.`
     );
   }
-
-  if (inputs.githubToken) core.setSecret(inputs.githubToken);
-
-  const quarantine = loadQuarantine(inputs.quarantinePath);
-  outputs.quarantinedCount = Object.keys(quarantine.quarantined).length;
 
   // --- 1. Run the test command ---
   const snapshot = snapshotResultFiles(inputs);
