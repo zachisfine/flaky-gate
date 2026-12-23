@@ -30723,7 +30723,9 @@ function loadQuarantine(quarantinePath) {
   try {
     text = fs.readFileSync(quarantinePath, 'utf8');
   } catch (e) {
-    if (e && e.code === 'ENOENT') return fresh(null);
+    // ENOTDIR: a parent of the path is a file, so there is no quarantine file
+    // either. Nothing can be overwritten; a later write reports the path.
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return fresh(null);
     return fresh(
       `Quarantine file "${quarantinePath}" could not be read (${e && e.message ? e.message : e}); ` +
         'no test is treated as quarantined.'

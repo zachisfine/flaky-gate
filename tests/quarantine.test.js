@@ -112,6 +112,22 @@ describe('loadQuarantine', () => {
     expect(loadQuarantine(write({ quarantined: {} }))).toEqual({ quarantine: EMPTY, notice: null });
   });
 
+  // A path below a regular file reads as ENOTDIR on POSIX and as ENOENT on
+  // Windows: either way there is no file, so both codes are driven here.
+  test.each(['ENOENT', 'ENOTDIR'])('a read failing with %s means there is no file', (code) => {
+    const spy = jest.spyOn(fs, 'readFileSync').mockImplementation(() => {
+      throw Object.assign(new Error(`${code}: simulated`), { code });
+    });
+    try {
+      expect(loadQuarantine(path.join(dir, 'blocker', 'quarantine.json'))).toEqual({
+        quarantine: EMPTY,
+        notice: null,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   test('an unreadable path quarantines nothing and says so', () => {
     const { quarantine, notice } = loadQuarantine(dir);
     expect(quarantine).toEqual(EMPTY);
