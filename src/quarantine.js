@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const path = require('path');
 
 /**
  * Quarantine file: JSON list of test IDs excluded from the deterministic gate.
@@ -41,6 +42,7 @@ function recordDetection(quarantine, testId, detail) {
 }
 
 function saveQuarantine(quarantinePath, quarantine) {
+  fs.mkdirSync(path.dirname(quarantinePath), { recursive: true });
   fs.writeFileSync(quarantinePath, JSON.stringify(quarantine, null, 2));
 }
 

@@ -1,0 +1,897 @@
+'use strict';
+
+/**
+ * Unit tests for the gate logic, driven through `run` with fake toolkit
+ * objects. The fake exec stands in for the test command: its implementation
+ * writes (or does not write) the result file and returns an exit code.
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const {
+  run,
+  decideGate,
+  resolveShell,
+  childEnv,
+  resultFileCandidates,
+  NO_EXIT_CODE,
+  SUPPORTED_FORMATS,
+} = require('../src/gate');
+const { saveQuarantine } = require('../src/quarantine');
+
+const ROOT = path.resolve(__dirname, '..');
+const OUTPUT_NAMES = ['deterministic-failures', 'exit-code', 'flaky-count', 'quarantined-count'];
+
+let tmp;
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-unit-'));
+});
+
+afterEach(() => {
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+function junit(cases) {
+  const body = cases
+    .map(({ name, outcome = 'pass', message = 'boom' }) => {
+      const open = `<testcase classname="suite" name="${name}" time="0.01"`;
+      if (outcome === 'fail')
+        return `${open}><failure type="AssertionError">${message}</failure></testcase>`;
+      if (outcome === 'error') return `${open}><error type="Error">${message}</error></testcase>`;
+      if (outcome === 'skipped') return `${open}><skipped/></testcase>`;
+      return `${open}/>`;
+    })
+    .join('\n');
+  return `<?xml version="1.0"?>\n<testsuite name="suite">\n${body}\n</testsuite>\n`;
+}
+
+function makeCore(inputs) {
+  const calls = { outputs: {}, failed: [], info: [], warnings: [], secrets: [], state: {} };
+  return {
+    calls,
+    getInput: (name) => (inputs[name] === undefined ? '' : String(inputs[name])),
+    setOutput: (name, value) => {
+      calls.outputs[name] = value;
+    },
+    setFailed: (message) => calls.failed.push(message),
+    info: (message) => calls.info.push(message),
+    warning: (message) => calls.warnings.push(message),
+    setSecret: (value) => calls.secrets.push(value),
+    saveState: (name, value) => {
+      calls.state[name] = value;
+    },
+  };
+}
+
+/**
+ * Build a run with everything pointed at the temp dir.
+ * `command` is the fake test command: called when the action executes it,
+ * returns the exit code (or throws to simulate a process that cannot start).
+ */
+function setup({ inputs = {}, command = () => 0, env = {}, platform = 'linux' } = {}) {
+  const paths = {
+    result: path.join(tmp, 'junit.xml'),
+    history: path.join(tmp, 'history.json'),
+    quarantine: path.join(tmp, 'quarantine.json'),
+  };
+  const core = makeCore({
+    command: 'run-tests --all',
+    workdir: tmp,
+    'result-file': paths.result,
+    'history-file': paths.history,
+    'quarantine-file': paths.quarantine,
+    ...inputs,
+  });
+  const exec = {
+    calls: [],
+    exec: async (tool, args, options) => {
+      exec.calls.push({ tool, args, options });
+      return command({ tool, args, options });
+    },
+  };
+  const github = { context: { sha: 'abc123' } };
+  return {
+    core,
+    exec,
+    paths,
+    go: () => run({ core, exec, github, env: { PATH: '/usr/bin', ...env }, platform }),
+  };
+}
+
+function writeResults(file, cases) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, junit(cases));
+}
+
+/** Make a file look like it was written well before the command started. */
+function age(file) {
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+  fs.utimesSync(file, old, old);
+}
+
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function expectAllOutputsSet(core) {
+  expect(Object.keys(core.calls.outputs).sort()).toEqual(OUTPUT_NAMES);
+  for (const name of OUTPUT_NAMES) {
+    expect(Number.isInteger(core.calls.outputs[name])).toBe(true);
+  }
+}
+
+describe('passing run', () => {
+  test('exit 0 with passing tests passes the gate and sets every output', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }, { name: 'b' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.outputs).toEqual({
+      'exit-code': 0,
+      'flaky-count': 0,
+      'deterministic-failures': 0,
+      'quarantined-count': 0,
+    });
+    expect(t.core.calls.info).toContain('All tests passed. Gate passes.');
+    expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a', 'suite::b']);
+    expect(readJson(t.paths.history).commits).toHaveProperty('abc123');
+  });
+
+  test('writes the report to the step summary and saves it for the post step', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(fs.readFileSync(summary, 'utf8')).toContain('## Flaky Gate Report');
+    expect(t.core.calls.state.report).toContain('## Flaky Gate Report');
+  });
+
+  test('an unwritable step summary is a warning, not a failure', async () => {
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: path.join(tmp, 'missing-dir', 'summary.md') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.warnings.join('\n')).toMatch(/Could not write the step summary/);
+  });
+});
+
+describe('exit code of the test command', () => {
+  test('the real exit code is exposed as the exit-code output', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return 3;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.outputs['exit-code']).toBe(3);
+    expect(t.core.calls.info).toContain('Test command exited 3.');
+  });
+
+  test('the command runs with ignoreReturnCode and without output listeners', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.exec.calls).toHaveLength(1);
+    const { options } = t.exec.calls[0];
+    expect(options.ignoreReturnCode).toBe(true);
+    expect(options.cwd).toBe(tmp);
+    expect(options).not.toHaveProperty('listeners');
+    expect(options).not.toHaveProperty('ignoreLineBreaks');
+    expect(options).not.toHaveProperty('silent');
+  });
+
+  test('a command killed without an exit code reports -1 and fails the gate', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return null;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/exited -1/);
+  });
+});
+
+describe('command that cannot be started', () => {
+  test('fails the step with a message naming the command, and sets outputs', async () => {
+    // A leftover, all-passing result file must not be used.
+    const t = setup({
+      command: () => {
+        throw new Error('Unable to locate executable file: bash');
+      },
+    });
+    writeResults(t.paths.result, [{ name: 'a' }, { name: 'b' }]);
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Test command could not be started: "run-tests --all"/);
+    expect(t.core.calls.failed[0]).toContain('Unable to locate executable file: bash');
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+});
+
+describe('non-zero exit not explained by the results', () => {
+  test('fails when no test cases were parsed', async () => {
+    const t = setup({
+      command: () => {
+        fs.writeFileSync(t.paths.result, '<testsuite></testsuite>');
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(
+      /test command exited 1 but no test cases were parsed from the result file/
+    );
+    expect(t.core.calls.info.join('\n')).not.toMatch(/gate passes/i);
+    expect(t.core.calls.outputs['exit-code']).toBe(1);
+    expectAllOutputsSet(t.core);
+  });
+
+  test('fails when every parsed test passed', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [
+          { name: 'a' },
+          { name: 'b' },
+          { name: 'c', outcome: 'skipped' },
+        ]);
+        return 137;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(
+      /test command exited 137 but none of the 3 parsed test\(s\) failed or errored/
+    );
+    expect(t.core.calls.info.join('\n')).not.toMatch(/quarantined\/flaky/);
+    expect(t.core.calls.outputs['exit-code']).toBe(137);
+  });
+
+  test('exit 0 with zero parsed tests still only warns', async () => {
+    const t = setup({
+      command: () => {
+        fs.writeFileSync(t.paths.result, '<testsuite></testsuite>');
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.warnings).toContain('No test cases parsed from result file.');
+  });
+});
+
+describe('non-zero exit explained by failing tests', () => {
+  test('passes when the failing test is quarantined', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }, { name: 'shaky', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    saveQuarantine(t.paths.quarantine, {
+      version: 1,
+      quarantined: { 'suite::shaky': { reason: 'manual', addedAt: '2026-01-01T00:00:00.000Z' } },
+      detected: {},
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.info).toContain(
+      'Test command exited 1 but all 1 failing test(s) are quarantined/flaky — gate passes.'
+    );
+    expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'quarantined-count': 1 });
+  });
+
+  test('passes when the failing test is flaky by history', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'shaky', outcome: 'error' }]);
+        return 2;
+      },
+    });
+    fs.writeFileSync(
+      t.paths.history,
+      JSON.stringify({
+        version: 1,
+        commits: {},
+        tests: {
+          'suite::shaky': {
+            runs: 2,
+            passes: 2,
+            failures: 0,
+            lastOutcome: 'pass',
+            failureMessages: {},
+          },
+        },
+      })
+    );
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.info).toContain(
+      'Test command exited 2 but all 1 failing test(s) are quarantined/flaky — gate passes.'
+    );
+    expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 2, 'flaky-count': 1 });
+  });
+
+  test('does not claim failures are quarantined/flaky when they are merely unclassified', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'new-failure', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    await t.go();
+
+    // Below min-runs the failure is not deterministic yet, so the gate passes,
+    // but the log must say what actually happened.
+    expect(t.core.calls.failed).toEqual([]);
+    const log = t.core.calls.info.join('\n');
+    expect(log).not.toMatch(/all .* are quarantined\/flaky/);
+    expect(log).toContain(
+      'Test command exited 1 with 1 failing test(s): 0 quarantined/flaky, ' +
+        '1 not yet classified as deterministic failures — gate passes.'
+    );
+  });
+
+  test('fails on a deterministic failure', async () => {
+    const t = setup({
+      inputs: { 'min-runs': '1' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'broken', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([
+      'Gate failed: 1 deterministic failure(s), 0 flaky test(s).',
+    ]);
+    expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'deterministic-failures': 1 });
+  });
+
+  test('fail-on-flaky fails the gate when a flaky test exists', async () => {
+    const t = setup({
+      inputs: { 'fail-on-flaky': 'true' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'shaky', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    fs.writeFileSync(
+      t.paths.history,
+      JSON.stringify({
+        version: 1,
+        commits: {},
+        tests: {
+          'suite::shaky': {
+            runs: 1,
+            passes: 1,
+            failures: 0,
+            lastOutcome: 'pass',
+            failureMessages: {},
+          },
+        },
+      })
+    );
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([
+      'Gate failed: 0 deterministic failure(s), 1 flaky test(s).',
+    ]);
+  });
+});
+
+describe('missing result file', () => {
+  test('an explicit result-file that does not exist is a clear failure with outputs set', async () => {
+    const t = setup({ command: () => 1 });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(`Result file "${t.paths.result}" does not exist`);
+    expect(t.core.calls.failed[0]).toContain('test command exited 1');
+    expect(t.core.calls.failed[0]).not.toMatch(/ENOENT/);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(1);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+
+  test('fails even when the command exited 0', async () => {
+    const t = setup({ command: () => 0 });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.outputs['exit-code']).toBe(0);
+  });
+
+  test('auto-detection finding nothing is a clear failure with outputs set', async () => {
+    const t = setup({ inputs: { 'result-file': '' }, command: () => 0 });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^No JUnit XML result file found in /);
+    expect(t.core.calls.failed[0]).toContain('Set the "result-file" input.');
+    expectAllOutputsSet(t.core);
+  });
+
+  test('a directory at the result-file path is reported as missing', async () => {
+    const t = setup({ command: () => 0 });
+    fs.mkdirSync(t.paths.result);
+    await t.go();
+
+    expect(t.core.calls.failed[0]).toContain('does not exist');
+  });
+});
+
+describe('stale result file', () => {
+  test.each([0, 1])(
+    'a file the command did not rewrite is rejected (command exit %i)',
+    async (exitCode) => {
+      const t = setup({ command: () => exitCode });
+      writeResults(t.paths.result, [{ name: 'a' }, { name: 'b' }]);
+      await t.go();
+
+      expect(t.core.calls.failed).toHaveLength(1);
+      expect(t.core.calls.failed[0]).toContain(`Result file "${t.paths.result}" is stale`);
+      expectAllOutputsSet(t.core);
+      expect(t.core.calls.outputs['exit-code']).toBe(exitCode);
+      // The stale results must not be recorded as a new run.
+      expect(fs.existsSync(t.paths.history)).toBe(false);
+    }
+  );
+
+  test('a file created during the run but dated before it is rejected', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        age(t.paths.result);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/is stale/);
+    expect(fs.existsSync(t.paths.history)).toBe(false);
+  });
+
+  test('a pre-existing file rewritten by the command is accepted', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    writeResults(t.paths.result, [{ name: 'old' }]);
+    age(t.paths.result);
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::a']);
+  });
+
+  test('auto-detection skips a stale candidate in favour of a fresh one', async () => {
+    const fresh = path.join(tmp, 'results.xml');
+    const t = setup({
+      inputs: { 'result-file': '' },
+      command: () => {
+        writeResults(fresh, [{ name: 'fresh' }]);
+        return 0;
+      },
+    });
+    writeResults(path.join(tmp, 'junit.xml'), [{ name: 'stale' }]);
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(Object.keys(readJson(t.paths.history).tests)).toEqual(['suite::fresh']);
+  });
+
+  test('auto-detection with only stale candidates is rejected', async () => {
+    const t = setup({ inputs: { 'result-file': '' }, command: () => 1 });
+    writeResults(path.join(tmp, 'surefire-reports', 'TEST-suite.xml'), [{ name: 'stale' }]);
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/TEST-suite\.xml" is stale/);
+  });
+});
+
+describe('resultFileCandidates', () => {
+  test('returns only the configured file when result-file is set', () => {
+    expect(resultFileCandidates({ resultFile: 'out/r.xml', workdir: tmp })).toEqual(['out/r.xml']);
+  });
+
+  test('lists the auto-detect locations, expanding surefire reports', () => {
+    const surefire = path.join(tmp, 'surefire-reports');
+    fs.mkdirSync(surefire);
+    fs.writeFileSync(path.join(surefire, 'TEST-b.xml'), '');
+    fs.writeFileSync(path.join(surefire, 'TEST-a.xml'), '');
+    fs.writeFileSync(path.join(surefire, 'notes.txt'), '');
+
+    expect(resultFileCandidates({ resultFile: '', workdir: tmp })).toEqual([
+      path.join(tmp, 'junit.xml'),
+      path.join(tmp, 'test-results', 'junit.xml'),
+      path.join(tmp, 'results.xml'),
+      path.join(surefire, 'TEST-a.xml'),
+      path.join(surefire, 'TEST-b.xml'),
+    ]);
+  });
+});
+
+describe('result-format', () => {
+  test('junit is the only supported format', () => {
+    expect(SUPPORTED_FORMATS).toEqual(['junit']);
+  });
+
+  test.each(['tap', 'junit-xml', 'constructor', '__proto__'])(
+    'rejects %j before running the command',
+    async (format) => {
+      const t = setup({
+        inputs: { 'result-format': format },
+        command: () => {
+          writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+          return 1;
+        },
+      });
+      await t.go();
+
+      expect(t.exec.calls).toEqual([]);
+      expect(t.core.calls.failed).toEqual([
+        `Unsupported result-format "${format}". Supported values: junit.`,
+      ]);
+      expectAllOutputsSet(t.core);
+      expect(t.core.calls.outputs['exit-code']).toBe(NO_EXIT_CODE);
+    }
+  );
+
+  test('accepts JUnit in any letter case', async () => {
+    const t = setup({
+      inputs: { 'result-format': 'JUnit' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+  });
+
+  test('action.yml and README advertise only supported formats', () => {
+    const actionYml = fs.readFileSync(path.join(ROOT, 'action.yml'), 'utf8');
+    const description = actionYml.match(/^ {2}result-format:\n {4}description: (.*)$/m)[1];
+    expect(description).toContain('junit');
+    expect(description).not.toMatch(/\btap\b/i);
+
+    const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+    const row = readme.split('\n').find((line) => line.startsWith('| `result-format`'));
+    expect(row).toContain('`junit`');
+    expect(row).not.toMatch(/\btap\b/i);
+  });
+});
+
+describe('shell', () => {
+  test('uses bash with errexit and pipefail when bash is on PATH', () => {
+    const shell = resolveShell('npm run build && npm test | tee log', {
+      platform: 'linux',
+      env: { PATH: '/usr/local/bin:/usr/bin' },
+      exists: (file) => file === '/usr/bin/bash',
+    });
+    expect(shell).toEqual({
+      name: 'bash',
+      file: 'bash',
+      args: [
+        '--noprofile',
+        '--norc',
+        '-eo',
+        'pipefail',
+        '-c',
+        'npm run build && npm test | tee log',
+      ],
+      options: {},
+    });
+  });
+
+  test('falls back to sh when bash is not installed', () => {
+    const shell = resolveShell('make test', {
+      platform: 'linux',
+      env: { PATH: '/usr/bin:/bin' },
+      exists: () => false,
+    });
+    expect(shell).toEqual({ name: 'sh', file: 'sh', args: ['-e', '-c', 'make test'], options: {} });
+  });
+
+  test('falls back to sh when PATH is not set', () => {
+    expect(resolveShell('make test', { platform: 'darwin', env: {} }).name).toBe('sh');
+  });
+
+  test('uses cmd.exe from ComSpec on Windows and passes the command verbatim', () => {
+    const shell = resolveShell('npm run build && npm test', {
+      platform: 'win32',
+      env: { COMSPEC: 'C:\\Windows\\System32\\cmd.exe' },
+    });
+    expect(shell).toEqual({
+      name: 'cmd',
+      file: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/D', '/S', '/C', '"npm run build && npm test"'],
+      options: { windowsVerbatimArguments: true },
+    });
+  });
+
+  test('defaults to cmd.exe when ComSpec is not set', () => {
+    expect(resolveShell('x', { platform: 'win32', env: {} }).file).toBe('cmd.exe');
+  });
+
+  test('the whole command string is handed to the shell as one argument', async () => {
+    const command = 'FOO=1 npm test && echo done | cat > out.txt';
+    const t = setup({
+      inputs: { command },
+      env: { PATH: '/nonexistent-flaky-gate-bin' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    const { tool, args } = t.exec.calls[0];
+    expect(tool).toBe('sh');
+    expect(args).toEqual(['-e', '-c', command]);
+    expect(t.core.calls.info[0]).toBe(`Running: ${command} (workdir: ${tmp}, shell: sh)`);
+  });
+
+  test('a shell path containing spaces is quoted for the exec tokenizer', async () => {
+    const t = setup({
+      platform: 'win32',
+      env: { ComSpec: 'C:\\Program Files\\shell\\cmd.exe' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.exec.calls[0].tool).toBe('"C:\\Program Files\\shell\\cmd.exe"');
+    expect(t.exec.calls[0].options.windowsVerbatimArguments).toBe(true);
+  });
+});
+
+describe('github-token', () => {
+  test('childEnv removes the token input whatever its case and keeps the rest', () => {
+    const env = {
+      PATH: '/usr/bin',
+      'INPUT_GITHUB-TOKEN': 'ghp_secret',
+      'input_github-token': 'ghp_secret',
+      INPUT_COMMAND: 'npm test',
+      GITHUB_TOKEN: 'workflow-provided',
+    };
+    expect(childEnv(env)).toEqual({
+      PATH: '/usr/bin',
+      INPUT_COMMAND: 'npm test',
+      GITHUB_TOKEN: 'workflow-provided',
+    });
+    expect(env).toHaveProperty('INPUT_GITHUB-TOKEN');
+  });
+
+  test('the command does not receive the token and the token is masked', async () => {
+    const t = setup({
+      inputs: { 'github-token': 'ghp_secret' },
+      env: { 'INPUT_GITHUB-TOKEN': 'ghp_secret', KEEP_ME: 'yes' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    const { env } = t.exec.calls[0].options;
+    expect(env).not.toHaveProperty('INPUT_GITHUB-TOKEN');
+    expect(JSON.stringify(env)).not.toContain('ghp_secret');
+    expect(env.KEEP_ME).toBe('yes');
+    expect(t.core.calls.secrets).toEqual(['ghp_secret']);
+  });
+
+  test('nothing is masked when no token is given', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.secrets).toEqual([]);
+  });
+});
+
+describe('errors after the results are parsed', () => {
+  const flakyHistory = {
+    version: 1,
+    commits: {},
+    tests: {
+      'suite::shaky': {
+        runs: 3,
+        passes: 2,
+        failures: 1,
+        lastOutcome: 'pass',
+        failureMessages: { boom: 1 },
+      },
+    },
+  };
+
+  function flakyRun(overrides = {}) {
+    const t = setup({
+      ...overrides,
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'shaky', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    return t;
+  }
+
+  test('a new flaky test is written to the quarantine file, creating its directory', async () => {
+    const quarantineFile = path.join(tmp, 'state', 'nested', 'quarantine.json');
+    const t = flakyRun({ inputs: { 'quarantine-file': quarantineFile } });
+    fs.writeFileSync(t.paths.history, JSON.stringify(flakyHistory));
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(Object.keys(readJson(quarantineFile).quarantined)).toEqual(['suite::shaky']);
+    expect(t.core.calls.outputs['quarantined-count']).toBe(1);
+  });
+
+  test('a quarantine file that cannot be written fails the step, keeps outputs and still saves history', async () => {
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = flakyRun({ inputs: { 'quarantine-file': path.join(blocker, 'quarantine.json') } });
+    fs.writeFileSync(t.paths.history, JSON.stringify(flakyHistory));
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Could not write quarantine file /);
+    expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'flaky-count': 1 });
+    expectAllOutputsSet(t.core);
+    expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
+  });
+
+  test('a history file that cannot be written fails the step and keeps outputs', async () => {
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = setup({
+      inputs: { 'history-file': path.join(blocker, 'history.json') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Could not write history file /);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(0);
+  });
+
+  test('an unexpected error fails the step with a prefixed message and keeps outputs', async () => {
+    const core = makeCore({
+      command: 'run-tests',
+      workdir: tmp,
+      'result-file': path.join(tmp, 'junit.xml'),
+      'history-file': path.join(tmp, 'history.json'),
+      'quarantine-file': path.join(tmp, 'quarantine.json'),
+    });
+    const exec = {
+      exec: async () => {
+        writeResults(path.join(tmp, 'junit.xml'), [{ name: 'a' }]);
+        return 4;
+      },
+    };
+    const github = {
+      get context() {
+        throw new Error('context unavailable');
+      },
+    };
+    await expect(run({ core, exec, github, env: {}, platform: 'linux' })).resolves.toBeUndefined();
+
+    expect(core.calls.failed).toEqual(['flaky-gate failed: context unavailable']);
+    expectAllOutputsSet(core);
+    expect(core.calls.outputs['exit-code']).toBe(4);
+  });
+
+  test('a missing required input fails the step and still sets outputs', async () => {
+    const core = makeCore({});
+    core.getInput = () => {
+      throw new Error('Input required and not supplied: command');
+    };
+    await run({ core, exec: {}, github: {}, env: {}, platform: 'linux' });
+
+    expect(core.calls.failed).toEqual([
+      'flaky-gate failed: Input required and not supplied: command',
+    ]);
+    expectAllOutputsSet(core);
+  });
+});
+
+describe('decideGate', () => {
+  const none = { flaky: [], deterministicFailures: [] };
+  const quarantine = { quarantined: {} };
+
+  test('reports both a deterministic failure and an unexplained exit', () => {
+    const { reasons } = decideGate({
+      exitCode: 2,
+      tests: [{ id: 'a', outcome: 'pass' }],
+      detection: { flaky: [], deterministicFailures: [{ testId: 'old' }] },
+      quarantine,
+      failOnFlaky: false,
+    });
+    expect(reasons).toHaveLength(2);
+    expect(reasons[0]).toMatch(/1 deterministic failure/);
+    expect(reasons[1]).toMatch(/exited 2 but none of the 1 parsed test/);
+  });
+
+  test('an errored test explains a non-zero exit', () => {
+    const { reasons, message } = decideGate({
+      exitCode: 1,
+      tests: [{ id: 'a', outcome: 'error' }],
+      detection: none,
+      quarantine,
+      failOnFlaky: false,
+    });
+    expect(reasons).toEqual([]);
+    expect(message).toMatch(/1 not yet classified as deterministic failures — gate passes\.$/);
+  });
+
+  test('skipped tests do not explain a non-zero exit', () => {
+    const { reasons } = decideGate({
+      exitCode: 1,
+      tests: [{ id: 'a', outcome: 'skipped' }],
+      detection: none,
+      quarantine,
+      failOnFlaky: false,
+    });
+    expect(reasons).toHaveLength(1);
+  });
+
+  test('exit 0 with no failing tests passes', () => {
+    expect(
+      decideGate({ exitCode: 0, tests: [], detection: none, quarantine, failOnFlaky: true })
+    ).toEqual({ reasons: [], message: 'All tests passed. Gate passes.' });
+  });
+});

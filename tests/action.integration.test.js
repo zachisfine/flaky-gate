@@ -1,0 +1,273 @@
+'use strict';
+
+/**
+ * End-to-end tests: run the action entry point (src/index.js) in a child
+ * process with the real toolkit, a real shell and real test commands, the way
+ * the runner does — inputs as INPUT_* variables, outputs read back from the
+ * GITHUB_OUTPUT file.
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const ENTRY = path.resolve(__dirname, '..', 'src', 'index.js');
+const IS_WINDOWS = process.platform === 'win32';
+
+jest.setTimeout(60000);
+
+let tmp;
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-e2e-'));
+});
+
+afterEach(() => {
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const PASSING = '<testsuite><testcase classname="s" name="ok"/></testsuite>';
+const FAILING =
+  '<testsuite><testcase classname="s" name="ok"/>' +
+  '<testcase classname="s" name="bad"><failure type="E">boom</failure></testcase></testsuite>';
+
+/** Write a Node script into the temp dir and return a shell word that runs it. */
+function script(name, source) {
+  const file = path.join(tmp, name);
+  fs.writeFileSync(file, source);
+  return `node "${file}"`;
+}
+
+/** A command that writes `xml` to junit.xml in its working directory and exits with `code`. */
+function testCommand(name, xml, code) {
+  return script(
+    name,
+    `require('fs').writeFileSync('junit.xml', ${JSON.stringify(xml)}); process.exit(${code});`
+  );
+}
+
+function parseOutputs(file) {
+  const outputs = {};
+  const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split(/\r?\n/) : [];
+  for (let i = 0; i < lines.length; i++) {
+    const heredoc = lines[i].match(/^(.+?)<<(.+)$/);
+    if (!heredoc) continue;
+    const value = [];
+    for (i += 1; i < lines.length && lines[i] !== heredoc[2]; i++) value.push(lines[i]);
+    outputs[heredoc[1]] = value.join('\n');
+  }
+  return outputs;
+}
+
+function runAction(inputs, extraEnv = {}) {
+  // Start from a clean slate: when this suite itself runs inside the action
+  // (or any workflow), the surrounding INPUT_* and GITHUB_* file variables
+  // must not leak into the action under test.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([name]) =>
+        !/^INPUT_/i.test(name) && !/^GITHUB_(OUTPUT|STATE|STEP_SUMMARY|ENV|PATH)$/i.test(name)
+    )
+  );
+  const files = {
+    output: path.join(tmp, 'github-output'),
+    state: path.join(tmp, 'github-state'),
+    summary: path.join(tmp, 'github-summary'),
+    history: path.join(tmp, 'state', 'history.json'),
+    quarantine: path.join(tmp, 'state', 'quarantine.json'),
+  };
+  for (const file of [files.output, files.state, files.summary]) fs.writeFileSync(file, '');
+
+  const allInputs = {
+    workdir: tmp,
+    'result-file': path.join(tmp, 'junit.xml'),
+    'history-file': files.history,
+    'quarantine-file': files.quarantine,
+    ...inputs,
+  };
+  for (const [name, value] of Object.entries(allInputs)) {
+    env[`INPUT_${name.toUpperCase()}`] = value;
+  }
+  Object.assign(env, extraEnv, {
+    GITHUB_OUTPUT: files.output,
+    GITHUB_STATE: files.state,
+    GITHUB_STEP_SUMMARY: files.summary,
+  });
+
+  const result = spawnSync(process.execPath, [ENTRY], { cwd: tmp, env, encoding: 'utf8' });
+  return {
+    status: result.status,
+    log: `${result.stdout}\n${result.stderr}`,
+    outputs: parseOutputs(files.output),
+    files,
+  };
+}
+
+const ALL_OUTPUTS = ['deterministic-failures', 'exit-code', 'flaky-count', 'quarantined-count'];
+
+describe('action entry point', () => {
+  test('a passing command passes the step and sets every output', () => {
+    const r = runAction({ command: testCommand('pass.js', PASSING, 0) });
+
+    expect(r.log).toContain('All tests passed. Gate passes.');
+    expect(r.status).toBe(0);
+    expect(r.outputs).toEqual({
+      'exit-code': '0',
+      'flaky-count': '0',
+      'deterministic-failures': '0',
+      'quarantined-count': '0',
+    });
+    expect(fs.readFileSync(r.files.summary, 'utf8')).toContain('## Flaky Gate Report');
+    expect(fs.existsSync(r.files.history)).toBe(true);
+  });
+
+  test('the real exit code of the command is reported', () => {
+    const r = runAction({ command: testCommand('fail3.js', FAILING, 3) });
+
+    expect(r.outputs['exit-code']).toBe('3');
+    expect(r.log).toContain('Test command exited 3.');
+    // One failing test below min-runs explains the exit, so the gate passes.
+    expect(r.status).toBe(0);
+  });
+
+  test('a deterministic failure fails the step', () => {
+    const r = runAction({ command: testCommand('fail.js', FAILING, 1), 'min-runs': '1' });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toContain('::error::Gate failed: 1 deterministic failure(s), 0 flaky test(s).');
+    expect(r.outputs).toMatchObject({ 'exit-code': '1', 'deterministic-failures': '1' });
+  });
+
+  test('a non-zero exit with only passing results fails the step', () => {
+    const r = runAction({ command: testCommand('crash.js', PASSING, 2) });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toMatch(/::error::Gate failed: test command exited 2 but none of the 1 parsed/);
+    expect(r.log).not.toMatch(/gate passes/i);
+    expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+    expect(r.outputs['exit-code']).toBe('2');
+  });
+
+  test('a non-zero exit with an empty result file fails the step', () => {
+    const r = runAction({ command: testCommand('empty.js', '<testsuite></testsuite>', 1) });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toMatch(/exited 1 but no test cases were parsed/);
+  });
+
+  test('a command that does not exist fails and a leftover result file is not used', () => {
+    fs.writeFileSync(path.join(tmp, 'junit.xml'), PASSING);
+    const r = runAction({ command: 'no-such-binary-flaky-gate-xyz --flag' });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toMatch(/::error::Result file ".*junit\.xml" is stale/);
+    expect(r.log).not.toMatch(/Parsed \d+ tests/);
+    expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+    expect(r.outputs['exit-code']).not.toBe('0');
+    expect(fs.existsSync(r.files.history)).toBe(false);
+  });
+
+  test('a working directory that does not exist fails with a clear message', () => {
+    const r = runAction({
+      command: testCommand('pass.js', PASSING, 0),
+      workdir: path.join(tmp, 'no-such-dir'),
+    });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toContain('::error::Test command could not be started: ');
+    expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+    expect(r.outputs['exit-code']).toBe('-1');
+  });
+
+  test('a missing result file fails with a clear message instead of ENOENT', () => {
+    const r = runAction({ command: script('noop.js', 'process.exit(0);') });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toMatch(/::error::Result file ".*junit\.xml" does not exist/);
+    expect(r.log).not.toContain('ENOENT');
+    expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+  });
+
+  test('an unsupported result-format fails without running the command', () => {
+    const marker = path.join(tmp, 'ran');
+    const r = runAction({
+      command: script('mark.js', `require('fs').writeFileSync(${JSON.stringify(marker)}, '');`),
+      'result-format': 'tap',
+    });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toContain('::error::Unsupported result-format "tap". Supported values: junit.');
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+  });
+});
+
+describe('command runs through a shell', () => {
+  test('&& chains commands', () => {
+    const first = script('first.js', `require('fs').writeFileSync('first-ran', '');`);
+    const second = testCommand('second.js', PASSING, 0);
+    const r = runAction({ command: `${first} && ${second}` });
+
+    expect(r.status).toBe(0);
+    expect(fs.existsSync(path.join(tmp, 'first-ran'))).toBe(true);
+    expect(r.log).toContain('Parsed 1 tests');
+  });
+
+  test('&& stops at the first failing command and its exit code is reported', () => {
+    const first = script('first.js', 'process.exit(5);');
+    const second = testCommand('second.js', PASSING, 0);
+    const r = runAction({ command: `${first} && ${second}` });
+
+    expect(r.status).toBe(1);
+    expect(r.outputs['exit-code']).toBe('5');
+    expect(fs.existsSync(path.join(tmp, 'junit.xml'))).toBe(false);
+  });
+
+  test('pipes and redirects work', () => {
+    const emit = script('emit.js', `process.stdout.write(${JSON.stringify(PASSING)});`);
+    const passThrough = script('pass-through.js', 'process.stdin.pipe(process.stdout);');
+    const r = runAction({ command: `${emit} | ${passThrough} > junit.xml` });
+
+    expect(r.status).toBe(0);
+    expect(fs.readFileSync(path.join(tmp, 'junit.xml'), 'utf8')).toBe(PASSING);
+    expect(r.log).toContain('Parsed 1 tests');
+  });
+
+  test('environment variables are expanded', () => {
+    const reference = IS_WINDOWS ? '%FLAKY_GATE_E2E_VALUE%' : '$FLAKY_GATE_E2E_VALUE';
+    const record = script(
+      'record.js',
+      `require('fs').writeFileSync('arg.txt', process.argv[2]);` +
+        `require('fs').writeFileSync('junit.xml', ${JSON.stringify(PASSING)});`
+    );
+    const r = runAction(
+      { command: `${record} ${reference}` },
+      { FLAKY_GATE_E2E_VALUE: 'expanded-value' }
+    );
+
+    expect(r.status).toBe(0);
+    expect(fs.readFileSync(path.join(tmp, 'arg.txt'), 'utf8')).toBe('expanded-value');
+  });
+});
+
+describe('github-token input', () => {
+  test('is not visible to the command, while other variables are', () => {
+    const record = script(
+      'env.js',
+      `const seen = Object.keys(process.env).filter((k) => /github-token/i.test(k));` +
+        `require('fs').writeFileSync('env.json', JSON.stringify({ seen, all: JSON.stringify(process.env), keep: process.env.FLAKY_GATE_E2E_KEEP }));` +
+        `require('fs').writeFileSync('junit.xml', ${JSON.stringify(PASSING)});`
+    );
+    const r = runAction(
+      { command: record, 'github-token': 'ghp_e2e_fake_token_value' },
+      { FLAKY_GATE_E2E_KEEP: 'kept' }
+    );
+
+    expect(r.status).toBe(0);
+    const seen = JSON.parse(fs.readFileSync(path.join(tmp, 'env.json'), 'utf8'));
+    expect(seen.seen).toEqual([]);
+    expect(seen.all).not.toContain('ghp_e2e_fake_token_value');
+    expect(seen.keep).toBe('kept');
+  });
+});

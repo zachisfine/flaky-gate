@@ -3,14 +3,14 @@ description: Run a test suite, detect flaky tests, and fail only on deterministi
 
 inputs:
   command:
-    description: 'Test command to run'
+    description: 'Test command to run. Executed through a shell like a run step (bash -eo pipefail, or sh -e where bash is not installed; cmd.exe on Windows), so &&, pipes, redirects and environment variables work.'
     required: true
   workdir:
     description: 'Working directory for the test command'
     required: false
     default: '.'
   result-file:
-    description: 'Path to JUnit XML result file (auto-detected if not set)'
+    description: 'Path to the JUnit XML result file the command writes (auto-detected if not set). The file must be written by this run: a missing file, or one left over from an earlier run, fails the step.'
     required: false
     default: ''
   history-file:
@@ -38,17 +38,17 @@ inputs:
     required: false
     default: 'false'
   result-format:
-    description: 'Format the test command emits: junit or tap'
+    description: 'Format of the result file. Only junit is supported; any other value fails the step.'
     required: false
     default: 'junit'
   github-token:
-    description: 'Token for posting the PR report comment'
+    description: 'Token for posting the PR report comment. It is not passed on to the test command.'
     required: false
     default: ''
 
 outputs:
   exit-code:
-    description: 'Exit code of the test command'
+    description: 'Exit code of the test command (-1 if it was not run, could not be started or was killed without one)'
   flaky-count:
     description: 'Number of tests detected as flaky in this run'
   deterministic-failures:

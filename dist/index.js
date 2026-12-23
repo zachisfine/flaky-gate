@@ -29481,6 +29481,500 @@ module.exports = { detectFlaky };
 
 /***/ },
 
+/***/ 598
+(module, __unused_webpack_exports, __nccwpck_require__) {
+
+"use strict";
+
+
+/**
+ * Gate logic: run the test command, read the results it wrote, update the
+ * history/quarantine state and decide whether the step passes.
+ *
+ * The gate fails closed. Anything that prevents it from trusting the results
+ * (the command could not be started, no result file, a result file this run
+ * did not write, an unsupported format, a non-zero exit that no failing test
+ * explains) fails the step instead of passing it.
+ *
+ * Nothing here loads the @actions/* toolkit: `run` receives it as an argument
+ * so the logic can be exercised with fakes. src/index.js wires in the real one.
+ */
+
+const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
+
+const { parseJunit } = __nccwpck_require__(9409);
+const { loadHistory, recordRun, saveHistory } = __nccwpck_require__(5053);
+const {
+  loadQuarantine,
+  isQuarantined,
+  addToQuarantine,
+  recordDetection,
+  saveQuarantine,
+} = __nccwpck_require__(945);
+const { detectFlaky } = __nccwpck_require__(6974);
+const { buildReport } = __nccwpck_require__(8959);
+
+/** Parsers by `result-format` value. Only formats listed here are accepted. */
+const RESULT_PARSERS = { junit: parseJunit };
+
+/** Value of the `exit-code` output when the command produced no exit code. */
+const NO_EXIT_CODE = -1;
+
+/** Locations searched, relative to `workdir`, when `result-file` is not set. */
+const AUTO_DETECT_PATTERNS = [
+  'junit.xml',
+  'test-results/junit.xml',
+  'results.xml',
+  'surefire-reports/TEST-*.xml',
+];
+
+/**
+ * Slack for comparing a file's modification time with the wall clock: file
+ * systems round timestamps (up to 2 s on FAT) and may stamp a write slightly
+ * behind Date.now(). Files that already existed before the command started are
+ * caught by the pre-run snapshot, so this slack does not let them through.
+ */
+const MTIME_TOLERANCE_MS = 2000;
+
+const INPUT_TOKEN_ENV = 'INPUT_GITHUB-TOKEN';
+
+/** A failure with a message written for the user; reported without a prefix. */
+class GateError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'GateError';
+  }
+}
+
+function parseBool(v, def) {
+  if (v === undefined || v === '') return def;
+  return ['true', '1', 'yes'].includes(String(v).toLowerCase());
+}
+
+function errorMessage(e) {
+  return e && e.message ? e.message : String(e);
+}
+
+function readInputs(core) {
+  return {
+    command: core.getInput('command', { required: true }),
+    workdir: core.getInput('workdir') || '.',
+    resultFile: core.getInput('result-file'),
+    historyPath: core.getInput('history-file') || '.flaky-gate-history.json',
+    quarantinePath: core.getInput('quarantine-file') || '.flaky-gate-quarantine.json',
+    resultFormat: (core.getInput('result-format') || 'junit').trim().toLowerCase(),
+    minRuns: parseInt(core.getInput('min-runs') || '3', 10),
+    quarantineThreshold: parseInt(core.getInput('quarantine-threshold') || '2', 10),
+    updateQuarantine: parseBool(core.getInput('update-quarantine'), true),
+    failOnFlaky: parseBool(core.getInput('fail-on-flaky'), false),
+    githubToken: core.getInput('github-token'),
+  };
+}
+
+// --- Running the command ---------------------------------------------------
+
+/** Case-insensitive environment lookup (Windows variable names ignore case). */
+function envValue(env, name) {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === name.toUpperCase());
+  return key === undefined ? undefined : env[key];
+}
+
+/**
+ * Environment for the wrapped command: everything the action has, minus the
+ * github-token input, which is only meant for posting the PR comment.
+ */
+function childEnv(env) {
+  return Object.fromEntries(
+    Object.entries(env).filter(([name]) => name.toUpperCase() !== INPUT_TOKEN_ENV)
+  );
+}
+
+function isOnPath(name, env, exists) {
+  return String(env.PATH || '')
+    .split(':')
+    .filter(Boolean)
+    .some((dir) => exists(path.posix.join(dir, name)));
+}
+
+/**
+ * Pick the shell that runs the command, mirroring a workflow `run:` step:
+ * bash with `-eo pipefail` where bash exists, `sh -e` otherwise, and cmd.exe
+ * on Windows.
+ */
+function resolveShell(command, { platform, env, exists = fs.existsSync }) {
+  if (platform === 'win32') {
+    return {
+      name: 'cmd',
+      file: envValue(env, 'ComSpec') || 'cmd.exe',
+      // cmd.exe has its own quoting rules: /S makes it strip exactly the outer
+      // pair of quotes, so the command is passed through untouched.
+      args: ['/D', '/S', '/C', `"${command}"`],
+      options: { windowsVerbatimArguments: true },
+    };
+  }
+  if (isOnPath('bash', env, exists)) {
+    return {
+      name: 'bash',
+      file: 'bash',
+      args: ['--noprofile', '--norc', '-eo', 'pipefail', '-c', command],
+      options: {},
+    };
+  }
+  return { name: 'sh', file: 'sh', args: ['-e', '-c', command], options: {} };
+}
+
+/** Run the command through the shell and return its real exit code. */
+async function runCommand({ core, exec, env, platform }, inputs) {
+  const { command, workdir } = inputs;
+  const shell = resolveShell(command, { platform, env });
+  core.info(`Running: ${command} (workdir: ${workdir}, shell: ${shell.name})`);
+
+  let code;
+  try {
+    // exec.exec streams the output to the log without retaining it. With
+    // ignoreReturnCode it only rejects when the process cannot be started.
+    const tool = /\s/.test(shell.file) ? `"${shell.file}"` : shell.file;
+    code = await exec.exec(tool, shell.args, {
+      ...shell.options,
+      cwd: workdir,
+      env: childEnv(env),
+      ignoreReturnCode: true,
+    });
+  } catch (e) {
+    throw new GateError(
+      `Test command could not be started: "${command}" ` +
+        `(workdir: ${workdir}, shell: ${shell.name}): ${errorMessage(e)}`
+    );
+  }
+  // A process killed by a signal reports no exit code.
+  return Number.isInteger(code) ? code : NO_EXIT_CODE;
+}
+
+// --- Locating the result file ----------------------------------------------
+
+function statFile(file) {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() ? stat : null;
+  } catch {
+    return null;
+  }
+}
+
+function listDir(dir) {
+  try {
+    return fs.readdirSync(dir).sort();
+  } catch {
+    return [];
+  }
+}
+
+/** Paths that may hold the results: the configured file, or the auto-detect list. */
+function resultFileCandidates({ resultFile, workdir }) {
+  if (resultFile) return [resultFile];
+
+  const candidates = [];
+  for (const pattern of AUTO_DETECT_PATTERNS) {
+    const dir = path.resolve(workdir, path.dirname(pattern));
+    const base = path.basename(pattern);
+    if (base.includes('*')) {
+      const matcher = new RegExp(
+        `^${base
+          .split('*')
+          .map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+          .join('.*')}$`
+      );
+      for (const name of listDir(dir)) {
+        if (matcher.test(name)) candidates.push(path.join(dir, name));
+      }
+    } else {
+      candidates.push(path.join(dir, base));
+    }
+  }
+  return candidates;
+}
+
+/** Record what the candidate files look like before the command runs. */
+function snapshotResultFiles(inputs) {
+  const snapshot = new Map();
+  for (const file of resultFileCandidates(inputs)) {
+    const stat = statFile(file);
+    if (stat) snapshot.set(file, { mtimeMs: stat.mtimeMs, size: stat.size });
+  }
+  return snapshot;
+}
+
+/** True when `stat` shows a file this run of the command did not write. */
+function isStale(stat, before, startedAt) {
+  const unchanged = before && before.mtimeMs === stat.mtimeMs && before.size === stat.size;
+  return Boolean(unchanged) || stat.mtimeMs < startedAt - MTIME_TOLERANCE_MS;
+}
+
+/**
+ * Find the result file written by this run. Throws a GateError when there is
+ * none, or when the only files present predate the command.
+ */
+function locateResultFile(inputs, snapshot, startedAt, exitCode) {
+  const existing = resultFileCandidates(inputs)
+    .map((file) => ({ file, stat: statFile(file) }))
+    .filter(({ stat }) => stat);
+
+  if (existing.length === 0) {
+    throw new GateError(
+      inputs.resultFile
+        ? `Result file "${inputs.resultFile}" does not exist (test command exited ${exitCode}). ` +
+            'Check the "result-file" input and that the command writes its results there.'
+        : `No JUnit XML result file found in "${inputs.workdir}" (test command exited ${exitCode}; ` +
+            `looked for ${AUTO_DETECT_PATTERNS.join(', ')}). Set the "result-file" input.`
+    );
+  }
+
+  const fresh = existing.find(({ file, stat }) => !isStale(stat, snapshot.get(file), startedAt));
+  if (!fresh) {
+    const { file, stat } = existing[0];
+    throw new GateError(
+      `Result file "${file}" is stale: it was not written by this run of the test command ` +
+        `(last modified ${new Date(stat.mtimeMs).toISOString()}, command started ` +
+        `${new Date(startedAt).toISOString()} and exited ${exitCode}). ` +
+        'Refusing to gate on results from an earlier run.'
+    );
+  }
+  return fresh.file;
+}
+
+function parseResultFile(resultFile, parse) {
+  let text;
+  try {
+    text = fs.readFileSync(resultFile, 'utf8');
+  } catch (e) {
+    throw new GateError(`Could not read result file "${resultFile}": ${errorMessage(e)}`);
+  }
+  return parse(text).tests;
+}
+
+// --- Gate decision ---------------------------------------------------------
+
+function isFailing(test) {
+  return test.outcome === 'fail' || test.outcome === 'error';
+}
+
+/**
+ * Decide whether the gate passes.
+ * Returns { reasons, message }: `reasons` lists why the gate fails (empty when
+ * it passes) and `message` describes a pass.
+ */
+function decideGate({ exitCode, tests, detection, quarantine, failOnFlaky }) {
+  const failing = tests.filter(isFailing);
+  const deterministic = detection.deterministicFailures.length;
+  const flaky = detection.flaky.length;
+  const reasons = [];
+
+  if (deterministic > 0 || (failOnFlaky && flaky > 0)) {
+    reasons.push(`Gate failed: ${deterministic} deterministic failure(s), ${flaky} flaky test(s).`);
+  }
+
+  // A non-zero exit must be accounted for by at least one failing test in the
+  // results of this run. Otherwise the command crashed, failed to compile, was
+  // killed or failed for a reason the results do not show.
+  if (exitCode !== 0 && failing.length === 0) {
+    const parsed =
+      tests.length === 0
+        ? 'no test cases were parsed from the result file'
+        : `none of the ${tests.length} parsed test(s) failed or errored`;
+    reasons.push(
+      `Gate failed: test command exited ${exitCode} but ${parsed}, so nothing in the results ` +
+        'explains the failure. The command may have crashed, failed to build or been killed.'
+    );
+  }
+
+  if (reasons.length > 0) return { reasons, message: '' };
+
+  if (failing.length === 0) return { reasons, message: 'All tests passed. Gate passes.' };
+
+  const flakyIds = new Set(detection.flaky.map((f) => f.testId));
+  const excused = failing.filter((t) => flakyIds.has(t.id) || isQuarantined(quarantine, t.id));
+  const message =
+    excused.length === failing.length
+      ? `Test command exited ${exitCode} but all ${failing.length} failing test(s) are ` +
+        'quarantined/flaky — gate passes.'
+      : `Test command exited ${exitCode} with ${failing.length} failing test(s): ` +
+        `${excused.length} quarantined/flaky, ${failing.length - excused.length} not yet ` +
+        'classified as deterministic failures — gate passes.';
+  return { reasons, message };
+}
+
+// --- Orchestration ---------------------------------------------------------
+
+function setOutputs(core, outputs) {
+  core.setOutput('exit-code', outputs.exitCode);
+  core.setOutput('flaky-count', outputs.flakyCount);
+  core.setOutput('deterministic-failures', outputs.deterministicFailures);
+  core.setOutput('quarantined-count', outputs.quarantinedCount);
+}
+
+function emitReport({ core, env }, report) {
+  if (env.GITHUB_STEP_SUMMARY) {
+    try {
+      fs.appendFileSync(env.GITHUB_STEP_SUMMARY, report + '\n');
+    } catch (e) {
+      core.warning(`Could not write the step summary: ${errorMessage(e)}`);
+    }
+  }
+  core.saveState('report', report);
+  core.info(report);
+}
+
+async function gate(deps, outputs) {
+  const { core, github, now } = deps;
+  const inputs = readInputs(core);
+
+  const parse = Object.prototype.hasOwnProperty.call(RESULT_PARSERS, inputs.resultFormat)
+    ? RESULT_PARSERS[inputs.resultFormat]
+    : null;
+  if (!parse) {
+    throw new GateError(
+      `Unsupported result-format "${inputs.resultFormat}". ` +
+        `Supported values: ${Object.keys(RESULT_PARSERS).join(', ')}.`
+    );
+  }
+
+  if (inputs.githubToken) core.setSecret(inputs.githubToken);
+
+  const quarantine = loadQuarantine(inputs.quarantinePath);
+  outputs.quarantinedCount = Object.keys(quarantine.quarantined).length;
+
+  // --- 1. Run the test command ---
+  const snapshot = snapshotResultFiles(inputs);
+  const startedAt = now();
+  const exitCode = await runCommand(deps, inputs);
+  outputs.exitCode = exitCode;
+  core.info(`Test command exited ${exitCode}.`);
+
+  // --- 2. Locate and parse the results this run wrote ---
+  const resultFile = locateResultFile(inputs, snapshot, startedAt, exitCode);
+  const tests = parseResultFile(resultFile, parse);
+  if (tests.length === 0) {
+    core.warning('No test cases parsed from result file.');
+  }
+  core.info(`Parsed ${tests.length} tests from ${resultFile}`);
+
+  // --- 3. Record this run and detect flaky tests ---
+  const history = loadHistory(inputs.historyPath);
+  recordRun(history, github.context.sha || 'local', tests);
+
+  const detection = detectFlaky(history, {
+    minRuns: inputs.minRuns,
+    quarantine,
+    quarantineThreshold: inputs.quarantineThreshold,
+  });
+
+  const quarantineChanged = inputs.updateQuarantine && detection.newCandidates.length > 0;
+  if (quarantineChanged) {
+    for (const candidate of detection.newCandidates) {
+      addToQuarantine(quarantine, candidate.testId, 'auto-detected flaky');
+      recordDetection(quarantine, candidate.testId, {
+        runs: candidate.runs,
+        passes: candidate.passes,
+        failures: candidate.failures,
+      });
+    }
+  }
+
+  outputs.flakyCount = detection.flaky.length;
+  outputs.deterministicFailures = detection.deterministicFailures.length;
+  outputs.quarantinedCount = Object.keys(quarantine.quarantined).length;
+
+  // --- 4. Report ---
+  const passed = tests.filter((t) => t.outcome === 'pass').length;
+  emitReport(deps, buildReport({ run: { total: tests.length, passed }, detection }));
+
+  // --- 5. Gate decision ---
+  const { reasons, message } = decideGate({
+    exitCode,
+    tests,
+    detection,
+    quarantine,
+    failOnFlaky: inputs.failOnFlaky,
+  });
+
+  // --- 6. Persist state; a failed write fails the step but not the other write ---
+  if (quarantineChanged) {
+    try {
+      saveQuarantine(inputs.quarantinePath, quarantine);
+      core.info(`Quarantined ${detection.newCandidates.length} flaky test(s).`);
+    } catch (e) {
+      reasons.push(
+        `Could not write quarantine file "${inputs.quarantinePath}": ${errorMessage(e)}`
+      );
+    }
+  }
+  try {
+    saveHistory(inputs.historyPath, history);
+  } catch (e) {
+    reasons.push(`Could not write history file "${inputs.historyPath}": ${errorMessage(e)}`);
+  }
+
+  if (reasons.length > 0) {
+    for (const reason of reasons) core.setFailed(reason);
+  } else {
+    core.info(message);
+  }
+}
+
+/**
+ * Run the gate.
+ *
+ * @param {object} deps
+ * @param {object} deps.core     @actions/core (getInput, setOutput, setFailed, ...)
+ * @param {object} deps.exec     @actions/exec (exec)
+ * @param {object} deps.github   @actions/github (context.sha)
+ * @param {object} [deps.env]      environment of the action; defaults to process.env
+ * @param {string} [deps.platform] defaults to process.platform
+ * @param {Function} [deps.now]    clock in epoch milliseconds; defaults to Date.now
+ *
+ * Never rejects for a gate failure: failures are reported through
+ * core.setFailed, and all four outputs are set on every path.
+ */
+async function run({ core, exec, github, env, platform, now }) {
+  const deps = {
+    core,
+    exec,
+    github,
+    env: env || process.env,
+    platform: platform || process.platform,
+    now: now || Date.now,
+  };
+  const outputs = {
+    exitCode: NO_EXIT_CODE,
+    flakyCount: 0,
+    deterministicFailures: 0,
+    quarantinedCount: 0,
+  };
+
+  try {
+    await gate(deps, outputs);
+  } catch (e) {
+    core.setFailed(e instanceof GateError ? e.message : `flaky-gate failed: ${errorMessage(e)}`);
+  } finally {
+    setOutputs(core, outputs);
+  }
+}
+
+module.exports = {
+  run,
+  decideGate,
+  resolveShell,
+  childEnv,
+  resultFileCandidates,
+  GateError,
+  NO_EXIT_CODE,
+  SUPPORTED_FORMATS: Object.keys(RESULT_PARSERS),
+};
+
+
+/***/ },
+
 /***/ 5053
 (module, __unused_webpack_exports, __nccwpck_require__) {
 
@@ -29698,6 +30192,7 @@ module.exports = { parseJunit, normalizeMessage };
 
 
 const fs = __nccwpck_require__(9896);
+const path = __nccwpck_require__(6928);
 
 /**
  * Quarantine file: JSON list of test IDs excluded from the deterministic gate.
@@ -29738,6 +30233,7 @@ function recordDetection(quarantine, testId, detail) {
 }
 
 function saveQuarantine(quarantinePath, quarantine) {
+  fs.mkdirSync(path.dirname(quarantinePath), { recursive: true });
   fs.writeFileSync(quarantinePath, JSON.stringify(quarantine, null, 2));
 }
 
@@ -38304,180 +38800,33 @@ var __webpack_exports__ = {};
 "use strict";
 
 
-const fs = __nccwpck_require__(9896);
-const path = __nccwpck_require__(6928);
+// Entry point of the action: load the toolkit and hand it to the gate logic,
+// which lives in ./gate so it can be tested without the toolkit.
 
-const { parseJunit } = __nccwpck_require__(9409);
-const { loadHistory, recordRun, saveHistory } = __nccwpck_require__(5053);
-const {
-  loadQuarantine,
-  addToQuarantine,
-  recordDetection,
-  saveQuarantine,
-} = __nccwpck_require__(945);
-const { detectFlaky } = __nccwpck_require__(6974);
-const { buildReport } = __nccwpck_require__(8959);
+const { run } = __nccwpck_require__(598);
 
 // The @actions/* toolkit packages are ESM-only, so they cannot be require()d
 // from this CommonJS module. They are loaded with import() instead; the
 // webpackMode hint makes ncc inline them so dist stays a single file.
-let core;
-let exec;
-let github;
-
 async function loadToolkit() {
-  core = await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 3360));
-  exec = await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 2876));
-  github = await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 2413));
+  return {
+    core: await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 3360)),
+    exec: await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 2876)),
+    github: await Promise.resolve(/* import() eager */).then(__nccwpck_require__.bind(__nccwpck_require__, 2413)),
+  };
 }
 
-function parseBool(v, def) {
-  if (v === undefined || v === '') return def;
-  return ['true', '1', 'yes'].includes(String(v).toLowerCase());
-}
-
-async function run() {
-  const command = core.getInput('command', { required: true });
-  const workdir = core.getInput('workdir') || '.';
-  const historyPath = core.getInput('history-file') || '.flaky-gate-history.json';
-  const quarantinePath = core.getInput('quarantine-file') || '.flaky-gate-quarantine.json';
-  const resultFormat = (core.getInput('result-format') || 'junit').toLowerCase();
-  const minRuns = parseInt(core.getInput('min-runs') || '3', 10);
-  const quarantineThreshold = parseInt(core.getInput('quarantine-threshold') || '2', 10);
-  const updateQuarantine = parseBool(core.getInput('update-quarantine'), true);
-  const failOnFlaky = parseBool(core.getInput('fail-on-flaky'), false);
-
-  // --- 1. Run the test command ---
-  core.info(`Running: ${command} (workdir: ${workdir})`);
-
-  let exitCode;
-  const outputLines = [];
-  try {
-    exitCode = await exec
-      .getExecOutput(command, [], {
-        cwd: workdir,
-        ignoreLineBreaks: false,
-        listeners: {
-          stdout: (line) => outputLines.push(line.toString()),
-          stderr: (line) => outputLines.push(line.toString()),
-        },
-        // Don't fail the action on test failure — we handle gating ourselves
-        silent: false,
-      })
-      .then((r) => r.exitCode);
-  } catch (e) {
-    exitCode = e.status || 1;
-  }
-
-  // --- 2. Locate and parse result XML ---
-  const resultFile = core.getInput('result-file') || findJUnitFile(workdir);
-  if (!resultFile) {
-    core.setFailed('No JUnit XML result file found. Set the "result-file" input.');
-    return;
-  }
-
-  const xml = fs.readFileSync(resultFile, 'utf8');
-  const { tests } = resultFormat === 'junit' ? parseJunit(xml) : { tests: [] };
-
-  if (tests.length === 0) {
-    core.warning('No test cases parsed from result file.');
-  }
-
-  core.info(`Parsed ${tests.length} tests from ${resultFile}`);
-
-  // --- 3. Load history + quarantine ---
-  const history = loadHistory(historyPath);
-  const quarantine = loadQuarantine(quarantinePath);
-
-  // --- 4. Record this run ---
-  const commitSha = github.context.sha || 'local';
-  recordRun(history, commitSha, tests);
-
-  // --- 5. Detect flaky ---
-  const detection = detectFlaky(history, { minRuns, quarantine, quarantineThreshold });
-
-  // --- 6. Quarantine new candidates ---
-  if (updateQuarantine && detection.newCandidates.length > 0) {
-    for (const candidate of detection.newCandidates) {
-      addToQuarantine(quarantine, candidate.testId, 'auto-detected flaky');
-      recordDetection(quarantine, candidate.testId, {
-        runs: candidate.runs,
-        passes: candidate.passes,
-        failures: candidate.failures,
-      });
-    }
-    saveQuarantine(quarantinePath, quarantine);
-    core.info(`Quarantined ${detection.newCandidates.length} flaky test(s).`);
-  }
-
-  // --- 7. Build + emit report ---
-  const passed = tests.filter((t) => t.outcome === 'pass').length;
-  const runStats = { total: tests.length, passed };
-
-  const report = buildReport({ run: runStats, detection });
-
-  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-  if (summaryPath) {
-    fs.appendFileSync(summaryPath, report + '\n');
-  }
-  core.saveState('report', report);
-  console.log(report);
-
-  // --- 8. Set outputs ---
-  core.setOutput('exit-code', exitCode);
-  core.setOutput('flaky-count', detection.flaky.length);
-  core.setOutput('deterministic-failures', detection.deterministicFailures.length);
-  core.setOutput('quarantined-count', Object.keys(quarantine.quarantined).length);
-
-  // --- 9. Save history ---
-  saveHistory(historyPath, history);
-
-  // --- 10. Gate decision ---
-  // Fail if: the test command failed AND there are deterministic (non-flaky) failures,
-  // or if fail-on-flaky is set and flaky tests exist.
-  const gateFails =
-    detection.deterministicFailures.length > 0 || (failOnFlaky && detection.flaky.length > 0);
-
-  if (gateFails) {
-    core.setFailed(
-      `Gate failed: ${detection.deterministicFailures.length} deterministic failure(s), ` +
-        `${detection.flaky.length} flaky test(s).`
-    );
-  } else if (exitCode !== 0) {
-    core.info(
-      `Test command exited ${exitCode} but all failures are quarantined/flaky — gate passes.`
-    );
-  } else {
-    core.info('All tests passed (or failures are quarantined). Gate passes.');
-  }
-}
-
-function findJUnitFile(workdir) {
-  const candidates = [
-    'junit.xml',
-    'test-results/junit.xml',
-    'results.xml',
-    'surefire-reports/TEST-*.xml',
-  ];
-  for (const pattern of candidates) {
-    const dir = path.resolve(workdir, path.dirname(pattern));
-    if (!fs.existsSync(dir)) continue;
-    const base = path.basename(pattern);
-    if (base.includes('*')) {
-      const files = fs.readdirSync(dir).filter((f) => f.match(/^TEST-.*\.xml$/));
-      if (files.length > 0) return path.join(dir, files[0]);
-    } else if (fs.existsSync(path.join(dir, base))) {
-      return path.join(dir, base);
-    }
-  }
-  return null;
-}
+let toolkit;
 
 loadToolkit()
-  .then(run)
+  .then((loaded) => {
+    toolkit = loaded;
+    return run(toolkit);
+  })
   .catch((e) => {
-    if (core) {
-      core.setFailed(e.message);
+    const message = e && e.message ? e.message : String(e);
+    if (toolkit) {
+      toolkit.core.setFailed(message);
     } else {
       console.error(e);
       process.exitCode = 1;
