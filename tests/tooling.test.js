@@ -76,7 +76,7 @@ describe('package.json metadata', () => {
     expect(pkg.homepage).toBe('https://github.com/zachisfine/flaky-gate#readme');
   });
 
-  test.each(['lint', 'format', 'format:check', 'check-dist', 'build', 'test'])(
+  test.each(['lint', 'format', 'format:check', 'clean', 'check-dist', 'build', 'test'])(
     'defines the %s script',
     (name) => {
       expect(typeof pkg.scripts[name]).toBe('string');
@@ -85,18 +85,66 @@ describe('package.json metadata', () => {
   );
 });
 
+describe('check-dist script', () => {
+  test('empties dist before rebuilding so files the build no longer emits are caught', () => {
+    expect(pkg.scripts.clean).toBe('node scripts/clean-dist.js');
+    expect(pkg.scripts['check-dist'].split(' && ')).toEqual([
+      'npm run clean',
+      'npm run build',
+      'node scripts/check-dist.js',
+    ]);
+  });
+
+  test('build writes only into dist, the directory that is cleaned and checked', () => {
+    const outputs = [...pkg.scripts.build.matchAll(/ -o (\S+)/g)].map((m) => m[1]);
+    expect(outputs).toEqual(['dist', 'dist/post']);
+  });
+});
+
 describe('Node version', () => {
   test('.node-version matches the action runtime', () => {
     expect(read('.node-version').trim()).toBe(actionRuntimeMajor());
+  });
+
+  const NODE_20 = /node(?:\.?js)?[ @-]?(?:version: ['"]?)?v?20\b/i;
+
+  test.each([
+    'Node 20',
+    'node20',
+    'Node.js 20',
+    'Node.js v20',
+    'nodejs 20',
+    'NodeJS v20',
+    'Node v20',
+    'node@20',
+    "using: 'node20'",
+    'node-version: 20',
+    "node-version: '20'",
+    'node-version: "20.x"',
+  ])('the Node 20 pattern matches %j', (sample) => {
+    expect(NODE_20.test(sample)).toBe(true);
+  });
+
+  test.each([
+    'Node 24',
+    'node24',
+    'Node.js v24',
+    'node@24',
+    "node-version: '24'",
+    'Node 200',
+    'Node.js 2024',
+    'node 2.0',
+    '20 nodes',
+    'the last 20 runs',
+  ])('the Node 20 pattern does not match %j', (sample) => {
+    expect(NODE_20.test(sample)).toBe(false);
   });
 
   test('no Node 20 references remain in docs, workflow or source comments', () => {
     const files = handWrittenFiles().filter(
       (file) => /\.(md|ya?ml)$/.test(file) || file.startsWith('src/')
     );
-    const offenders = files.filter((file) =>
-      /node[ -]?(?:js )?(?:version: ['"]?)?20\b/i.test(read(file))
-    );
+    const offenders = files.filter((file) => NODE_20.test(read(file)));
     expect(offenders).toEqual([]);
   });
 });
@@ -214,12 +262,21 @@ describe('repository hygiene', () => {
     expect(read('.gitignore')).toMatch(/^coverage\/$/m);
   });
 
-  test('lint and format configs ignore generated output', () => {
+  test('Prettier ignores generated output', () => {
     const prettierIgnore = exists('.prettierignore') ? read('.prettierignore') : '';
     for (const entry of ['dist/', 'coverage/', 'package-lock.json']) {
       expect(prettierIgnore.split('\n')).toContain(entry);
     }
-    expect(exists('eslint.config.js')).toBe(true);
+  });
+
+  test('ESLint flat config globally ignores generated output', () => {
+    const config = require('../eslint.config.js');
+    expect(Array.isArray(config)).toBe(true);
+    // Only an entry whose sole key is `ignores` excludes files from linting altogether.
+    const globalIgnores = config
+      .filter((entry) => Object.keys(entry).join() === 'ignores')
+      .flatMap((entry) => entry.ignores);
+    expect(globalIgnores).toEqual(expect.arrayContaining(['dist/', 'coverage/']));
   });
 
   test('no tracked file starts with a blank line or uses CRLF', () => {
