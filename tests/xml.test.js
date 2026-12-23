@@ -164,6 +164,23 @@ describe('parseXml', () => {
       expect(error.message).toMatch(pattern);
     });
 
+    test.each([
+      ['junk<a/>', 'before', 1, 1],
+      ['  junk<a/>', 'before', 1, 3],
+      ['\n\n  junk<a/>', 'before', 3, 3],
+      ['\r\n\t junk <a/>', 'before', 2, 3],
+      ['<!-- c -->\n   junk<a/>', 'before', 2, 4],
+      ['<a/>junk', 'after', 1, 5],
+      ['<a/>  junk', 'after', 1, 7],
+      ['<a/>\n\n  junk', 'after', 3, 3],
+      ['<a>\n</a>\n\n\tjunk\n', 'after', 4, 2],
+      ['<a/>\n<!-- c -->\n    junk', 'after', 3, 5],
+    ])('stray text in %j is reported where it starts', (text, where, line, column) => {
+      expect(() => parseXml(text)).toThrow(
+        new XmlError(`Unexpected text ${where} the root element (line ${line}, column ${column})`)
+      );
+    });
+
     test('the message says where the problem is', () => {
       expect(() => parseXml('<a>\n  <b>\n</a>')).toThrow(/\(line 3, column 1\)$/);
       expect(() => parseXml('<a>\n  <b x=1/>\n</a>')).toThrow(/\(line 2, column \d+\)$/);

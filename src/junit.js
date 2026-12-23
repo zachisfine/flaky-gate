@@ -77,26 +77,45 @@ function nonBlankLines(text) {
 }
 
 /**
- * True for a line that only names the test: exactly its name, or
+ * A test for lines that only name the test `testName`: exactly its name, or
  * `<class>::<name>` where the class is a single word (no white space; it may
  * be namespaced), optionally followed by a description of the test's data set
  * in parentheses that runs to the end of the line. A sentence that merely
  * mentions the test (`Error in K::t`, `K::t (mock) was not called`) is not a
  * heading.
+ *
+ * The class can itself contain `::<name>`, so the name can occur in a line
+ * many times. Only one occurrence can be the heading's, and where it is
+ * follows from the first white space of the line, so a line is looked at once,
+ * whatever is in it.
  */
-function namesTest(line, testName) {
-  if (!testName) return false;
-  if (line === testName) return true;
-  const onlyData = (rest) => rest === '' || (rest.startsWith(' (') && rest.endsWith(')'));
-
-  // The class can itself contain "::<name>", so every occurrence is a candidate.
+function headingTest(testName) {
+  if (!testName) return () => false;
   const qualified = `::${testName}`;
-  for (let at = line.indexOf(qualified); at > 0; at = line.indexOf(qualified, at + 1)) {
-    // White space before the name means the line is a sentence, here and further on.
-    if (/\s/.test(line.slice(0, at))) return false;
-    if (onlyData(line.slice(at + qualified.length))) return true;
-  }
-  return false;
+  // The class has no white space in it: the first white space of a heading is
+  // the first one of the name or, for a name without any, the one before the data.
+  const spaceInName = qualified.search(/\s/);
+  const beforeSpace = spaceInName === -1 ? qualified.length : spaceInName;
+
+  return (line) => {
+    if (line === testName) return true;
+    const firstSpace = line.search(/\s/);
+
+    // "<class>::<name>" and nothing else.
+    const atEnd = line.length - qualified.length;
+    if (atEnd > 0 && (firstSpace === -1 || firstSpace >= atEnd) && line.endsWith(qualified)) {
+      return true;
+    }
+
+    // "<class>::<name> (<data>)".
+    const at = firstSpace - beforeSpace;
+    return (
+      at > 0 &&
+      line.endsWith(')') &&
+      line.startsWith(qualified, at) &&
+      line.startsWith(' (', at + qualified.length)
+    );
+  };
 }
 
 /**
@@ -105,7 +124,7 @@ function namesTest(line, testName) {
  * body that is neither test-runner framing nor the name of the test itself
  * (PHPUnit starts the body with `Class::test`, followed for a test with a data
  * provider by the data in parentheses, which the `name` attribute leaves out;
- * see namesTest for exactly what counts as such a heading).
+ * see headingTest for exactly what counts as such a heading).
  *
  * @param {object} element   the <failure> / <error> element
  * @param {string} [testName]  name of the test the element belongs to
@@ -116,7 +135,8 @@ function failureMessage(element, testName) {
   if (fromAttribute && !GENERIC_MESSAGES.has(fromAttribute.toLowerCase())) return fromAttribute;
 
   const bodyLines = nonBlankLines(element.text.slice(0, MAX_BODY_LENGTH));
-  const isHeading = (line) => GO_FRAMING_RE.test(line) || namesTest(line, testName);
+  const namesTest = headingTest(testName);
+  const isHeading = (line) => GO_FRAMING_RE.test(line) || namesTest(line);
   return bodyLines.find((line) => !isHeading(line)) || bodyLines[0] || fromAttribute;
 }
 

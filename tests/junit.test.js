@@ -424,6 +424,42 @@ describe('failure message and type', () => {
     expect(record.message).toBe('the reason');
   });
 
+  test.each([
+    // [name, classname, first body line, is it a heading?]
+    ['t', 'K', 'K::t', true],
+    ['t', 'K', 'K::t::t', true],
+    ['t', 'K', 'K::t::t (1)', true],
+    ['t', 'K', 'K::t::t::t ()', true],
+    ['t', 'K', 'K::t::t x', false],
+    ['t', 'K', 'K::t (1) K::t', false],
+    ['t', 'K', 'K::t (1) K::t (2)', true],
+    ['t', 'K', 'K::tt', false],
+    ['t', 'K', 'K::t(1)', false],
+    ['t', 'K', 'K::t  (1)', false],
+    ['t', 'K', 'K::t (1', false],
+    ['t', 'K', 'a K::t', false],
+    ['t', 'K', 'a K::t (1)', false],
+    ['t', 'K', '::t (1)', false],
+    ['a b', 'K', 'K::a b', true],
+    ['a b', 'K', 'K::a b (x y)', true],
+    ['a b', 'K', 'K::a b::a b', false],
+    ['a b', 'K', 'K::a::a b', true],
+    ['a b', 'K', 'K::a::a b (1)', true],
+    ['a b', 'K', 'K::a b (1) K::a b', false],
+    ['a b', 'K', 'see K::a b', false],
+    // A tab in the name, written as a reference so that it stays a tab.
+    ['a&#9;b', 'K', 'K::a\tb (1)', true],
+    ['a&#9;b', 'K', 'K::a b (1)', false],
+  ])('name %j, class %j: %j is a heading: %j', (name, classname, line, heading) => {
+    const record = only(
+      suite(
+        `<testcase name="${name}" classname="${classname}">` +
+          `<failure>${line}\nthe reason</failure></testcase>`
+      )
+    );
+    expect(record.message).toBe(heading ? 'the reason' : normalizeMessage(line));
+  });
+
   test('a body that is nothing but the heading still gives a message', () => {
     const record = only(
       suite(
@@ -501,6 +537,78 @@ describe('failure message and type', () => {
       expect(record.message).toBe(normalizeMessage(line));
     }
   );
+
+  test.each([
+    'failed',
+    'failure',
+    'fail',
+    'error',
+    'test failed',
+    'Failed',
+    'FAILURE',
+    'Fail',
+    'Error',
+    'TEST FAILED',
+    'Test Failed',
+    '  error  ',
+  ])('a message that only repeats the outcome gives way to the body: %j', (generic) => {
+    for (const element of ['failure', 'error']) {
+      const record = only(
+        suite(
+          `<testcase name="t"><${element} message="${generic}">real reason</${element}></testcase>`
+        )
+      );
+      expect(record.message).toBe('real reason');
+      // Without a body it is all there is.
+      const bare = only(suite(`<testcase name="t"><${element} message="${generic}"/></testcase>`));
+      expect(bare.message).toBe(generic.trim());
+    }
+  });
+
+  test.each(['failed: timeout', 'test failed again', 'errors', 'an error', 'failing'])(
+    'a message that says more than the outcome is kept: %j',
+    (specific) => {
+      const record = only(
+        suite(`<testcase name="t"><failure message="${specific}">body line</failure></testcase>`)
+      );
+      expect(record.message).toBe(specific);
+    }
+  );
+
+  test.each([
+    ['failure', 'fail', '  '],
+    ['failure', 'fail', ' \t&#10; '],
+    ['failure', 'fail', ''],
+    ['error', 'error', '  '],
+    ['error', 'error', ' \t&#10; '],
+    ['error', 'error', ''],
+  ])('a <%s> with a blank type gets the element name as its type', (element, outcome, type) => {
+    const record = only(
+      suite(`<testcase name="t"><${element} message="m" type="${type}"/></testcase>`)
+    );
+    expect(record).toEqual({ id: 't', outcome, message: 'm', failureType: element });
+  });
+
+  test('a blank type on a suite-level element or a re-run falls back the same way', () => {
+    const { tests } = parseJunit(
+      '<testsuite name="s"><error message="hook" type="  "/><failure message="fixture" type=" "/>' +
+        '<testcase name="r"><rerunError message="again" type="   "/></testcase>' +
+        '<testcase name="q"><rerunFailure message="again" type="   "/></testcase></testsuite>'
+    );
+    expect(tests.map((t) => [t.id, t.failureType])).toEqual([
+      ['s::(suite error)', 'error'],
+      ['s::(suite failure)', 'failure'],
+      ['s::r', 'error'],
+      ['s::q', 'failure'],
+    ]);
+  });
+
+  test('a type is trimmed', () => {
+    const record = only(
+      suite('<testcase name="t"><failure message="m" type="  AssertionError "/></testcase>')
+    );
+    expect(record.failureType).toBe('AssertionError');
+  });
 
   test('a generic message is still used when the body has nothing better', () => {
     expect(only(suite('<testcase name="t"><failure message="Failed"/></testcase>')).message).toBe(
@@ -626,6 +734,23 @@ describe('failures a suite reports outside its test cases', () => {
         message: normalizeMessage(
           'the suite reports 2 failure(s) and 1 error(s), but none of its test cases failed'
         ),
+        failureType: 'suite',
+      },
+    ]);
+  });
+
+  test.each([
+    ['errors', ' errors="1"', 'the suite reports 0 failure(s) and 1 error(s)'],
+    ['failures', ' failures="3"', 'the suite reports 3 failure(s) and 0 error(s)'],
+    ['errors', ' errors="2" failures="0"', 'the suite reports 0 failure(s) and 2 error(s)'],
+  ])('the %s counter alone is enough: %s', (_counter, attrs, says) => {
+    const { tests } = parseJunit(`<testsuite name="s"${attrs}><testcase name="a"/></testsuite>`);
+    expect(tests).toEqual([
+      { id: 's::a', outcome: 'pass', message: '', failureType: '' },
+      {
+        id: 's::(suite failures)',
+        outcome: 'error',
+        message: normalizeMessage(`${says}, but none of its test cases failed`),
         failureType: 'suite',
       },
     ]);

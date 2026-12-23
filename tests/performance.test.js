@@ -110,6 +110,43 @@ describe('parseJunit on 5 MB of adversarial input', () => {
     expect(ms).toBeLessThan(BOUND_MS);
   });
 
+  // A body line that repeats the test's own qualified name: every "::<name>"
+  // in it could be where the heading's name starts.
+  const BODY_LIMIT = 64 * 1024;
+  const repeated = [
+    ['a short name', 't', 'K', (name) => `K${fill(`::${name}`, BODY_LIMIT)}`],
+    ['a name with a space', 'a b', 'K', (name) => `K${fill(`::${name}`, BODY_LIMIT)}`],
+    ['a name of colons', ':'.repeat(BODY_LIMIT / 4), 'K', () => `K${fill(':', BODY_LIMIT)}`],
+    [
+      'a long name that overlaps itself',
+      'ab'.repeat(BODY_LIMIT / 8),
+      'K',
+      (name) => `K::${name}${fill('ab', BODY_LIMIT)}`,
+    ],
+    ['the data set of every heading', 't', 'K', () => fill('K::t (1)\n', BODY_LIMIT)],
+    ['one-character lines under a long name', 'n'.repeat(BODY_LIMIT / 2), 'K', () => fill('n\n')],
+  ];
+
+  test.each(repeated)(
+    'failure bodies that repeat the name of the test: %s',
+    (_what, name, classname, body) => {
+      const one =
+        `<testcase name="${name}" classname="${classname}"><failure>` +
+        `${body(name).slice(0, BODY_LIMIT - 8)}\nreal 1\n</failure></testcase>`;
+      const count = Math.ceil(SIZE / one.length);
+      const input = `<testsuite>${one.repeat(count)}</testsuite>`;
+      expect(input.length).toBeGreaterThanOrEqual(SIZE);
+      const [result, ms] = timed(() => parseJunit(input));
+      expect(result.tests).toHaveLength(count);
+      expect(result.tests[count - 1]).toMatchObject({
+        id: `${classname}::${name}`,
+        outcome: 'fail',
+      });
+      expect(result.tests[count - 1].message.length).toBeLessThanOrEqual(200);
+      expect(ms).toBeLessThan(BOUND_MS);
+    }
+  );
+
   test('a very long message attribute and a very long test name', () => {
     const input =
       `<testsuite><testcase name="${fill('n', SIZE / 2)}">` +

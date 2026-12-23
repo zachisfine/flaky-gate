@@ -30546,7 +30546,12 @@ module.exports = {
 
 const path = __nccwpck_require__(6928);
 
-/** Directories listed for one pattern before it is rejected as too broad. */
+/**
+ * Directories searched for one pattern before it is rejected as too broad.
+ * Only directories that are there count: a path made by appending a plain
+ * segment of the pattern (`<dir>/target`) that turns out not to exist, or to
+ * be empty, is not a directory the pattern had to search.
+ */
 const MAX_DIRECTORIES = 20000;
 
 /** How many directory levels `**` goes down before the pattern is rejected. */
@@ -30621,7 +30626,9 @@ function splitPattern(pattern, platform) {
  * @param {object} options
  * @param {(dir: string) => Array<{name: string, isDirectory(): boolean, isSymbolicLink(): boolean}>} options.listDir
  *   entries of a directory, in the order wanted; an empty list for a directory
- *   that does not exist or cannot be read
+ *   that does not exist or cannot be read. It is called at most once for a
+ *   path, and also for paths that were not found in any listing (a plain
+ *   segment appended to a directory)
  * @param {string} [options.root]      directory the pattern is relative to; it
  *   is taken literally, wildcards in it mean nothing
  * @param {string} [options.platform]  defaults to process.platform
@@ -30641,20 +30648,37 @@ function expandGlob(pattern, { listDir, root = '', platform = process.platform }
   const matches = new Set();
   // Each directory is read once, however many parts of the pattern look at it.
   const listings = new Map();
-  const list = (dir) => {
-    if (!listings.has(dir)) {
-      if (listings.size >= MAX_DIRECTORIES) {
-        throw new GlobError(
-          `the pattern "${pattern}" is too broad: it searches more than ${MAX_DIRECTORIES} directories`
-        );
-      }
-      listings.set(dir, listDir(dir === '' ? '.' : dir));
+  // The directories that count towards MAX_DIRECTORIES.
+  const searched = new Set();
+  const tooMany = () =>
+    new GlobError(
+      `the pattern "${pattern}" is too broad: it searches more than ${MAX_DIRECTORIES} directories`
+    );
+  /**
+   * The entries of `dir`. `exists` says that the directory was found in the
+   * listing of its parent; otherwise the path was put together from the
+   * pattern, and it only counts as searched when there is something in it.
+   */
+  const list = (dir, exists) => {
+    const counts = exists && !searched.has(dir);
+    if (counts && searched.size >= MAX_DIRECTORIES) throw tooMany();
+    if (!listings.has(dir)) listings.set(dir, listDir(dir === '' ? '.' : dir));
+    const entries = listings.get(dir);
+    if (counts || (entries.length > 0 && !searched.has(dir))) {
+      if (searched.size >= MAX_DIRECTORIES) throw tooMany();
+      searched.add(dir);
     }
-    return listings.get(dir);
+    return entries;
   };
   const join = (dir, name) => (dir === '' ? name : pathApi.join(dir, name));
 
-  const walk = (dir, index, depth) => {
+  // A directory is expanded once for each position in the pattern, however
+  // many ways several "**" find to get there.
+  const visited = rest.map(() => new Set());
+
+  const walk = (dir, index, depth, exists) => {
+    if (visited[index].has(dir)) return;
+    visited[index].add(dir);
     const segment = rest[index];
     const last = index === rest.length - 1;
 
@@ -30664,10 +30688,10 @@ function expandGlob(pattern, { listDir, root = '', platform = process.platform }
           `the pattern "${pattern}" is too broad: it reaches directories nested more than ${MAX_DEPTH} levels deep`
         );
       }
-      walk(dir, index + 1, depth);
-      for (const entry of list(dir)) {
+      walk(dir, index + 1, depth, exists);
+      for (const entry of list(dir, exists)) {
         if (entry.isDirectory() && isSearchable(entry.name)) {
-          walk(join(dir, entry.name), index, depth + 1);
+          walk(join(dir, entry.name), index, depth + 1, true);
         }
       }
       return;
@@ -30676,20 +30700,21 @@ function expandGlob(pattern, { listDir, root = '', platform = process.platform }
     const matchesName = matchers[index];
     if (!matchesName) {
       if (last) matches.add(join(dir, segment));
-      else walk(join(dir, segment), index + 1, depth);
+      else walk(join(dir, segment), index + 1, depth, false);
       return;
     }
-    for (const entry of list(dir)) {
+    for (const entry of list(dir, exists)) {
       if (!matchesName(entry.name)) continue;
       if (last) {
         if (!entry.isDirectory()) matches.add(join(dir, entry.name));
       } else if (entry.isDirectory() || entry.isSymbolicLink()) {
-        walk(join(dir, entry.name), index + 1, depth);
+        walk(join(dir, entry.name), index + 1, depth, true);
       }
     }
   };
 
-  walk(start, 0, 0);
+  // The starting directory is searched whether or not anything is in it.
+  walk(start, 0, 0, true);
   return [...matches];
 }
 
@@ -31006,26 +31031,45 @@ function nonBlankLines(text) {
 }
 
 /**
- * True for a line that only names the test: exactly its name, or
+ * A test for lines that only name the test `testName`: exactly its name, or
  * `<class>::<name>` where the class is a single word (no white space; it may
  * be namespaced), optionally followed by a description of the test's data set
  * in parentheses that runs to the end of the line. A sentence that merely
  * mentions the test (`Error in K::t`, `K::t (mock) was not called`) is not a
  * heading.
+ *
+ * The class can itself contain `::<name>`, so the name can occur in a line
+ * many times. Only one occurrence can be the heading's, and where it is
+ * follows from the first white space of the line, so a line is looked at once,
+ * whatever is in it.
  */
-function namesTest(line, testName) {
-  if (!testName) return false;
-  if (line === testName) return true;
-  const onlyData = (rest) => rest === '' || (rest.startsWith(' (') && rest.endsWith(')'));
-
-  // The class can itself contain "::<name>", so every occurrence is a candidate.
+function headingTest(testName) {
+  if (!testName) return () => false;
   const qualified = `::${testName}`;
-  for (let at = line.indexOf(qualified); at > 0; at = line.indexOf(qualified, at + 1)) {
-    // White space before the name means the line is a sentence, here and further on.
-    if (/\s/.test(line.slice(0, at))) return false;
-    if (onlyData(line.slice(at + qualified.length))) return true;
-  }
-  return false;
+  // The class has no white space in it: the first white space of a heading is
+  // the first one of the name or, for a name without any, the one before the data.
+  const spaceInName = qualified.search(/\s/);
+  const beforeSpace = spaceInName === -1 ? qualified.length : spaceInName;
+
+  return (line) => {
+    if (line === testName) return true;
+    const firstSpace = line.search(/\s/);
+
+    // "<class>::<name>" and nothing else.
+    const atEnd = line.length - qualified.length;
+    if (atEnd > 0 && (firstSpace === -1 || firstSpace >= atEnd) && line.endsWith(qualified)) {
+      return true;
+    }
+
+    // "<class>::<name> (<data>)".
+    const at = firstSpace - beforeSpace;
+    return (
+      at > 0 &&
+      line.endsWith(')') &&
+      line.startsWith(qualified, at) &&
+      line.startsWith(' (', at + qualified.length)
+    );
+  };
 }
 
 /**
@@ -31034,7 +31078,7 @@ function namesTest(line, testName) {
  * body that is neither test-runner framing nor the name of the test itself
  * (PHPUnit starts the body with `Class::test`, followed for a test with a data
  * provider by the data in parentheses, which the `name` attribute leaves out;
- * see namesTest for exactly what counts as such a heading).
+ * see headingTest for exactly what counts as such a heading).
  *
  * @param {object} element   the <failure> / <error> element
  * @param {string} [testName]  name of the test the element belongs to
@@ -31045,7 +31089,8 @@ function failureMessage(element, testName) {
   if (fromAttribute && !GENERIC_MESSAGES.has(fromAttribute.toLowerCase())) return fromAttribute;
 
   const bodyLines = nonBlankLines(element.text.slice(0, MAX_BODY_LENGTH));
-  const isHeading = (line) => GO_FRAMING_RE.test(line) || namesTest(line, testName);
+  const namesTest = headingTest(testName);
+  const isHeading = (line) => GO_FRAMING_RE.test(line) || namesTest(line);
   return bodyLines.find((line) => !isHeading(line)) || bodyLines[0] || fromAttribute;
 }
 

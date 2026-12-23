@@ -24,6 +24,24 @@ describe('normalizeMessage', () => {
       ['3 minutes 2 hours', '<N> <N>'],
       ['used 20MB of 2 GB', 'used <N> of <N>'],
       ['12 kB, 3 KiB, 10 bytes', '<N>, <N>, <N>'],
+      ['took 5ns', 'took <N>'],
+      ['took 5 ns', 'took <N>'],
+      ['took 5us', 'took <N>'],
+      ['took 5 us', 'took <N>'],
+      // The micro sign (U+00B5) and the Greek letter mu (U+03BC).
+      ['took 5\u00b5s', 'took <N>'],
+      ['took 5 \u00b5s', 'took <N>'],
+      ['took 5\u03bcs', 'took <N>'],
+      ['took 5 \u03bcs', 'took <N>'],
+      ['took 5ms', 'took <N>'],
+      ['after 1 sec', 'after <N>'],
+      ['after 1 second', 'after <N>'],
+      ['after 1 min', 'after <N>'],
+      ['after 2 mins', 'after <N>'],
+      ['after 2mins', 'after <N>'],
+      ['after 1 minute', 'after <N>'],
+      ['after 1 hour', 'after <N>'],
+      ['1 byte, 2 kb, 3 MiB, 4 Gb, 5 TiB', '<N>, <N>, <N>, <N>, <N>'],
     ])('%j -> %j', (input, expected) => {
       expect(normalizeMessage(input)).toBe(expected);
     });
@@ -64,6 +82,8 @@ describe('normalizeMessage', () => {
       ['commit 9fceb02d0ae598e95dc970b74767f19372d61af8', 'commit <HEX>'],
       ['sha 3f2b9c1 short', 'sha <HEX> short'],
       ['pointer 0x7ffee4c0a1b8 freed', 'pointer <ADDR> freed'],
+      ['at 0X1F2E here', 'at <ADDR> here'],
+      ['at 0x1f2e and 0X1f here', 'at <ADDR> and <ADDR> here'],
       ['1234567 is a number', '<NUM> is a number'],
     ])('%j -> %j', (input, expected) => {
       expect(normalizeMessage(input)).toBe(expected);

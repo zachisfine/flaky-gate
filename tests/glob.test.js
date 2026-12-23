@@ -247,6 +247,126 @@ describe('expandGlob', () => {
     );
   });
 
+  test('a directory the pattern names but that is not there does not count as searched', () => {
+    // A multi-module build: 100 modules, each with 150 source directories and
+    // its reports. 15401 directories in all, and as many places again where
+    // "target" or "surefire-reports" is looked for in vain.
+    const sources = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`p${i}`, {}]));
+    const tree = Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [
+        `module${i}`,
+        { src: sources, target: { 'surefire-reports': { 'TEST-x.xml': 1 } } },
+      ])
+    );
+    const { listDir, listed } = fakeFs(tree);
+    const found = expandGlob('**/target/surefire-reports/TEST-*.xml', {
+      listDir,
+      platform: 'linux',
+    });
+    expect(found).toHaveLength(100);
+    expect(found).toContain('module7/target/surefire-reports/TEST-x.xml');
+    expect(listed.length).toBeGreaterThan(MAX_DIRECTORIES);
+    expect(new Set(listed).size).toBe(listed.length);
+  });
+
+  describe('the limit is on directories that are there', () => {
+    const directory = (name) => ({ name, isDirectory: () => true, isSymbolicLink: () => false });
+    const file = (name) => ({ name, isDirectory: () => false, isSymbolicLink: () => false });
+    const children = (count) => Array.from({ length: count }, (_, i) => directory(`d${i}`));
+    const tooBroad = (pattern) =>
+      `the pattern "${pattern}" is too broad: it searches more than ${MAX_DIRECTORIES} directories`;
+
+    test.each([
+      // The top directory and its children are searched; "<child>/a/b" is not there.
+      ['**/a/b/x*.xml', () => []],
+      // The same with a segment that has a wildcard after the plain ones.
+      ['**/a/*/x*.xml', () => []],
+      // Empty directories found in a listing are searched like any other.
+      ['**/x*.xml', () => []],
+      // A directory named by the pattern counts when something is in it: here
+      // the top directory and every "<child>/a", but no "<child>" itself.
+      ['*/a/x*.xml', (dir) => (dir.endsWith('/a') ? [file('x.xml')] : [])],
+    ])('%s', (pattern, below) => {
+      const run = (count) => {
+        const top = children(count);
+        const listDir = (dir) => (dir === '.' ? top : below(dir));
+        return expandGlob(pattern, { listDir, platform: 'linux' });
+      };
+      expect(() => run(MAX_DIRECTORIES - 1)).not.toThrow();
+      expect(() => run(MAX_DIRECTORIES)).toThrow(new GlobError(tooBroad(pattern)));
+    });
+
+    test('a directory reached in several ways counts once', () => {
+      // "a" is found by "**" and named by the pattern; so is every "a/a".
+      const tree = { a: { a: { a: { 'x.xml': 1 } }, 'x.xml': 1 } };
+      const { listDir, listed } = fakeFs(tree);
+      expect(expandGlob('**/a/**/x*.xml', { listDir, platform: 'linux' })).toEqual([
+        'a/x.xml',
+        'a/a/a/x.xml',
+      ]);
+      expect([...listed].sort()).toEqual(['.', 'a', 'a/a', 'a/a/a', 'a/a/a/a']);
+    });
+  });
+
+  describe('several "**" do not multiply the work', () => {
+    /**
+     * A chain of `depth` directories "d", each with a report next to the next
+     * one. Looking at the directories more than `limit` times in all is an
+     * error, so that a walk that repeats itself fails at once and not after
+     * the hours it would take to finish.
+     */
+    function chain(depth, limit) {
+      const counts = { listDir: 0, isDirectory: 0 };
+      const entries = (last) => [
+        ...(last
+          ? []
+          : [
+              {
+                name: 'd',
+                isDirectory: () => {
+                  counts.isDirectory += 1;
+                  if (counts.isDirectory > limit) throw new Error('the same directories again');
+                  return true;
+                },
+                isSymbolicLink: () => false,
+              },
+            ]),
+        { name: 'TEST-a.xml', isDirectory: () => false, isSymbolicLink: () => false },
+      ];
+      const listDir = (dir) => {
+        counts.listDir += 1;
+        const level = dir === '.' ? 0 : dir.split('/').length;
+        return level > depth ? [] : entries(level === depth);
+      };
+      return { listDir, counts };
+    }
+    const DEPTH = 200;
+
+    test.each([
+      ['**/TEST-*.xml', 0],
+      ['**/*/**/TEST-*.xml', 1],
+      ['**/*/**/*/**/TEST-*.xml', 2],
+      ['**/d/**/d/**/d/**/TEST-*.xml', 3],
+      ['**/d/**/?/**/*/**/d/**/TEST-*.xml', 4],
+    ])('%s over a chain of 200 directories', (pattern, least) => {
+      // Each directory is read once and looked at once for each part of the
+      // pattern, instead of once for every way of dividing the path between
+      // the "**" (millions of times for the longer patterns).
+      const parts = pattern.split('/').length;
+      const { listDir, counts } = chain(DEPTH, (DEPTH + 1) * parts);
+      const found = expandGlob(pattern, { listDir, platform: 'linux' });
+
+      // One report in every directory that is at least `least` levels down.
+      expect(found).toHaveLength(DEPTH + 1 - least);
+      expect(found).toContain(`${'d/'.repeat(DEPTH)}TEST-a.xml`);
+      expect(found).toContain(`${'d/'.repeat(least)}TEST-a.xml`);
+      if (least > 0) expect(found).not.toContain(`${'d/'.repeat(least - 1)}TEST-a.xml`);
+
+      // (the plain segments also look for a "d" below the last directory).
+      expect(counts.listDir).toBeLessThanOrEqual(DEPTH + 1 + parts);
+    });
+  });
+
   test('a tree deeper than any real one is rejected instead of overflowing the stack', () => {
     const directory = (name) => ({ name, isDirectory: () => true, isSymbolicLink: () => false });
     const listDir = () => [directory('a')];

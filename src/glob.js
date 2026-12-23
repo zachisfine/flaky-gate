@@ -21,7 +21,12 @@
 
 const path = require('path');
 
-/** Directories listed for one pattern before it is rejected as too broad. */
+/**
+ * Directories searched for one pattern before it is rejected as too broad.
+ * Only directories that are there count: a path made by appending a plain
+ * segment of the pattern (`<dir>/target`) that turns out not to exist, or to
+ * be empty, is not a directory the pattern had to search.
+ */
 const MAX_DIRECTORIES = 20000;
 
 /** How many directory levels `**` goes down before the pattern is rejected. */
@@ -96,7 +101,9 @@ function splitPattern(pattern, platform) {
  * @param {object} options
  * @param {(dir: string) => Array<{name: string, isDirectory(): boolean, isSymbolicLink(): boolean}>} options.listDir
  *   entries of a directory, in the order wanted; an empty list for a directory
- *   that does not exist or cannot be read
+ *   that does not exist or cannot be read. It is called at most once for a
+ *   path, and also for paths that were not found in any listing (a plain
+ *   segment appended to a directory)
  * @param {string} [options.root]      directory the pattern is relative to; it
  *   is taken literally, wildcards in it mean nothing
  * @param {string} [options.platform]  defaults to process.platform
@@ -116,20 +123,37 @@ function expandGlob(pattern, { listDir, root = '', platform = process.platform }
   const matches = new Set();
   // Each directory is read once, however many parts of the pattern look at it.
   const listings = new Map();
-  const list = (dir) => {
-    if (!listings.has(dir)) {
-      if (listings.size >= MAX_DIRECTORIES) {
-        throw new GlobError(
-          `the pattern "${pattern}" is too broad: it searches more than ${MAX_DIRECTORIES} directories`
-        );
-      }
-      listings.set(dir, listDir(dir === '' ? '.' : dir));
+  // The directories that count towards MAX_DIRECTORIES.
+  const searched = new Set();
+  const tooMany = () =>
+    new GlobError(
+      `the pattern "${pattern}" is too broad: it searches more than ${MAX_DIRECTORIES} directories`
+    );
+  /**
+   * The entries of `dir`. `exists` says that the directory was found in the
+   * listing of its parent; otherwise the path was put together from the
+   * pattern, and it only counts as searched when there is something in it.
+   */
+  const list = (dir, exists) => {
+    const counts = exists && !searched.has(dir);
+    if (counts && searched.size >= MAX_DIRECTORIES) throw tooMany();
+    if (!listings.has(dir)) listings.set(dir, listDir(dir === '' ? '.' : dir));
+    const entries = listings.get(dir);
+    if (counts || (entries.length > 0 && !searched.has(dir))) {
+      if (searched.size >= MAX_DIRECTORIES) throw tooMany();
+      searched.add(dir);
     }
-    return listings.get(dir);
+    return entries;
   };
   const join = (dir, name) => (dir === '' ? name : pathApi.join(dir, name));
 
-  const walk = (dir, index, depth) => {
+  // A directory is expanded once for each position in the pattern, however
+  // many ways several "**" find to get there.
+  const visited = rest.map(() => new Set());
+
+  const walk = (dir, index, depth, exists) => {
+    if (visited[index].has(dir)) return;
+    visited[index].add(dir);
     const segment = rest[index];
     const last = index === rest.length - 1;
 
@@ -139,10 +163,10 @@ function expandGlob(pattern, { listDir, root = '', platform = process.platform }
           `the pattern "${pattern}" is too broad: it reaches directories nested more than ${MAX_DEPTH} levels deep`
         );
       }
-      walk(dir, index + 1, depth);
-      for (const entry of list(dir)) {
+      walk(dir, index + 1, depth, exists);
+      for (const entry of list(dir, exists)) {
         if (entry.isDirectory() && isSearchable(entry.name)) {
-          walk(join(dir, entry.name), index, depth + 1);
+          walk(join(dir, entry.name), index, depth + 1, true);
         }
       }
       return;
@@ -151,20 +175,21 @@ function expandGlob(pattern, { listDir, root = '', platform = process.platform }
     const matchesName = matchers[index];
     if (!matchesName) {
       if (last) matches.add(join(dir, segment));
-      else walk(join(dir, segment), index + 1, depth);
+      else walk(join(dir, segment), index + 1, depth, false);
       return;
     }
-    for (const entry of list(dir)) {
+    for (const entry of list(dir, exists)) {
       if (!matchesName(entry.name)) continue;
       if (last) {
         if (!entry.isDirectory()) matches.add(join(dir, entry.name));
       } else if (entry.isDirectory() || entry.isSymbolicLink()) {
-        walk(join(dir, entry.name), index + 1, depth);
+        walk(join(dir, entry.name), index + 1, depth, true);
       }
     }
   };
 
-  walk(start, 0, 0);
+  // The starting directory is searched whether or not anything is in it.
+  walk(start, 0, 0, true);
   return [...matches];
 }
 
