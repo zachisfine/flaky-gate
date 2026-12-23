@@ -32364,6 +32364,7 @@ async function run() {
   if (summaryPath) {
     fs.appendFileSync(summaryPath, report + '\n');
   }
+  core.saveState('report', report);
   console.log(report);
 
   // --- 8. Set outputs ---

@@ -10,6 +10,10 @@ inputs:
     description: 'Working directory for the test command'
     required: false
     default: '.'
+  result-file:
+    description: 'Path to JUnit XML result file (auto-detected if not set)'
+    required: false
+    default: ''
   history-file:
     description: 'Path to JSON file tracking test outcomes across commits'
     required: false

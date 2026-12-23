@@ -26,14 +26,9 @@ async function post() {
     return;
   }
 
-  // The report is already in GITHUB_STEP_SUMMARY; here we post a comment
-  // with the summary for users who don't have step-summary access.
-  const reportPath = process.env.FLAKY_GATE_REPORT || '';
-  let body = '## Flaky Gate\n\nSee the job summary for details.';
-
-  if (reportPath && fs.existsSync(reportPath)) {
-    body = fs.readFileSync(reportPath, 'utf8');
-  }
+  // Retrieve the report saved by the main step via action state.
+  const body =
+    core.getState('report') || '## Flaky Gate\n\nSee the job summary for details.';
 
   try {
     const { owner, repo } = context.repo;
