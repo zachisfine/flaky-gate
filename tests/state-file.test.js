@@ -4,7 +4,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { isPlainObject, temporaryPath, writeJsonFile } = require('../src/state-file');
+const {
+  MAX_NAMED_IDS,
+  isPlainObject,
+  nameIds,
+  temporaryPath,
+  writeJsonFile,
+} = require('../src/state-file');
 
 let dir;
 
@@ -31,6 +37,28 @@ describe('isPlainObject', () => {
     [undefined, false],
   ])('%p -> %p', (value, expected) => {
     expect(isPlainObject(value)).toBe(expected);
+  });
+});
+
+describe('nameIds', () => {
+  test('quotes each id as JSON, so that an id cannot pass for message text', () => {
+    expect(nameIds(['a::b', 'say "hi"\n'])).toBe('"a::b", "say \\"hi\\"\\n"');
+  });
+
+  test('names at most MAX_NAMED_IDS ids and says that there are more', () => {
+    const ids = Array.from({ length: MAX_NAMED_IDS + 1 }, (_, i) => `t${i}`);
+    expect(MAX_NAMED_IDS).toBe(5);
+    expect(nameIds(ids.slice(0, MAX_NAMED_IDS))).toBe('"t0", "t1", "t2", "t3", "t4"');
+    expect(nameIds(ids)).toBe('"t0", "t1", "t2", "t3", "t4", ...');
+  });
+
+  test('shows the first 80 characters of a long id', () => {
+    expect(nameIds(['x'.repeat(80)])).toBe(`"${'x'.repeat(80)}"`);
+    expect(nameIds(['x'.repeat(81) + 'tail'])).toBe(`"${'x'.repeat(80)}"`);
+  });
+
+  test('no ids give an empty text', () => {
+    expect(nameIds([])).toBe('');
   });
 });
 
@@ -152,6 +180,52 @@ describe('writeJsonFile', () => {
       expect(fs.readdirSync(persist)).toEqual(['history.json']);
     });
 
+    // work/state -> ../persist/state, and in it h.json -> ../data/h.json. The
+    // link text means persist/data/h.json: it is relative to the directory the
+    // link is really in, not to the path it was reached by (work/data/h.json).
+    describe('a relative link in a directory that is itself reached through a link', () => {
+      let reached;
+      let meant;
+      let lookalike;
+
+      beforeEach(() => {
+        fs.mkdirSync(path.join(persist, 'state'));
+        fs.mkdirSync(path.join(persist, 'data'));
+        fs.symlinkSync(path.join('..', 'persist', 'state'), path.join(dir, 'work', 'state'), 'dir');
+        fs.symlinkSync(
+          path.join('..', 'data', 'h.json'),
+          path.join(persist, 'state', 'h.json'),
+          'file'
+        );
+        reached = path.join(dir, 'work', 'state', 'h.json');
+        meant = path.join(persist, 'data', 'h.json');
+        lookalike = path.join(dir, 'work', 'data');
+      });
+
+      linkTest('creates the file where the link points, and it is read back', () => {
+        writeJsonFile(reached, { runs: 1 });
+
+        expect(JSON.parse(fs.readFileSync(meant, 'utf8'))).toEqual({ runs: 1 });
+        expect(fs.readdirSync(path.join(persist, 'data'))).toEqual(['h.json']);
+        expect(isLink(path.join(persist, 'state', 'h.json'))).toBe(true);
+        expect(fs.existsSync(lookalike)).toBe(false);
+        // The next run finds what this one wrote, and adds to it.
+        expect(JSON.parse(fs.readFileSync(reached, 'utf8'))).toEqual({ runs: 1 });
+        writeJsonFile(reached, { runs: 2 });
+        expect(JSON.parse(fs.readFileSync(meant, 'utf8'))).toEqual({ runs: 2 });
+        expect(JSON.parse(fs.readFileSync(reached, 'utf8'))).toEqual({ runs: 2 });
+      });
+
+      linkTest('a directory of the same name next to the path as written is left alone', () => {
+        fs.mkdirSync(lookalike);
+        writeJsonFile(reached, { runs: 1 });
+
+        expect(fs.readdirSync(lookalike)).toEqual([]);
+        expect(JSON.parse(fs.readFileSync(meant, 'utf8'))).toEqual({ runs: 1 });
+        expect(JSON.parse(fs.readFileSync(reached, 'utf8'))).toEqual({ runs: 1 });
+      });
+    });
+
     linkTest('a link to a link is followed to the file at the end', () => {
       fs.writeFileSync(real, '{"old":true}');
       const middle = path.join(dir, 'middle.json');
@@ -217,6 +291,30 @@ describe('writeJsonFile', () => {
       },
       readlinkSync: (p) => {
         if (p === file) return path.join('..', 'persist', 'state.json');
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      writeFileSync: () => {},
+      renameSync: (from, to) => renamed.push([from, to]),
+      rmSync: () => {},
+    };
+    writeJsonFile(file, {}, io);
+
+    expect(renamed).toEqual([[temporaryPath(target), target]]);
+  });
+
+  test('a relative link is resolved from the real directory of the link', () => {
+    const file = path.join(dir, 'work', 'state', 'h.json');
+    const realDir = path.join(dir, 'persist', 'state');
+    const target = path.join(dir, 'persist', 'data', 'h.json');
+    const renamed = [];
+    const io = {
+      mkdirSync: () => {},
+      realpathSync: (p) => {
+        if (p === path.dirname(file)) return realDir;
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      readlinkSync: (p) => {
+        if (p === file) return path.join('..', 'data', 'h.json');
         throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
       },
       writeFileSync: () => {},

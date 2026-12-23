@@ -3,7 +3,7 @@
 const fs = require('fs');
 
 const { isStable } = require('./history');
-const { isPlainObject, writeJsonFile } = require('./state-file');
+const { isPlainObject, nameIds, writeJsonFile } = require('./state-file');
 const { describeEvidence } = require('./detect');
 
 /**
@@ -23,11 +23,11 @@ const { describeEvidence } = require('./detect');
  *
  * Quarantined tests still run and are reported; a failure of one does not fail
  * the build unless fail-on-flaky is set. Entries can be added by hand: only the
- * test id key is required, and a file without "version" is read as the current
- * version. The value of an entry should be an object; one that is not still
- * quarantines its test, but is reported and not kept as written (see
- * loadQuarantine). Any other version is not read (see loadQuarantine). The version is
- * written on every save.
+ * test id key is required. The value of an entry should be an object; one that
+ * is not still quarantines its test, but is reported and not kept as written.
+ *
+ * A file without "version" is read as the current version. Any other version
+ * is not read (see loadQuarantine). The version is written on every save.
  *
  * Test ids are used as keys, so `quarantined` is an object without a
  * prototype: "__proto__" and "constructor" are ordinary ids.
@@ -46,15 +46,6 @@ const EXPIRE_AFTER_MISSED_RUNS = 50;
 
 function emptyQuarantine() {
   return { version: VERSION, quarantined: Object.create(null) };
-}
-
-/** Test ids named in a warning about entries that are not objects. */
-const MAX_NAMED_IDS = 5;
-
-/** Ids for a warning: JSON-quoted, cut short, and only the first few. */
-function nameIds(ids) {
-  const named = ids.slice(0, MAX_NAMED_IDS).map((id) => JSON.stringify(id.slice(0, 80)));
-  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
 }
 
 /**

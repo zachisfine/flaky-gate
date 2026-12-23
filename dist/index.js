@@ -29717,8 +29717,9 @@ function testedCommit(context) {
  * The inputs that cannot be invalid. Path inputs are made absolute here, by
  * the one rule in ./paths, so that nothing below depends on the directory the
  * process happens to be in. Messages show these resolved paths, not the values
- * as written: a message then says where a file was looked for or written. The inputs that are validated (counts, booleans)
- * are read by `gate` once the quarantine has been loaded.
+ * as written: a message then says where a file was looked for or written. The
+ * inputs that are validated (counts, booleans) are read by `gate` once the
+ * quarantine has been loaded.
  */
 function readInputs(core, workspace) {
   const pathInput = (name, fallback) =>
@@ -30018,7 +30019,7 @@ function workdirHint(pattern, { workspace, workdir }) {
  * written, with the directory a relative one was searched from.
  */
 function missingResultError({ pattern, isPattern, files }, exitCode, inputs) {
-  const searched = path.isAbsolute(pattern) ? '' : ` in "${inputs.workspace || process.cwd()}"`;
+  const searched = path.isAbsolute(pattern) ? '' : ` in "${inputs.workspace}"`;
   const exit = describeExit(exitCode);
   if (isPattern) {
     return new GateError(
@@ -30821,7 +30822,7 @@ module.exports = { expandGlob, hasMagic, GlobError, MAX_DIRECTORIES, MAX_DEPTH }
 
 const fs = __nccwpck_require__(9896);
 
-const { isPlainObject, writeJsonFile } = __nccwpck_require__(8607);
+const { isPlainObject, nameIds, writeJsonFile } = __nccwpck_require__(8607);
 
 /**
  * History store: a JSON file with a bounded window of recent outcomes per test.
@@ -30871,9 +30872,6 @@ const STALE_AFTER_RUNS = 50;
 /** Upper bound on tracked tests; the least recently run are dropped first. */
 const MAX_TESTS = 5000;
 
-/** Test ids named in a notice about entries that were dropped. */
-const MAX_NAMED_IDS = 5;
-
 const OUTCOMES = new Set(['pass', 'fail']);
 
 function emptyHistory() {
@@ -30886,8 +30884,10 @@ function isCount(value) {
 }
 
 /**
- * A stored commit id is shown in the report, so only plain identifiers are
- * accepted from the file; anything else is treated as "commit unknown".
+ * A stored commit id is shown in the report, so only plain identifiers of a
+ * bounded length are accepted, from the file and from the run being recorded
+ * alike; anything else is treated as "commit unknown". Applying the same rule
+ * when recording means a file this module wrote always loads without repair.
  */
 function isSha(value) {
   return typeof value === 'string' && /^[\w.-]{1,64}$/.test(value);
@@ -30918,12 +30918,6 @@ function sanitizeEntry(entry, runs) {
 
 function countEntries(count) {
   return `${count} test ${count === 1 ? 'entry' : 'entries'}`;
-}
-
-/** Ids for a notice: JSON-quoted, cut short, and only the first few. */
-function nameIds(ids) {
-  const named = ids.slice(0, MAX_NAMED_IDS).map((id) => JSON.stringify(id.slice(0, 80)));
-  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
 }
 
 /**
@@ -31036,7 +31030,8 @@ function loadHistory(historyPath) {
  * that the window shows the same code giving two answers (see ./detect).
  *
  * @param {object} history   as returned by loadHistory
- * @param {string|null} sha  commit the run tested; null when unknown
+ * @param {string|null} sha  commit the run tested; null when unknown, and
+ *   stored as null when it is not a commit id this module accepts (see isSha)
  * @param {Map<string, {outcome: string, flaky?: boolean}>} outcomes  merged outcomes (./results)
  */
 function recordRun(history, sha, outcomes) {
@@ -31045,13 +31040,14 @@ function recordRun(history, sha, outcomes) {
   if (outcomes.size === 0) return history;
 
   history.runs += 1;
+  const commit = isSha(sha) ? sha : null;
   for (const [id, { outcome, flaky }] of outcomes) {
     if (!OUTCOMES.has(outcome)) continue;
     const entry = Object.hasOwn(history.tests, id)
       ? history.tests[id]
       : { lastRun: history.runs, outcomes: [] };
-    if (flaky && outcome === 'pass') entry.outcomes.push({ sha: sha || null, outcome: 'fail' });
-    entry.outcomes.push({ sha: sha || null, outcome });
+    if (flaky && outcome === 'pass') entry.outcomes.push({ sha: commit, outcome: 'fail' });
+    entry.outcomes.push({ sha: commit, outcome });
     if (entry.outcomes.length > WINDOW_SIZE) {
       entry.outcomes.splice(0, entry.outcomes.length - WINDOW_SIZE);
     }
@@ -31641,7 +31637,7 @@ module.exports = { resolveInputPath };
 const fs = __nccwpck_require__(9896);
 
 const { isStable } = __nccwpck_require__(5053);
-const { isPlainObject, writeJsonFile } = __nccwpck_require__(8607);
+const { isPlainObject, nameIds, writeJsonFile } = __nccwpck_require__(8607);
 const { describeEvidence } = __nccwpck_require__(6974);
 
 /**
@@ -31661,11 +31657,11 @@ const { describeEvidence } = __nccwpck_require__(6974);
  *
  * Quarantined tests still run and are reported; a failure of one does not fail
  * the build unless fail-on-flaky is set. Entries can be added by hand: only the
- * test id key is required, and a file without "version" is read as the current
- * version. The value of an entry should be an object; one that is not still
- * quarantines its test, but is reported and not kept as written (see
- * loadQuarantine). Any other version is not read (see loadQuarantine). The version is
- * written on every save.
+ * test id key is required. The value of an entry should be an object; one that
+ * is not still quarantines its test, but is reported and not kept as written.
+ *
+ * A file without "version" is read as the current version. Any other version
+ * is not read (see loadQuarantine). The version is written on every save.
  *
  * Test ids are used as keys, so `quarantined` is an object without a
  * prototype: "__proto__" and "constructor" are ordinary ids.
@@ -31684,15 +31680,6 @@ const EXPIRE_AFTER_MISSED_RUNS = 50;
 
 function emptyQuarantine() {
   return { version: VERSION, quarantined: Object.create(null) };
-}
-
-/** Test ids named in a warning about entries that are not objects. */
-const MAX_NAMED_IDS = 5;
-
-/** Ids for a warning: JSON-quoted, cut short, and only the first few. */
-function nameIds(ids) {
-  const named = ids.slice(0, MAX_NAMED_IDS).map((id) => JSON.stringify(id.slice(0, 80)));
-  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
 }
 
 /**
@@ -32132,7 +32119,8 @@ module.exports = { mergeOutcomes, countOutcomes };
 
 /**
  * What the history and quarantine stores share: writing a JSON state file so
- * that it is either the old contents or the new ones, never a part of either.
+ * that it is either the old contents or the new ones, never a part of either,
+ * and naming test ids in a message about a file that was not as expected.
  */
 
 const fs = __nccwpck_require__(9896);
@@ -32142,6 +32130,20 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** Test ids named in a message about entries of a state file. */
+const MAX_NAMED_IDS = 5;
+
+/** Characters of one test id shown in such a message. */
+const MAX_NAMED_ID_LENGTH = 80;
+
+/** Ids for a message: JSON-quoted, cut short, and only the first few. */
+function nameIds(ids) {
+  const named = ids
+    .slice(0, MAX_NAMED_IDS)
+    .map((id) => JSON.stringify(id.slice(0, MAX_NAMED_ID_LENGTH)));
+  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
+}
+
 /** Name of the temporary file a state file is written to before it is renamed. */
 function temporaryPath(file) {
   return `${file}.tmp`;
@@ -32149,6 +32151,20 @@ function temporaryPath(file) {
 
 /** Symbolic links followed from one state file path before giving up. */
 const MAX_LINKS = 40;
+
+/**
+ * The directory a link is in, as the file system sees it: a relative link is
+ * resolved from there, which is not the directory in the path as written when
+ * that one is itself reached through a link. A directory that cannot be
+ * resolved is used as written.
+ */
+function realDirectory(dir, io) {
+  try {
+    return io.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
 
 /**
  * The file that writing to `file` changes: `file` itself, or what it leads to
@@ -32171,7 +32187,7 @@ function writeTarget(file, io) {
     } catch {
       return target;
     }
-    target = path.resolve(path.dirname(target), link);
+    target = path.resolve(realDirectory(path.dirname(target), io), link);
   }
   return file;
 }
@@ -32214,7 +32230,7 @@ function writeJsonFile(file, data, io = fs) {
   }
 }
 
-module.exports = { isPlainObject, temporaryPath, writeJsonFile };
+module.exports = { MAX_NAMED_IDS, isPlainObject, nameIds, temporaryPath, writeJsonFile };
 
 
 /***/ },

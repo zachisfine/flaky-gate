@@ -172,8 +172,9 @@ function testedCommit(context) {
  * The inputs that cannot be invalid. Path inputs are made absolute here, by
  * the one rule in ./paths, so that nothing below depends on the directory the
  * process happens to be in. Messages show these resolved paths, not the values
- * as written: a message then says where a file was looked for or written. The inputs that are validated (counts, booleans)
- * are read by `gate` once the quarantine has been loaded.
+ * as written: a message then says where a file was looked for or written. The
+ * inputs that are validated (counts, booleans) are read by `gate` once the
+ * quarantine has been loaded.
  */
 function readInputs(core, workspace) {
   const pathInput = (name, fallback) =>
@@ -473,7 +474,7 @@ function workdirHint(pattern, { workspace, workdir }) {
  * written, with the directory a relative one was searched from.
  */
 function missingResultError({ pattern, isPattern, files }, exitCode, inputs) {
-  const searched = path.isAbsolute(pattern) ? '' : ` in "${inputs.workspace || process.cwd()}"`;
+  const searched = path.isAbsolute(pattern) ? '' : ` in "${inputs.workspace}"`;
   const exit = describeExit(exitCode);
   if (isPattern) {
     return new GateError(

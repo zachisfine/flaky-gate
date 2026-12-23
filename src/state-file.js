@@ -2,7 +2,8 @@
 
 /**
  * What the history and quarantine stores share: writing a JSON state file so
- * that it is either the old contents or the new ones, never a part of either.
+ * that it is either the old contents or the new ones, never a part of either,
+ * and naming test ids in a message about a file that was not as expected.
  */
 
 const fs = require('fs');
@@ -12,6 +13,20 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** Test ids named in a message about entries of a state file. */
+const MAX_NAMED_IDS = 5;
+
+/** Characters of one test id shown in such a message. */
+const MAX_NAMED_ID_LENGTH = 80;
+
+/** Ids for a message: JSON-quoted, cut short, and only the first few. */
+function nameIds(ids) {
+  const named = ids
+    .slice(0, MAX_NAMED_IDS)
+    .map((id) => JSON.stringify(id.slice(0, MAX_NAMED_ID_LENGTH)));
+  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
+}
+
 /** Name of the temporary file a state file is written to before it is renamed. */
 function temporaryPath(file) {
   return `${file}.tmp`;
@@ -19,6 +34,20 @@ function temporaryPath(file) {
 
 /** Symbolic links followed from one state file path before giving up. */
 const MAX_LINKS = 40;
+
+/**
+ * The directory a link is in, as the file system sees it: a relative link is
+ * resolved from there, which is not the directory in the path as written when
+ * that one is itself reached through a link. A directory that cannot be
+ * resolved is used as written.
+ */
+function realDirectory(dir, io) {
+  try {
+    return io.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
 
 /**
  * The file that writing to `file` changes: `file` itself, or what it leads to
@@ -41,7 +70,7 @@ function writeTarget(file, io) {
     } catch {
       return target;
     }
-    target = path.resolve(path.dirname(target), link);
+    target = path.resolve(realDirectory(path.dirname(target), io), link);
   }
   return file;
 }
@@ -84,4 +113,4 @@ function writeJsonFile(file, data, io = fs) {
   }
 }
 
-module.exports = { isPlainObject, temporaryPath, writeJsonFile };
+module.exports = { MAX_NAMED_IDS, isPlainObject, nameIds, temporaryPath, writeJsonFile };

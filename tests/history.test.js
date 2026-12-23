@@ -187,6 +187,26 @@ describe('loadHistory', () => {
     });
   });
 
+  test('a commit id of 64 characters is kept on load, one of 65 is not', () => {
+    const longest = 'a'.repeat(64);
+    const kept = write({
+      version: 2,
+      runs: 3,
+      tests: { 'a::b': { lastRun: 2, outcomes: passes(longest) } },
+    });
+    expect(loadHistory(kept).notice).toBeNull();
+    expect(loadHistory(kept).history.tests['a::b'].outcomes[0].sha).toBe(longest);
+
+    const tooLong = write({
+      version: 2,
+      runs: 3,
+      tests: { 'a::b': { lastRun: 2, outcomes: passes(`${longest}a`) } },
+    });
+    const { history, notice } = loadHistory(tooLong);
+    expect(notice).toContain(REPAIRED);
+    expect(history.tests['a::b'].outcomes.map((o) => o.sha)).toEqual([null, 'ok']);
+  });
+
   test.each([
     ['greater than "runs"', 4],
     ['a string', '2'],
@@ -442,6 +462,47 @@ describe('recordRun', () => {
     recordRun(history, undefined, run({ 'a::t': 'pass' }));
     recordRun(history, '', run({ 'a::t': 'fail' }));
     expect(history.tests['a::t'].outcomes.map((o) => o.sha)).toEqual([null, null]);
+  });
+
+  test('a commit id of 64 characters is recorded, one of 65 is recorded as null', () => {
+    const longest = 'a'.repeat(64);
+    const history = emptyHistory();
+    recordRun(history, longest, run({ 'a::t': 'pass' }));
+    recordRun(history, `${longest}a`, run({ 'a::t': 'fail' }));
+    expect(history.tests['a::t'].outcomes).toEqual([
+      { sha: longest, outcome: 'pass' },
+      { sha: null, outcome: 'fail' },
+    ]);
+  });
+
+  test.each([
+    ['too long', 'a'.repeat(80)],
+    ['not a plain identifier', 'x) | <b>injected</b>'],
+    ['not a text', 42],
+  ])('a commit id that is %s is recorded as null, for a re-run test too', (_, sha) => {
+    const history = emptyHistory();
+    recordRun(history, sha, new Map([['a::t', { outcome: 'pass', flaky: true }]]));
+    expect(history.tests['a::t'].outcomes).toEqual([
+      { sha: null, outcome: 'fail' },
+      { sha: null, outcome: 'pass' },
+    ]);
+  });
+
+  test('what is recorded and saved loads without a notice, whatever the commit id', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-history-'));
+    try {
+      const file = path.join(dir, 'history.json');
+      for (let i = 0; i < 3; i += 1) {
+        const { history, notice } = loadHistory(file);
+        expect(notice).toBeNull();
+        expect(history.runs).toBe(i);
+        recordRun(history, 'a'.repeat(80), run({ 'a::t': 'pass' }));
+        saveHistory(file, history);
+        expect(fs.readFileSync(file, 'utf8')).not.toContain('a'.repeat(65));
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('a skipped test that never ran gets no entry', () => {

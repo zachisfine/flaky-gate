@@ -21,7 +21,9 @@ const PROTOTYPE_IDS = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOw
 let tmp;
 
 beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-stores-'));
+  // Resolved, so that a path built from it is the one a state file is written
+  // to even when the temporary directory is reached through a link.
+  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-stores-')));
 });
 
 afterEach(() => {

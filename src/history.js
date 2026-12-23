@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 
-const { isPlainObject, writeJsonFile } = require('./state-file');
+const { isPlainObject, nameIds, writeJsonFile } = require('./state-file');
 
 /**
  * History store: a JSON file with a bounded window of recent outcomes per test.
@@ -52,9 +52,6 @@ const STALE_AFTER_RUNS = 50;
 /** Upper bound on tracked tests; the least recently run are dropped first. */
 const MAX_TESTS = 5000;
 
-/** Test ids named in a notice about entries that were dropped. */
-const MAX_NAMED_IDS = 5;
-
 const OUTCOMES = new Set(['pass', 'fail']);
 
 function emptyHistory() {
@@ -67,8 +64,10 @@ function isCount(value) {
 }
 
 /**
- * A stored commit id is shown in the report, so only plain identifiers are
- * accepted from the file; anything else is treated as "commit unknown".
+ * A stored commit id is shown in the report, so only plain identifiers of a
+ * bounded length are accepted, from the file and from the run being recorded
+ * alike; anything else is treated as "commit unknown". Applying the same rule
+ * when recording means a file this module wrote always loads without repair.
  */
 function isSha(value) {
   return typeof value === 'string' && /^[\w.-]{1,64}$/.test(value);
@@ -99,12 +98,6 @@ function sanitizeEntry(entry, runs) {
 
 function countEntries(count) {
   return `${count} test ${count === 1 ? 'entry' : 'entries'}`;
-}
-
-/** Ids for a notice: JSON-quoted, cut short, and only the first few. */
-function nameIds(ids) {
-  const named = ids.slice(0, MAX_NAMED_IDS).map((id) => JSON.stringify(id.slice(0, 80)));
-  return named.join(', ') + (ids.length > MAX_NAMED_IDS ? ', ...' : '');
 }
 
 /**
@@ -217,7 +210,8 @@ function loadHistory(historyPath) {
  * that the window shows the same code giving two answers (see ./detect).
  *
  * @param {object} history   as returned by loadHistory
- * @param {string|null} sha  commit the run tested; null when unknown
+ * @param {string|null} sha  commit the run tested; null when unknown, and
+ *   stored as null when it is not a commit id this module accepts (see isSha)
  * @param {Map<string, {outcome: string, flaky?: boolean}>} outcomes  merged outcomes (./results)
  */
 function recordRun(history, sha, outcomes) {
@@ -226,13 +220,14 @@ function recordRun(history, sha, outcomes) {
   if (outcomes.size === 0) return history;
 
   history.runs += 1;
+  const commit = isSha(sha) ? sha : null;
   for (const [id, { outcome, flaky }] of outcomes) {
     if (!OUTCOMES.has(outcome)) continue;
     const entry = Object.hasOwn(history.tests, id)
       ? history.tests[id]
       : { lastRun: history.runs, outcomes: [] };
-    if (flaky && outcome === 'pass') entry.outcomes.push({ sha: sha || null, outcome: 'fail' });
-    entry.outcomes.push({ sha: sha || null, outcome });
+    if (flaky && outcome === 'pass') entry.outcomes.push({ sha: commit, outcome: 'fail' });
+    entry.outcomes.push({ sha: commit, outcome });
     if (entry.outcomes.length > WINDOW_SIZE) {
       entry.outcomes.splice(0, entry.outcomes.length - WINDOW_SIZE);
     }

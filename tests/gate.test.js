@@ -30,7 +30,9 @@ const OUTPUT_NAMES = ['deterministic-failures', 'exit-code', 'flaky-count', 'qua
 let tmp;
 
 beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-unit-'));
+  // Resolved, so that a path built from it is the one a state file is written
+  // to even when the temporary directory is reached through a link.
+  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'flaky-gate-unit-')));
 });
 
 afterEach(() => {
