@@ -29942,7 +29942,8 @@ async function gate(deps, outputs) {
   // Loaded before anything can fail below, so that quarantined-count reports
   // the existing quarantine on every early failure.
   const quarantine = loadQuarantine(inputs.quarantinePath);
-  outputs.quarantinedCount = Object.keys(quarantine.quarantined).length;
+  const quarantinedOnDisk = Object.keys(quarantine.quarantined).length;
+  outputs.quarantinedCount = quarantinedOnDisk;
 
   const parse = Object.prototype.hasOwnProperty.call(RESULT_PARSERS, inputs.resultFormat)
     ? RESULT_PARSERS[inputs.resultFormat]
@@ -30014,6 +30015,8 @@ async function gate(deps, outputs) {
       saveQuarantine(inputs.quarantinePath, quarantine);
       core.info(`Quarantined ${detection.newCandidates.length} flaky test(s).`);
     } catch (e) {
+      // Nothing new was quarantined: report what the quarantine file still holds.
+      outputs.quarantinedCount = quarantinedOnDisk;
       reasons.push(
         `Could not write quarantine file "${inputs.quarantinePath}": ${errorMessage(e)}`
       );

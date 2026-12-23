@@ -1526,7 +1526,12 @@ describe('errors after the results are parsed', () => {
 
     expect(t.core.calls.failed).toHaveLength(1);
     expect(t.core.calls.failed[0]).toMatch(/^Could not write quarantine file /);
-    expect(t.core.calls.outputs).toMatchObject({ 'exit-code': 1, 'flaky-count': 1 });
+    // The new candidate never reached the quarantine file, so it is not counted.
+    expect(t.core.calls.outputs).toMatchObject({
+      'exit-code': 1,
+      'flaky-count': 1,
+      'quarantined-count': 0,
+    });
     expectAllOutputsSet(t.core);
     expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
   });

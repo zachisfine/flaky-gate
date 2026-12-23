@@ -283,18 +283,6 @@ describe('output of the command', () => {
   });
 
   test('a large output with bare \\n line endings is not held in memory by the action', () => {
-    // ${MEGABYTES} MB of 100-byte lines. Collected in one string by the action, that
-    // output would add several times its size to the peak memory.
-    const MEGABYTES = 48;
-    const verbose = script(
-      'verbose.js',
-      `const chunk = ('x'.repeat(99) + '\\n').repeat(10486);` +
-        `let left = ${MEGABYTES};` +
-        `(function write() {` +
-        `  while (left-- > 0) { if (!process.stdout.write(chunk)) return process.stdout.once('drain', write); }` +
-        `  require('fs').writeFileSync('junit.xml', ${JSON.stringify(PASSING)});` +
-        `})();`
-    );
     // Loaded into the action's process only: records its peak memory on exit.
     const probe = path.join(tmp, 'probe.js');
     const peakFile = path.join(tmp, 'peak-rss');
@@ -304,24 +292,49 @@ describe('output of the command', () => {
         `String(process.resourceUsage().maxRSS)));`
     );
     const logFile = path.join(tmp, 'action.log');
-    const log = fs.openSync(logFile, 'w');
-    let r;
-    try {
-      r = runAction(
-        { command: verbose },
-        {},
-        { nodeArgs: ['--require', probe], spawnOptions: { stdio: ['ignore', log, log] } }
+
+    /** Run the action on `megabytes` MB of 100-byte lines; returns its peak memory in MB. */
+    function peakMegabytes(megabytes) {
+      const command = script(
+        `print-${megabytes}.js`,
+        `const chunk = ('x'.repeat(99) + '\\n').repeat(10486);` +
+          `let left = ${megabytes};` +
+          `(function write() {` +
+          `  while (left-- > 0) { if (!process.stdout.write(chunk)) return process.stdout.once('drain', write); }` +
+          `  require('fs').writeFileSync('junit.xml', ${JSON.stringify(PASSING)});` +
+          `})();`
       );
-    } finally {
-      fs.closeSync(log);
+      fs.rmSync(peakFile, { force: true });
+      const log = fs.openSync(logFile, 'w');
+      let r;
+      try {
+        r = runAction(
+          { command },
+          {},
+          { nodeArgs: ['--require', probe], spawnOptions: { stdio: ['ignore', log, log] } }
+        );
+      } finally {
+        fs.closeSync(log);
+      }
+
+      expect(r.status).toBe(0);
+      expect(r.outputs['exit-code']).toBe('0');
+      expect(fs.statSync(logFile).size).toBeGreaterThanOrEqual(megabytes * 1024 * 1024);
+      const peak = Number(fs.readFileSync(peakFile, 'utf8')) / 1024;
+      expect(peak).toBeGreaterThan(0);
+      return peak;
     }
 
-    expect(r.status).toBe(0);
-    expect(r.outputs['exit-code']).toBe('0');
-    expect(fs.statSync(logFile).size).toBeGreaterThan(MEGABYTES * 1024 * 1024);
-    const peakMegabytes = Number(fs.readFileSync(peakFile, 'utf8')) / 1024;
-    expect(peakMegabytes).toBeGreaterThan(0);
-    expect(peakMegabytes).toBeLessThan(256);
+    // The same action, probe and command, once printing nothing and once
+    // printing MEGABYTES MB: an action that kept the output would peak higher
+    // by more than the size of the output; one that lets the command write
+    // straight to the log peaks the same either way. Comparing the two runs
+    // keeps the check independent of how much memory Node itself needs.
+    const MEGABYTES = 48;
+    const quiet = peakMegabytes(0);
+    const verbose = peakMegabytes(MEGABYTES);
+
+    expect(verbose - quiet).toBeLessThan(MEGABYTES / 2);
   });
 });
 
