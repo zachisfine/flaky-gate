@@ -1,11 +1,10 @@
-
 'use strict';
 
 /**
  * PR report generation — markdown for GitHub step summary and comments.
  */
 
-function buildReport({ run, history, detection, quarantine }) {
+function buildReport({ run, detection }) {
   const lines = [];
   const { flaky, deterministicFailures, newCandidates, quarantined } = detection;
 
@@ -62,4 +61,3 @@ function buildReport({ run, history, detection, quarantine }) {
 }
 
 module.exports = { buildReport };
-

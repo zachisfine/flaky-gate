@@ -1,4 +1,3 @@
-
 'use strict';
 
 const fs = require('fs');
@@ -72,8 +71,8 @@ function recordRun(history, commitSha, tests) {
 
 function pruneHistory(history) {
   // Keep at most 100 commits and 5000 tests to bound file size.
-  const commitKeys = Object.keys(history.commits).sort(
-    (a, b) => (history.commits[b] || '').localeCompare(history.commits[a] || '')
+  const commitKeys = Object.keys(history.commits).sort((a, b) =>
+    (history.commits[b] || '').localeCompare(history.commits[a] || '')
   );
   for (const sha of commitKeys.slice(100)) {
     delete history.commits[sha];

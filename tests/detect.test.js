@@ -1,10 +1,8 @@
-
-
 'use strict';
 
 const { detectFlaky } = require('../src/detect');
 const { parseJunit, normalizeMessage } = require('../src/junit');
-const { loadHistory, recordRun } = require('../src/history');
+const { recordRun } = require('../src/history');
 
 describe('normalizeMessage', () => {
   test('strips durations and addresses', () => {
@@ -14,9 +12,7 @@ describe('normalizeMessage', () => {
   });
 
   test('normalizes timestamps', () => {
-    expect(normalizeMessage('failed at 2026-12-22T10:30:00Z')).toBe(
-      'failed at <TS>'
-    );
+    expect(normalizeMessage('failed at 2026-12-22T10:30:00Z')).toBe('failed at <TS>');
   });
 });
 
@@ -51,8 +47,11 @@ describe('detectFlaky', () => {
   test('detects flaky test (mixed pass/fail)', () => {
     const history = mkHistory({
       'mod::flaky': {
-        runs: 5, passes: 2, failures: 3,
-        lastOutcome: 'fail', failureMessages: { '<N>ms': 3 },
+        runs: 5,
+        passes: 2,
+        failures: 3,
+        lastOutcome: 'fail',
+        failureMessages: { '<N>ms': 3 },
       },
     });
     const { flaky } = detectFlaky(history, { minRuns: 1 });
@@ -63,8 +62,11 @@ describe('detectFlaky', () => {
   test('detects deterministic failure (always fails, same message)', () => {
     const history = mkHistory({
       'mod::broken': {
-        runs: 3, passes: 0, failures: 3,
-        lastOutcome: 'fail', failureMessages: { 'assert failed': 3 },
+        runs: 3,
+        passes: 0,
+        failures: 3,
+        lastOutcome: 'fail',
+        failureMessages: { 'assert failed': 3 },
       },
     });
     const { deterministicFailures, flaky } = detectFlaky(history, { minRuns: 1 });
@@ -75,8 +77,11 @@ describe('detectFlaky', () => {
   test('skips tests below minRuns', () => {
     const history = mkHistory({
       'mod::new': {
-        runs: 1, passes: 0, failures: 1,
-        lastOutcome: 'fail', failureMessages: { 'x': 1 },
+        runs: 1,
+        passes: 0,
+        failures: 1,
+        lastOutcome: 'fail',
+        failureMessages: { x: 1 },
       },
     });
     const { deterministicFailures } = detectFlaky(history, { minRuns: 5 });
@@ -86,8 +91,11 @@ describe('detectFlaky', () => {
   test('first-run failure counts as deterministic', () => {
     const history = mkHistory({
       'mod::brandnew': {
-        runs: 1, passes: 0, failures: 1,
-        lastOutcome: 'fail', failureMessages: { 'segfault': 1 },
+        runs: 1,
+        passes: 0,
+        failures: 1,
+        lastOutcome: 'fail',
+        failureMessages: { segfault: 1 },
       },
     });
     const { deterministicFailures } = detectFlaky(history, { minRuns: 1 });
@@ -97,8 +105,11 @@ describe('detectFlaky', () => {
   test('respects quarantine membership', () => {
     const history = mkHistory({
       'mod::flaky': {
-        runs: 5, passes: 2, failures: 3,
-        lastOutcome: 'fail', failureMessages: { 'flaky msg': 3 },
+        runs: 5,
+        passes: 2,
+        failures: 3,
+        lastOutcome: 'fail',
+        failureMessages: { 'flaky msg': 3 },
       },
     });
     const quarantine = { version: 1, quarantined: { 'mod::flaky': {} }, detected: {} };
@@ -123,4 +134,3 @@ describe('history recordRun', () => {
     expect(history.commits['sha2']).toBeDefined();
   });
 });
-

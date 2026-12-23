@@ -1,11 +1,16 @@
 {
   "name": "flaky-gate",
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "private": true,
   "description": "GitHub Action that detects flaky tests and gates CI on deterministic failures only",
-  "main": "src/index.js",
+  "main": "dist/index.js",
   "scripts": {
     "test": "jest",
-    "build": "ncc build src/index.js -o dist --source-map --license licenses.txt && ncc build src/post.js -o dist/post --source-map"
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "build": "ncc build src/index.js -o dist --source-map --license licenses.txt && ncc build src/post.js -o dist/post --source-map",
+    "check-dist": "npm run build && node scripts/check-dist.js"
   },
   "keywords": [
     "github-actions",
@@ -14,15 +19,30 @@
     "testing",
     "junit"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zachisfine/flaky-gate.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zachisfine/flaky-gate/issues"
+  },
+  "homepage": "https://github.com/zachisfine/flaky-gate#readme",
   "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
   "dependencies": {
     "@actions/core": "^3.0.1",
     "@actions/exec": "^3.0.0",
     "@actions/github": "^9.1.1"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@vercel/ncc": "^0.38.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
     "jest": "^29.7.0",
-    "jest-junit": "^17.0.0"
+    "jest-junit": "^17.0.0",
+    "prettier": "^3.10.3"
   }
 }

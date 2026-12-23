@@ -1,4 +1,3 @@
-
 name: Flaky Gate
 description: Run a test suite, detect flaky tests, and fail only on deterministic failures.
 
@@ -46,6 +45,16 @@ inputs:
     description: 'Token for posting the PR report comment'
     required: false
     default: ''
+
+outputs:
+  exit-code:
+    description: 'Exit code of the test command'
+  flaky-count:
+    description: 'Number of tests detected as flaky in this run'
+  deterministic-failures:
+    description: 'Number of non-flaky (gate-blocking) failures'
+  quarantined-count:
+    description: 'Total number of quarantined tests after this run'
 
 runs:
   using: 'node24'

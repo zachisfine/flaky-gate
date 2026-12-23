@@ -1,5 +1,3 @@
-
-
 name: Self-test
 
 on:
@@ -7,19 +5,35 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '24'
+          persist-credentials: false
+
+      # .node-version tracks the runtime declared in action.yml (runs.using).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.node-version'
           cache: 'npm'
 
       - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
       - run: npm test
+
+      - name: Verify dist/ matches a fresh build
+        run: npm run check-dist
 
       - name: Dogfood — run flaky-gate against its own tests
         uses: ./
@@ -31,4 +45,3 @@ jobs:
           update-quarantine: 'false'
         env:
           JEST_JUNIT_OUTPUT_FILE: junit.xml
-

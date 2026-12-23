@@ -37842,10 +37842,6 @@ var __webpack_exports__ = {};
 "use strict";
 
 
-
-
-const post_fs = __nccwpck_require__(9896);
-
 // The @actions/* toolkit packages are ESM-only, so they cannot be require()d
 // from this CommonJS module. They are loaded with import() instead; the
 // webpackMode hint makes ncc inline them so dist stays a single file.
@@ -37863,8 +37859,7 @@ async function loadToolkit() {
  */
 
 async function post() {
-  const token =
-    core.getInput('github-token') || process.env.GITHUB_TOKEN || '';
+  const token = core.getInput('github-token') || process.env.GITHUB_TOKEN || '';
 
   if (!token) {
     core.info('No github-token provided; skipping PR comment.');
@@ -37878,8 +37873,7 @@ async function post() {
   }
 
   // Retrieve the report saved by the main step via action state.
-  const body =
-    core.getState('report') || '## Flaky Gate\n\nSee the job summary for details.';
+  const body = core.getState('report') || '## Flaky Gate\n\nSee the job summary for details.';
 
   try {
     const { owner, repo } = context.repo;
@@ -37918,7 +37912,6 @@ loadToolkit()
       console.warn(message);
     }
   });
-
 
 })();
 

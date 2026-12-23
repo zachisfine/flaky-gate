@@ -1,10 +1,9 @@
-
 'use strict';
 
 /**
- * JUnit XML report parser — dependency-free, works in Node 20+ (which has
- * a built-in DOM implementation via @xmldom's DOMParser is NOT built in, so
- * we use a small regex-based parser for the xunit schema we care about).
+ * JUnit XML report parser — dependency-free. Node (the action runs on
+ * Node 24) has no built-in DOMParser, so we use a small regex-based parser
+ * for the xunit schema we care about.
  *
  * Handles the standard <testsuite>/<testsuites> with <testcase> children
  * including <failure>, <error>, and <skipped> elements.
@@ -64,14 +63,18 @@ function parseJunit(xmlText) {
       outcome = 'fail';
       const m = body.match(/<failure\b([^>]*)>([\s\S]*?)(?:<\/failure>|\/>)/);
       if (m) {
-        message = normalizeMessage(decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || ''));
+        message = normalizeMessage(
+          decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || '')
+        );
         failureType = parseAttributes(m[1]).type || 'failure';
       }
     } else if (/<error\b/.test(body)) {
       outcome = 'error';
       const m = body.match(/<error\b([^>]*)>([\s\S]*?)(?:<\/error>|\/>)/);
       if (m) {
-        message = normalizeMessage(decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || ''));
+        message = normalizeMessage(
+          decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || '')
+        );
         failureType = parseAttributes(m[1]).type || 'error';
       }
     }
@@ -93,4 +96,3 @@ function parseAttributes(str) {
 }
 
 module.exports = { parseJunit, normalizeMessage };
-

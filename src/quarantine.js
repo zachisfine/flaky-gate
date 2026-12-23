@@ -1,4 +1,3 @@
-
 'use strict';
 
 const fs = require('fs');
@@ -45,4 +44,10 @@ function saveQuarantine(quarantinePath, quarantine) {
   fs.writeFileSync(quarantinePath, JSON.stringify(quarantine, null, 2));
 }
 
-module.exports = { loadQuarantine, isQuarantined, addToQuarantine, recordDetection, saveQuarantine };
+module.exports = {
+  loadQuarantine,
+  isQuarantined,
+  addToQuarantine,
+  recordDetection,
+  saveQuarantine,
+};

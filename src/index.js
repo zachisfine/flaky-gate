@@ -1,4 +1,3 @@
-
 'use strict';
 
 const fs = require('fs');
@@ -6,7 +5,12 @@ const path = require('path');
 
 const { parseJunit } = require('./junit');
 const { loadHistory, recordRun, saveHistory } = require('./history');
-const { loadQuarantine, isQuarantined, addToQuarantine, recordDetection, saveQuarantine } = require('./quarantine');
+const {
+  loadQuarantine,
+  addToQuarantine,
+  recordDetection,
+  saveQuarantine,
+} = require('./quarantine');
 const { detectFlaky } = require('./detect');
 const { buildReport } = require('./report');
 
@@ -42,19 +46,21 @@ async function run() {
   // --- 1. Run the test command ---
   core.info(`Running: ${command} (workdir: ${workdir})`);
 
-  let exitCode = 0;
+  let exitCode;
   const outputLines = [];
   try {
-    exitCode = await exec.getExecOutput(command, [], {
-      cwd: workdir,
-      ignoreLineBreaks: false,
-      listeners: {
-        stdout: (line) => outputLines.push(line.toString()),
-        stderr: (line) => outputLines.push(line.toString()),
-      },
-      // Don't fail the action on test failure — we handle gating ourselves
-      silent: false,
-    }).then((r) => r.exitCode);
+    exitCode = await exec
+      .getExecOutput(command, [], {
+        cwd: workdir,
+        ignoreLineBreaks: false,
+        listeners: {
+          stdout: (line) => outputLines.push(line.toString()),
+          stderr: (line) => outputLines.push(line.toString()),
+        },
+        // Don't fail the action on test failure — we handle gating ourselves
+        silent: false,
+      })
+      .then((r) => r.exitCode);
   } catch (e) {
     exitCode = e.status || 1;
   }
@@ -104,7 +110,7 @@ async function run() {
   const passed = tests.filter((t) => t.outcome === 'pass').length;
   const runStats = { total: tests.length, passed };
 
-  const report = buildReport({ run: runStats, history, detection, quarantine });
+  const report = buildReport({ run: runStats, detection });
 
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (summaryPath) {
@@ -126,13 +132,12 @@ async function run() {
   // Fail if: the test command failed AND there are deterministic (non-flaky) failures,
   // or if fail-on-flaky is set and flaky tests exist.
   const gateFails =
-    detection.deterministicFailures.length > 0 ||
-    (failOnFlaky && detection.flaky.length > 0);
+    detection.deterministicFailures.length > 0 || (failOnFlaky && detection.flaky.length > 0);
 
   if (gateFails) {
     core.setFailed(
       `Gate failed: ${detection.deterministicFailures.length} deterministic failure(s), ` +
-      `${detection.flaky.length} flaky test(s).`
+        `${detection.flaky.length} flaky test(s).`
     );
   } else if (exitCode !== 0) {
     core.info(
