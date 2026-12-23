@@ -57,12 +57,12 @@ That's it. Your build now fails only on **deterministic** failures. Flaky tests 
 
 ## Why flaky tests destroy your CI
 
-| Scenario | Without flaky-gate | With flaky-gate |
-|---|---|---|
-| 1 flaky test fails | ❌ Build fails | ✅ Build passes, flaky test quarantined |
-| Real bug introduced | ❌ Build fails | ❌ Build fails (correctly) |
-| Flaky test passes | ✅ Build passes | ✅ Build passes |
-| Team trust in CI | Erodes over time | Restored — red means broken |
+| Scenario            | Without flaky-gate | With flaky-gate                         |
+| ------------------- | ------------------ | --------------------------------------- |
+| 1 flaky test fails  | ❌ Build fails     | ✅ Build passes, flaky test quarantined |
+| Real bug introduced | ❌ Build fails     | ❌ Build fails (correctly)              |
+| Flaky test passes   | ✅ Build passes    | ✅ Build passes                         |
+| Team trust in CI    | Erodes over time   | Restored — red means broken             |
 
 ---
 
@@ -101,30 +101,30 @@ That's it. Your build now fails only on **deterministic** failures. Flaky tests 
 
 ## Inputs
 
-| Input | Required | Default | Description |
-|---|---|---|---|
-| `command` | ✅ | — | Test command to run |
-| `workdir` | | `.` | Working directory for the command |
-| `result-file` | | (auto) | Path to JUnit XML output |
-| `history-file` | | `.flaky-gate-history.json` | Cross-run outcome history |
-| `quarantine-file` | | `.flaky-gate-quarantine.json` | Quarantined test list |
-| `min-runs` | | `3` | Minimum runs before quarantine applies |
-| `quarantine-threshold` | | `2` | Failures needed to auto-quarantine |
-| `update-quarantine` | | `true` | Write newly detected flaky tests to quarantine |
-| `fail-on-flaky` | | `false` | Also fail on flaky tests (not just deterministic) |
-| `result-format` | | `junit` | Result file format |
-| `github-token` | | `''` | Token for posting PR report comments |
+| Input                  | Required | Default                       | Description                                       |
+| ---------------------- | -------- | ----------------------------- | ------------------------------------------------- |
+| `command`              | ✅       | —                             | Test command to run                               |
+| `workdir`              |          | `.`                           | Working directory for the command                 |
+| `result-file`          |          | (auto)                        | Path to JUnit XML output                          |
+| `history-file`         |          | `.flaky-gate-history.json`    | Cross-run outcome history                         |
+| `quarantine-file`      |          | `.flaky-gate-quarantine.json` | Quarantined test list                             |
+| `min-runs`             |          | `3`                           | Minimum runs before quarantine applies            |
+| `quarantine-threshold` |          | `2`                           | Failures needed to auto-quarantine                |
+| `update-quarantine`    |          | `true`                        | Write newly detected flaky tests to quarantine    |
+| `fail-on-flaky`        |          | `false`                       | Also fail on flaky tests (not just deterministic) |
+| `result-format`        |          | `junit`                       | Result file format                                |
+| `github-token`         |          | `''`                          | Token for posting PR report comments              |
 
 ---
 
 ## Outputs
 
-| Output | Description |
-|---|---|
-| `exit-code` | Exit code of the test command |
-| `flaky-count` | Tests detected as flaky this run |
-| `deterministic-failures` | Non-flaky failures |
-| `quarantined-count` | Total quarantined tests after this run |
+| Output                   | Description                            |
+| ------------------------ | -------------------------------------- |
+| `exit-code`              | Exit code of the test command          |
+| `flaky-count`            | Tests detected as flaky this run       |
+| `deterministic-failures` | Non-flaky failures                     |
+| `quarantined-count`      | Total quarantined tests after this run |
 
 Use outputs in later steps:
 
@@ -151,11 +151,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
 
       - run: npm ci
@@ -181,14 +181,14 @@ jobs:
 
 flaky-gate works with any framework that emits JUnit XML:
 
-| Language | Framework | Command |
-|---|---|---|
-| JavaScript/TypeScript | Jest | `jest --reporters=jest-junit` |
-| Python | pytest | `pytest --junitxml=junit.xml` |
-| Go | go-test | `go test -v ./...` (with junit report) |
-| Java | Maven | `mvn test` (surefire reports) |
-| Ruby | RSpec | `rspec --format j` |
-| Rust | cargo-nextest | `cargo nextest run` |
+| Language              | Framework     | Command                                |
+| --------------------- | ------------- | -------------------------------------- |
+| JavaScript/TypeScript | Jest          | `jest --reporters=jest-junit`          |
+| Python                | pytest        | `pytest --junitxml=junit.xml`          |
+| Go                    | go-test       | `go test -v ./...` (with junit report) |
+| Java                  | Maven         | `mvn test` (surefire reports)          |
+| Ruby                  | RSpec         | `rspec --format j`                     |
+| Rust                  | cargo-nextest | `cargo nextest run`                    |
 
 ---
 
@@ -202,12 +202,13 @@ Test: user.login
   Run 2: ❌ fail (timeout after 5000ms)
   Run 3: ✅ pass
   Run 4: ❌ fail (timeout after 4800ms)
-  
+
   → 2 passes + 2 failures = FLAKY
   → Quarantined after quarantine-threshold failures
 ```
 
 Failure messages are normalized before comparison:
+
 - Durations (`500ms`, `2.3s`) → `<N>`
 - Memory addresses (`0x7fff...`) → `<ADDR>`
 - Timestamps (`2026-12-22T10:30:00Z`) → `<TS>`
@@ -250,10 +251,17 @@ Commit this file to your repo so the quarantine persists across CI runs.
 ```bash
 git clone https://github.com/zachisfine/flaky-gate
 cd flaky-gate
-npm install
-npm test          # run 9 tests
-npm run build     # bundle dist/index.js and dist/post/index.js
+npm ci
+npm test               # run the Jest suite
+npm run lint           # ESLint (flat config)
+npm run format         # format with Prettier (format:check only verifies)
+npm run build          # bundle dist/index.js and dist/post/index.js
+npm run check-dist     # rebuild and fail if dist/ differs from what is committed
 ```
+
+The action runs on Node 24 (`runs.using` in `action.yml`); `.node-version` and `engines` in `package.json` track it.
+
+`dist/` is committed because GitHub runs the bundle directly. After changing anything under `src/` or bumping a dependency, run `npm run build` and commit the result — CI runs lint, the format check, the tests and `check-dist`, and fails when the bundle is stale. `.gitattributes` forces LF line endings so the build is identical on every platform.
 
 ---
 

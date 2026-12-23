@@ -29403,7 +29403,6 @@ module.exports = {
 "use strict";
 
 
-
 /**
  * Flaky detection — pure statistics, no AI.
  *
@@ -29450,13 +29449,11 @@ function detectFlaky(history, options = {}) {
 
     // Deterministic failure: currently failing, no pass history, and enough
     // runs to trust the signal. Skipped when below minRuns.
-    const failingNow =
-      entry.lastOutcome === 'fail' || entry.lastOutcome === 'error';
+    const failingNow = entry.lastOutcome === 'fail' || entry.lastOutcome === 'error';
 
     if (failingNow && !hasPasses && entry.runs >= minRuns) {
       const msgs = Object.entries(entry.failureMessages || {});
-      const repeatedSameMessage =
-        entry.failures >= 2 && msgs.length === 1;
+      const repeatedSameMessage = entry.failures >= 2 && msgs.length === 1;
       const singleRunFailure = entry.runs === 1 && entry.failures === 1;
 
       if (repeatedSameMessage || (minRuns <= 1 && singleRunFailure)) {
@@ -29481,14 +29478,12 @@ function detectFlaky(history, options = {}) {
 module.exports = { detectFlaky };
 
 
-
 /***/ }),
 
 /***/ 5053:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
-
 
 
 const fs = __nccwpck_require__(9896);
@@ -29562,8 +29557,8 @@ function recordRun(history, commitSha, tests) {
 
 function pruneHistory(history) {
   // Keep at most 100 commits and 5000 tests to bound file size.
-  const commitKeys = Object.keys(history.commits).sort(
-    (a, b) => (history.commits[b] || '').localeCompare(history.commits[a] || '')
+  const commitKeys = Object.keys(history.commits).sort((a, b) =>
+    (history.commits[b] || '').localeCompare(history.commits[a] || '')
   );
   for (const sha of commitKeys.slice(100)) {
     delete history.commits[sha];
@@ -29595,11 +29590,10 @@ module.exports = { loadHistory, recordRun, saveHistory, pruneHistory };
 "use strict";
 
 
-
 /**
- * JUnit XML report parser — dependency-free, works in Node 20+ (which has
- * a built-in DOM implementation via @xmldom's DOMParser is NOT built in, so
- * we use a small regex-based parser for the xunit schema we care about).
+ * JUnit XML report parser — dependency-free. Node (the action runs on
+ * Node 24) has no built-in DOMParser, so we use a small regex-based parser
+ * for the xunit schema we care about.
  *
  * Handles the standard <testsuite>/<testsuites> with <testcase> children
  * including <failure>, <error>, and <skipped> elements.
@@ -29659,14 +29653,18 @@ function parseJunit(xmlText) {
       outcome = 'fail';
       const m = body.match(/<failure\b([^>]*)>([\s\S]*?)(?:<\/failure>|\/>)/);
       if (m) {
-        message = normalizeMessage(decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || ''));
+        message = normalizeMessage(
+          decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || '')
+        );
         failureType = parseAttributes(m[1]).type || 'failure';
       }
     } else if (/<error\b/.test(body)) {
       outcome = 'error';
       const m = body.match(/<error\b([^>]*)>([\s\S]*?)(?:<\/error>|\/>)/);
       if (m) {
-        message = normalizeMessage(decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || ''));
+        message = normalizeMessage(
+          decodeEntities((m[2] || '').split('\n').find((l) => l.trim()) || '')
+        );
         failureType = parseAttributes(m[1]).type || 'error';
       }
     }
@@ -29690,14 +29688,12 @@ function parseAttributes(str) {
 module.exports = { parseJunit, normalizeMessage };
 
 
-
 /***/ }),
 
 /***/ 945:
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 "use strict";
-
 
 
 const fs = __nccwpck_require__(9896);
@@ -29744,7 +29740,13 @@ function saveQuarantine(quarantinePath, quarantine) {
   fs.writeFileSync(quarantinePath, JSON.stringify(quarantine, null, 2));
 }
 
-module.exports = { loadQuarantine, isQuarantined, addToQuarantine, recordDetection, saveQuarantine };
+module.exports = {
+  loadQuarantine,
+  isQuarantined,
+  addToQuarantine,
+  recordDetection,
+  saveQuarantine,
+};
 
 
 /***/ }),
@@ -29755,12 +29757,11 @@ module.exports = { loadQuarantine, isQuarantined, addToQuarantine, recordDetecti
 "use strict";
 
 
-
 /**
  * PR report generation — markdown for GitHub step summary and comments.
  */
 
-function buildReport({ run, history, detection, quarantine }) {
+function buildReport({ run, detection }) {
   const lines = [];
   const { flaky, deterministicFailures, newCandidates, quarantined } = detection;
 
@@ -29817,7 +29818,6 @@ function buildReport({ run, history, detection, quarantine }) {
 }
 
 module.exports = { buildReport };
-
 
 
 /***/ }),
@@ -38299,13 +38299,17 @@ var __webpack_exports__ = {};
 "use strict";
 
 
-
 const src_fs = __nccwpck_require__(9896);
 const src_path = __nccwpck_require__(6928);
 
 const { parseJunit } = __nccwpck_require__(9409);
 const { loadHistory, recordRun, saveHistory } = __nccwpck_require__(5053);
-const { loadQuarantine, isQuarantined, addToQuarantine, recordDetection, saveQuarantine } = __nccwpck_require__(945);
+const {
+  loadQuarantine,
+  addToQuarantine,
+  recordDetection,
+  saveQuarantine,
+} = __nccwpck_require__(945);
 const { detectFlaky } = __nccwpck_require__(6974);
 const { buildReport } = __nccwpck_require__(8959);
 
@@ -38341,19 +38345,21 @@ async function run() {
   // --- 1. Run the test command ---
   core.info(`Running: ${command} (workdir: ${workdir})`);
 
-  let exitCode = 0;
+  let exitCode;
   const outputLines = [];
   try {
-    exitCode = await exec.getExecOutput(command, [], {
-      cwd: workdir,
-      ignoreLineBreaks: false,
-      listeners: {
-        stdout: (line) => outputLines.push(line.toString()),
-        stderr: (line) => outputLines.push(line.toString()),
-      },
-      // Don't fail the action on test failure — we handle gating ourselves
-      silent: false,
-    }).then((r) => r.exitCode);
+    exitCode = await exec
+      .getExecOutput(command, [], {
+        cwd: workdir,
+        ignoreLineBreaks: false,
+        listeners: {
+          stdout: (line) => outputLines.push(line.toString()),
+          stderr: (line) => outputLines.push(line.toString()),
+        },
+        // Don't fail the action on test failure — we handle gating ourselves
+        silent: false,
+      })
+      .then((r) => r.exitCode);
   } catch (e) {
     exitCode = e.status || 1;
   }
@@ -38403,7 +38409,7 @@ async function run() {
   const passed = tests.filter((t) => t.outcome === 'pass').length;
   const runStats = { total: tests.length, passed };
 
-  const report = buildReport({ run: runStats, history, detection, quarantine });
+  const report = buildReport({ run: runStats, detection });
 
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (summaryPath) {
@@ -38425,13 +38431,12 @@ async function run() {
   // Fail if: the test command failed AND there are deterministic (non-flaky) failures,
   // or if fail-on-flaky is set and flaky tests exist.
   const gateFails =
-    detection.deterministicFailures.length > 0 ||
-    (failOnFlaky && detection.flaky.length > 0);
+    detection.deterministicFailures.length > 0 || (failOnFlaky && detection.flaky.length > 0);
 
   if (gateFails) {
     core.setFailed(
       `Gate failed: ${detection.deterministicFailures.length} deterministic failure(s), ` +
-      `${detection.flaky.length} flaky test(s).`
+        `${detection.flaky.length} flaky test(s).`
     );
   } else if (exitCode !== 0) {
     core.info(

@@ -1,0 +1,30 @@
+version: 2
+
+updates:
+  # npm bumps change the bundle: rebuild with `npm run build` and commit dist/
+  # on the update branch, otherwise the check-dist step fails the PR.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      actions-toolkit:
+        patterns:
+          - '@actions/*'
+      dev-dependencies:
+        dependency-type: development
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      github-actions:
+        patterns:
+          - '*'

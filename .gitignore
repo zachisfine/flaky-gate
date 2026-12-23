@@ -1,9 +1,7 @@
-
-
 node_modules/
 # dist/ is committed: GitHub Actions requires bundled entry points
+coverage/
 *.log
 junit.xml
 .flaky-gate-history.json
 .flaky-gate-quarantine.json
-

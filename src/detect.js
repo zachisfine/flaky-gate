@@ -1,4 +1,3 @@
-
 'use strict';
 
 /**
@@ -47,13 +46,11 @@ function detectFlaky(history, options = {}) {
 
     // Deterministic failure: currently failing, no pass history, and enough
     // runs to trust the signal. Skipped when below minRuns.
-    const failingNow =
-      entry.lastOutcome === 'fail' || entry.lastOutcome === 'error';
+    const failingNow = entry.lastOutcome === 'fail' || entry.lastOutcome === 'error';
 
     if (failingNow && !hasPasses && entry.runs >= minRuns) {
       const msgs = Object.entries(entry.failureMessages || {});
-      const repeatedSameMessage =
-        entry.failures >= 2 && msgs.length === 1;
+      const repeatedSameMessage = entry.failures >= 2 && msgs.length === 1;
       const singleRunFailure = entry.runs === 1 && entry.failures === 1;
 
       if (repeatedSameMessage || (minRuns <= 1 && singleRunFailure)) {
@@ -76,4 +73,3 @@ function detectFlaky(history, options = {}) {
 }
 
 module.exports = { detectFlaky };
-
