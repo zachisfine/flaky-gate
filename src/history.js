@@ -51,6 +51,10 @@ function recordRun(history, commitSha, tests) {
       entry = { runs: 0, passes: 0, failures: 0, lastOutcome: 'pass', failureMessages: {} };
       history.tests[test.id] = entry;
     }
+    if (test.outcome === 'skipped') {
+      // Skipped is neither pass nor fail — don't pollute the history.
+      continue;
+    }
     entry.runs += 1;
     if (test.outcome === 'pass') {
       entry.passes += 1;
