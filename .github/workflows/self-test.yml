@@ -24,7 +24,7 @@ jobs:
       - name: Dogfood — run flaky-gate against its own tests
         uses: ./
         with:
-          command: npm test
+          command: npm test -- --reporters=default --reporters=jest-junit
           result-file: 'junit.xml'
           min-runs: '1'
           quarantine-threshold: '1'
