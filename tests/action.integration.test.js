@@ -17,6 +17,10 @@ const IS_WINDOWS = process.platform === 'win32';
 
 jest.setTimeout(60000);
 
+// spawnSync blocks the event loop, so the Jest timeout cannot interrupt an
+// action that never finishes: the child process carries its own, shorter limit.
+const ACTION_TIMEOUT_MS = 30000;
+
 let tmp;
 
 beforeEach(() => {
@@ -24,7 +28,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  fs.rmSync(tmp, { recursive: true, force: true });
+  // Retried: on Windows a process that was just killed can still hold the directory.
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 const PASSING = '<testsuite><testcase classname="s" name="ok"/></testsuite>';
@@ -104,7 +109,16 @@ function runAction(inputs, extraEnv = {}, { spawnOptions = {}, nodeArgs = [] } =
     env,
     encoding: 'utf8',
     ...spawnOptions,
+    // After the caller's options, so that no test can run without a limit.
+    timeout: ACTION_TIMEOUT_MS,
   });
+  if (result.error) {
+    const reason =
+      result.error.code === 'ETIMEDOUT'
+        ? `did not finish within ${ACTION_TIMEOUT_MS} ms and was killed`
+        : `could not be run: ${result.error.message}`;
+    throw new Error(`The action ${reason}.\n${result.stdout || ''}\n${result.stderr || ''}`);
+  }
   return {
     status: result.status,
     log: `${result.stdout}\n${result.stderr}`,

@@ -1536,6 +1536,45 @@ describe('errors after the results are parsed', () => {
     expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
   });
 
+  test('a failed quarantine write reports the entries the quarantine file still holds', async () => {
+    const t = flakyRun();
+    fs.writeFileSync(t.paths.history, JSON.stringify(flakyHistory));
+    const existing = {
+      version: 1,
+      quarantined: { 'suite::known': { reason: 'manual', addedAt: '2026-01-01T00:00:00.000Z' } },
+      detected: {},
+    };
+    saveQuarantine(t.paths.quarantine, existing);
+
+    // Only the quarantine file is unwritable; every other write goes through.
+    const realWriteFileSync = fs.writeFileSync;
+    jest.spyOn(fs, 'writeFileSync').mockImplementation((file, ...rest) => {
+      if (file === t.paths.quarantine) {
+        throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), {
+          code: 'EACCES',
+        });
+      }
+      return realWriteFileSync.call(fs, file, ...rest);
+    });
+    try {
+      await t.go();
+    } finally {
+      jest.restoreAllMocks();
+    }
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Could not write quarantine file .*EACCES/);
+    // One entry is on disk; the new candidate was never written, so it is not counted.
+    expect(t.core.calls.outputs).toMatchObject({
+      'exit-code': 1,
+      'flaky-count': 1,
+      'quarantined-count': 1,
+    });
+    expectAllOutputsSet(t.core);
+    expect(readJson(t.paths.quarantine)).toEqual(existing);
+    expect(readJson(t.paths.history).tests['suite::shaky'].runs).toBe(4);
+  });
+
   test('update-quarantine: false leaves the quarantine alone, even when its file is not writable', async () => {
     const blocker = path.join(tmp, 'blocker');
     fs.writeFileSync(blocker, 'not a directory');
