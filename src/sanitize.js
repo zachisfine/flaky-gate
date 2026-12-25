@@ -19,8 +19,18 @@ const UNSAFE_CHARS_RE = /[\p{Cc}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u206
 
 const ELLIPSIS = '…';
 
-/** A line that the runner would read as a workflow command. */
-const COMMAND_LINE_RE = /^(\s*)(::|##\[)/;
+/**
+ * The two markers of a workflow command. The runner reads a line as a command
+ * when, leading white space aside, it starts with `::`, and also when it has
+ * the older `##[` anywhere in it.
+ */
+const COMMAND_LINE_START_RE = /^(\s*)::/;
+const LEGACY_COMMAND_RE = /##\[/g;
+
+/** `line` with a space inside every `##[`, so that none is left to be found. */
+function defuseLegacyCommands(line) {
+  return line.replace(LEGACY_COMMAND_RE, '# #[');
+}
 
 /**
  * `text` on one line: every run of line breaks, control characters and white
@@ -52,28 +62,30 @@ function truncate(text, max) {
 
 /**
  * One value for a one-line log message: on a single line, so that nothing in
- * it can start a line of its own, and of bounded length.
+ * it can start a line of its own, without a `##[` (which the runner would
+ * take for a workflow command wherever it is in the line), and of bounded
+ * length.
  */
 function logValue(text, max = 300) {
-  return truncate(singleLine(text), max);
+  return truncate(defuseLegacyCommands(singleLine(text)), max);
 }
 
 /**
  * Text of several lines for the log. The runner reads a line that starts with
- * `::` or `##[` as a workflow command (`::error::`, `::add-mask::`,
- * `::stop-commands::`, ...), so such a line is written with a space inside the
- * marker. Line breaks are normalised to LF and other control characters
- * removed.
+ * `::`, or that has `##[` anywhere in it, as a workflow command (`::error::`,
+ * `::add-mask::`, `::stop-commands::`, `##[error]`, ...), so a `::` at the
+ * start of a line and every `##[` are written with a space inside the marker.
+ * Line breaks are normalised to LF; every other control character and every
+ * bidirectional control becomes a space.
  */
 function logSafe(text) {
   return String(text ?? '')
     .split(/\r\n|\r|\n|\u2028|\u2029/)
     .map((line) =>
-      line
-        .replace(UNSAFE_CHARS_RE, ' ')
-        .replace(COMMAND_LINE_RE, (_, indent, marker) =>
-          marker === '::' ? `${indent}: :` : `${indent}# #[`
-        )
+      defuseLegacyCommands(line.replace(UNSAFE_CHARS_RE, ' ')).replace(
+        COMMAND_LINE_START_RE,
+        (_, indent) => `${indent}: :`
+      )
     )
     .join('\n');
 }

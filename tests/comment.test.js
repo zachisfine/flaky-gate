@@ -120,6 +120,12 @@ const PULL_REQUEST = {
   head: { repo: { full_name: 'octo/widgets' } },
   base: { repo: { full_name: 'octo/widgets' } },
 };
+/** What the payload holds once the fork of the pull request has been deleted. */
+const DELETED_FORK_PULL_REQUEST = {
+  number: 7,
+  head: { repo: null },
+  base: { repo: { full_name: 'octo/widgets' } },
+};
 const FORK_PULL_REQUEST = {
   number: 7,
   head: { repo: { full_name: 'contributor/widgets' } },
@@ -213,6 +219,7 @@ describe('when the comment is skipped', () => {
     ['an event without a payload file', null],
     ['a payload whose pull_request is null', { pull_request: null }],
     ['a payload that is not an object', '"text"'],
+    ['a payload that is null', 'null'],
   ])('on %s nothing is requested', async (_, payload) => {
     const t = setup({ payload });
 
@@ -280,20 +287,54 @@ describe('posting the comment', () => {
   });
 
   test('only a comment that starts with the marker is taken for the report', async () => {
+    // The comments that only quote the marker have authors whose comment would
+    // be taken: where the marker stands is all that keeps them out.
+    const quotes = [
+      { id: 1, body: `quoting it: ${MARKER}`, ...BOT },
+      {
+        id: 2,
+        body: `> ${MARKER}\n> old report\n\nwhy does this test flake?`,
+        user: { login: 'maintainer', type: 'User' },
+        author_association: 'MEMBER',
+      },
+      { id: 3, body: ` ${MARKER}\nafter a space`, ...BOT },
+    ];
     const api = fakeApi([
-      { id: 1, body: `quoting it: ${MARKER}` },
-      { id: 2, body: null },
-      { id: 3, body: `${MARKER}\nold report`, ...BOT },
-      { id: 4, body: `${MARKER}\nnewer copy`, ...BOT },
+      ...quotes,
+      { id: 4, body: null, ...BOT },
+      { id: 5, body: `${MARKER}\nold report`, ...BOT },
+      { id: 6, body: `${MARKER}\nnewer copy`, ...BOT },
     ]);
     const t = setup({ fetch: api.fetch });
 
     await expect(t.go()).resolves.toBe('updated');
+    expect(api.fetch.requests.filter((r) => r.method === 'PATCH').map((r) => r.url)).toEqual([
+      'https://api.github.com/repos/octo/widgets/issues/comments/5',
+    ]);
     expect(api.comments.map((c) => c.body)).toEqual([
-      `quoting it: ${MARKER}`,
+      ...quotes.map((c) => c.body),
       null,
       `${MARKER}\n${REPORT}`,
       `${MARKER}\nnewer copy`,
+    ]);
+  });
+
+  test('without a report comment, one that quotes the marker is not overwritten', async () => {
+    const quote = {
+      id: 1,
+      body: `> ${MARKER}\n> old report\n\nwhy does this test flake?`,
+      user: { login: 'maintainer', type: 'User' },
+      author_association: 'OWNER',
+    };
+    const api = fakeApi([quote, { id: 2, body: `see ${MARKER}`, ...BOT }]);
+    const t = setup({ fetch: api.fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(api.fetch.requests.map((r) => r.method)).toEqual(['GET', 'POST']);
+    expect(api.comments.map((c) => c.body)).toEqual([
+      quote.body,
+      `see ${MARKER}`,
+      `${MARKER}\n${REPORT}`,
     ]);
   });
 
@@ -714,6 +755,40 @@ describe('when the comment cannot be posted', () => {
   });
 
   test.each([
+    ['the head repository is not known (a deleted fork)', DELETED_FORK_PULL_REQUEST],
+    ['the base repository is not known', { number: 7, head: { repo: { full_name: 'a/b' } } }],
+    ['neither repository is known', { number: 7 }],
+  ])('a pull request is not called a fork when %s', async (_, pullRequest) => {
+    const t = setup({
+      payload: { pull_request: pullRequest },
+      fetch: fakeFetch(() => response(403, FORBIDDEN)),
+    });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain(
+      'Could not post the report as a PR comment. The token may not write to this pull request ' +
+        '(HTTP 403: Resource not accessible by integration). '
+    );
+    expect(t.core.calls.warnings[0]).not.toContain('comes from a fork');
+  });
+
+  test.each([
+    ['an HTML page', '<html><body>Single sign-on required</body></html>'],
+    ['JSON without a message', { error: 'forbidden' }],
+    ['nothing', ''],
+  ])('a 403 that answers with %s is reported with the status alone', async (_, body) => {
+    const t = setup({ fetch: fakeFetch(() => response(403, body)) });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain(
+      'Could not post the report as a PR comment. The token may not write to this pull request ' +
+        '(HTTP 403). Give the job "permissions: pull-requests: write"'
+    );
+  });
+
+  test.each([
     [
       'the primary rate limit',
       { message: 'API rate limit exceeded' },
@@ -856,6 +931,74 @@ describe('when the comment cannot be posted', () => {
     ]);
   });
 
+  test('a cause that has no code is reported by its message', async () => {
+    const cause = new Error('unable to verify the first certificate');
+    const t = setup({
+      fetch: fakeFetch(() => {
+        throw new TypeError('fetch failed', { cause });
+      }),
+    });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toEqual([
+      'Could not post the report as a PR comment: fetch failed (unable to verify the first ' +
+        'certificate). The report is in the job summary.',
+    ]);
+  });
+
+  test('a cause whose code is a number is reported by its message', async () => {
+    const cause = Object.assign(new Error('the stream was reset'), { code: 23 });
+    const t = setup({
+      fetch: fakeFetch(() => {
+        throw new TypeError('fetch failed', { cause });
+      }),
+    });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toEqual([
+      'Could not post the report as a PR comment: fetch failed (the stream was reset). ' +
+        'The report is in the job summary.',
+    ]);
+  });
+
+  test.each([
+    [
+      'the connection drops',
+      new TypeError('terminated', {
+        cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+      }),
+      'terminated (UND_ERR_SOCKET)',
+    ],
+    [
+      'the time limit passes',
+      new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+      'The operation was aborted due to timeout',
+    ],
+    ['the read fails without a cause', new TypeError('terminated'), 'terminated'],
+  ])(
+    'a list of comments whose body stops arriving because %s is not called malformed',
+    async (_, thrown, reason) => {
+      const fetch = fakeFetch(() => {
+        const cut = response(200, []);
+        const fail = async () => {
+          throw thrown;
+        };
+        cut.text = fail;
+        cut.json = fail;
+        return cut;
+      });
+      const t = setup({ fetch });
+
+      await expect(t.go()).resolves.toBe('failed');
+      expect(fetch.requests).toHaveLength(1);
+      expect(t.core.calls.warnings).toEqual([
+        `Could not post the report as a PR comment: could not read the list of comments from the API: ${reason}. ` +
+          'The report is in the job summary.',
+      ]);
+      expect(t.core.calls.warnings[0]).not.toContain('is not JSON');
+    }
+  );
+
   test.each([
     ['is not JSON', '<html>login</html>', 'the list of comments returned by the API is not JSON'],
     ['is not a list', { message: 'ok' }, 'the list of comments returned by the API is not a list'],
@@ -889,7 +1032,11 @@ describe('when the comment cannot be posted', () => {
       postReport({ core, fetch, env: { GITHUB_EVENT_PATH: EVENT_PATH }, readFile })
     ).resolves.toBe('failed');
     expect(fetch.requests).toEqual([]);
-    expect(core.calls.warnings[0]).toContain('could not read the event payload');
+    // The cause is in the message already and is not repeated after it.
+    expect(core.calls.warnings).toEqual([
+      'Could not post the report as a PR comment: could not read the event payload ' +
+        '(GITHUB_EVENT_PATH): EACCES: permission denied. The report is in the job summary.',
+    ]);
   });
 
   test.each([

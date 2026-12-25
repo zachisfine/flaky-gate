@@ -3240,7 +3240,12 @@ describe('text from the results in the log', () => {
   function expectNoForgedLine(core) {
     const lines = loggedLines(core);
     expect(lines.join('\n')).toContain('forged annotation');
-    for (const line of lines) expect(line).not.toMatch(/^\s*(::|##\[)/);
+    expect(lines.join('\n')).toContain('forged too');
+    for (const line of lines) {
+      // "::" is a command only at the start of a line, "##[" anywhere in it.
+      expect(line).not.toMatch(/^\s*::/);
+      expect(line).not.toContain('##[');
+    }
   }
 
   test('a failing test cannot write a workflow command through its name', async () => {
@@ -3258,7 +3263,30 @@ describe('text from the results in the log', () => {
     expect(t.core.calls.failed[0]).not.toMatch(/[\r\n]/);
     // The report is the only message of more than one line.
     const multiLine = t.core.calls.info.filter((message) => /[\r\n]/.test(message));
-    expect(multiLine).toEqual([t.core.calls.state.report]);
+    // In the log it has no "##[" left; the copy for the summary and the comment
+    // is not changed.
+    const report = t.core.calls.state.report;
+    expect(report).toContain('##[error]forged too');
+    expect(multiLine).toEqual([report.replaceAll('##[', '# #[')]);
+  });
+
+  test('a failure message cannot write a workflow command from inside a line', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [
+          { name: 'x ##[error]forged annotation', outcome: 'fail', message: 'm ##[add-mask]the' },
+        ]);
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.state.report).toContain(
+      '- `suite::x ##[error]forged annotation`: `m ##[add-mask]the`'
+    );
+    const lines = loggedLines(t.core);
+    expect(lines).toContain('- `suite::x # #[error]forged annotation`: `m # #[add-mask]the`');
+    for (const line of lines) expect(line).not.toContain('##[');
   });
 
   test('a test added to the quarantine is named on one line', async () => {
@@ -3273,7 +3301,7 @@ describe('text from the results in the log', () => {
 
     expect(Object.keys(readJson(t.paths.quarantine).quarantined)).toEqual([ID]);
     const line = t.core.calls.info.find((message) => message.startsWith('Quarantined 1 flaky'));
-    expect(line).toBe(`Quarantined 1 flaky test: suite::evil ${FORGED} ##[error]forged too.`);
+    expect(line).toBe(`Quarantined 1 flaky test: suite::evil ${FORGED} # #[error]forged too.`);
     expectNoForgedLine(t.core);
   });
 
@@ -3293,7 +3321,7 @@ describe('text from the results in the log', () => {
     await t.go();
 
     const line = t.core.calls.info.find((message) => message.startsWith('Released 1 test'));
-    expect(line).toContain(`: suite::evil ${FORGED} ##[error]forged too.`);
+    expect(line).toContain(`: suite::evil ${FORGED} # #[error]forged too.`);
     expect(line).not.toMatch(/[\r\n]/);
     expectNoForgedLine(t.core);
   });
@@ -3315,7 +3343,7 @@ describe('text from the results in the log', () => {
     expect(readJson(t.paths.quarantine).quarantined).toEqual({});
     const line = t.core.calls.info.find((message) => message.startsWith('Dropped 1 test'));
     expect(line).toBe(
-      `Dropped 1 test that no longer run(s) from quarantine: suite::evil ${FORGED} ##[error]forged too.`
+      `Dropped 1 test that no longer run(s) from quarantine: suite::evil ${FORGED} # #[error]forged too.`
     );
     expectNoForgedLine(t.core);
   });
@@ -3332,7 +3360,7 @@ describe('text from the results in the log', () => {
     expect(t.core.calls.failed).toEqual([]);
     expect(t.core.calls.warnings).toHaveLength(1);
     expect(t.core.calls.warnings[0]).toMatch(/^1 test id appear\(s\) more than once/);
-    expect(t.core.calls.warnings[0]).toContain(`: suite::evil ${FORGED} ##[error]forged too.`);
+    expect(t.core.calls.warnings[0]).toContain(`: suite::evil ${FORGED} # #[error]forged too.`);
     expect(t.core.calls.warnings[0]).not.toMatch(/[\r\n]/);
     expectNoForgedLine(t.core);
   });
@@ -3348,7 +3376,7 @@ describe('text from the results in the log', () => {
 
     expect(reasons).toEqual([]);
     expect(message).toBe(
-      `No test cases were parsed from result file "/w/reports/a ${FORGED} ##[error]forged too.xml", ` +
+      `No test cases were parsed from result file "/w/reports/a ${FORGED} # #[error]forged too.xml", ` +
         'so there is nothing to fail on. Gate passes.'
     );
   });

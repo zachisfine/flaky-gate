@@ -262,9 +262,28 @@ function isOwnComment(comment) {
 }
 
 /**
+ * What went wrong, with the underlying cause when the error names one: the
+ * "fetch failed" of a request that got no response, and the "terminated" of a
+ * body that stopped half way, say why only there (ECONNREFUSED, ENOTFOUND, a
+ * certificate error, ...). A code counts when it is a name: the number that a
+ * DOMException (a timeout) carries says nothing.
+ */
+function failureReason(error) {
+  const message = errorMessage(error);
+  const cause = error && error.cause;
+  const code = cause && typeof cause.code === 'string' ? cause.code : '';
+  const detail = cause ? String(code || cause.message || '') : '';
+  return detail && !message.includes(detail) ? `${message} (${detail})` : message;
+}
+
+/**
  * The id of the comment this action posted on the pull request earlier, or
  * null. Reads the comments page by page until one is found (see
  * `isOwnComment`).
+ *
+ * A body that does not arrive (the connection drops, the time limit of the
+ * request passes) and a body that is not JSON are two failures, and are
+ * reported as such.
  */
 async function findReportComment(api, commentsUrl) {
   for (let page = 1; page <= MAX_PAGES; page += 1) {
@@ -273,9 +292,17 @@ async function findReportComment(api, commentsUrl) {
       'GET',
       `${commentsUrl}?per_page=${PER_PAGE}&page=${page}`
     );
+    let text;
+    try {
+      text = await response.text();
+    } catch (e) {
+      throw new Error(`could not read the list of comments from the API: ${failureReason(e)}`, {
+        cause: e,
+      });
+    }
     let comments;
     try {
-      comments = await response.json();
+      comments = JSON.parse(text);
     } catch (e) {
       throw new Error(`the list of comments returned by the API is not JSON: ${errorMessage(e)}`, {
         cause: e,
@@ -313,18 +340,6 @@ async function upsertComment(api, { baseUrl, owner, repo, number }, body) {
   }
   await discardBody(await apiRequest(api, 'POST', commentsUrl, { body }));
   return 'created';
-}
-
-/**
- * What went wrong, with the underlying cause when the error names one: the
- * "fetch failed" of a request that got no response says why only there
- * (ECONNREFUSED, ENOTFOUND, a certificate error, ...).
- */
-function failureReason(error) {
-  const message = errorMessage(error);
-  const cause = error && error.cause;
-  const detail = cause ? String(cause.code || cause.message || '') : '';
-  return detail && !message.includes(detail) ? `${message} (${detail})` : message;
 }
 
 /** The one warning for a comment that could not be posted. */

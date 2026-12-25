@@ -28823,9 +28823,28 @@ function isOwnComment(comment) {
 }
 
 /**
+ * What went wrong, with the underlying cause when the error names one: the
+ * "fetch failed" of a request that got no response, and the "terminated" of a
+ * body that stopped half way, say why only there (ECONNREFUSED, ENOTFOUND, a
+ * certificate error, ...). A code counts when it is a name: the number that a
+ * DOMException (a timeout) carries says nothing.
+ */
+function failureReason(error) {
+  const message = errorMessage(error);
+  const cause = error && error.cause;
+  const code = cause && typeof cause.code === 'string' ? cause.code : '';
+  const detail = cause ? String(code || cause.message || '') : '';
+  return detail && !message.includes(detail) ? `${message} (${detail})` : message;
+}
+
+/**
  * The id of the comment this action posted on the pull request earlier, or
  * null. Reads the comments page by page until one is found (see
  * `isOwnComment`).
+ *
+ * A body that does not arrive (the connection drops, the time limit of the
+ * request passes) and a body that is not JSON are two failures, and are
+ * reported as such.
  */
 async function findReportComment(api, commentsUrl) {
   for (let page = 1; page <= MAX_PAGES; page += 1) {
@@ -28834,9 +28853,17 @@ async function findReportComment(api, commentsUrl) {
       'GET',
       `${commentsUrl}?per_page=${PER_PAGE}&page=${page}`
     );
+    let text;
+    try {
+      text = await response.text();
+    } catch (e) {
+      throw new Error(`could not read the list of comments from the API: ${failureReason(e)}`, {
+        cause: e,
+      });
+    }
     let comments;
     try {
-      comments = await response.json();
+      comments = JSON.parse(text);
     } catch (e) {
       throw new Error(`the list of comments returned by the API is not JSON: ${errorMessage(e)}`, {
         cause: e,
@@ -28874,18 +28901,6 @@ async function upsertComment(api, { baseUrl, owner, repo, number }, body) {
   }
   await discardBody(await apiRequest(api, 'POST', commentsUrl, { body }));
   return 'created';
-}
-
-/**
- * What went wrong, with the underlying cause when the error names one: the
- * "fetch failed" of a request that got no response says why only there
- * (ECONNREFUSED, ENOTFOUND, a certificate error, ...).
- */
-function failureReason(error) {
-  const message = errorMessage(error);
-  const cause = error && error.cause;
-  const detail = cause ? String(cause.code || cause.message || '') : '';
-  return detail && !message.includes(detail) ? `${message} (${detail})` : message;
 }
 
 /** The one warning for a comment that could not be posted. */
@@ -29002,8 +29017,18 @@ const UNSAFE_CHARS_RE = /[\p{Cc}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u206
 
 const ELLIPSIS = '…';
 
-/** A line that the runner would read as a workflow command. */
-const COMMAND_LINE_RE = /^(\s*)(::|##\[)/;
+/**
+ * The two markers of a workflow command. The runner reads a line as a command
+ * when, leading white space aside, it starts with `::`, and also when it has
+ * the older `##[` anywhere in it.
+ */
+const COMMAND_LINE_START_RE = /^(\s*)::/;
+const LEGACY_COMMAND_RE = /##\[/g;
+
+/** `line` with a space inside every `##[`, so that none is left to be found. */
+function defuseLegacyCommands(line) {
+  return line.replace(LEGACY_COMMAND_RE, '# #[');
+}
 
 /**
  * `text` on one line: every run of line breaks, control characters and white
@@ -29035,28 +29060,30 @@ function truncate(text, max) {
 
 /**
  * One value for a one-line log message: on a single line, so that nothing in
- * it can start a line of its own, and of bounded length.
+ * it can start a line of its own, without a `##[` (which the runner would
+ * take for a workflow command wherever it is in the line), and of bounded
+ * length.
  */
 function logValue(text, max = 300) {
-  return truncate(singleLine(text), max);
+  return truncate(defuseLegacyCommands(singleLine(text)), max);
 }
 
 /**
  * Text of several lines for the log. The runner reads a line that starts with
- * `::` or `##[` as a workflow command (`::error::`, `::add-mask::`,
- * `::stop-commands::`, ...), so such a line is written with a space inside the
- * marker. Line breaks are normalised to LF and other control characters
- * removed.
+ * `::`, or that has `##[` anywhere in it, as a workflow command (`::error::`,
+ * `::add-mask::`, `::stop-commands::`, `##[error]`, ...), so a `::` at the
+ * start of a line and every `##[` are written with a space inside the marker.
+ * Line breaks are normalised to LF; every other control character and every
+ * bidirectional control becomes a space.
  */
 function logSafe(text) {
   return String(text ?? '')
     .split(/\r\n|\r|\n|\u2028|\u2029/)
     .map((line) =>
-      line
-        .replace(UNSAFE_CHARS_RE, ' ')
-        .replace(COMMAND_LINE_RE, (_, indent, marker) =>
-          marker === '::' ? `${indent}: :` : `${indent}# #[`
-        )
+      defuseLegacyCommands(line.replace(UNSAFE_CHARS_RE, ' ')).replace(
+        COMMAND_LINE_START_RE,
+        (_, indent) => `${indent}: :`
+      )
     )
     .join('\n');
 }

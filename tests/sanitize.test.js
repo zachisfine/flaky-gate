@@ -46,6 +46,23 @@ describe('logValue', () => {
     );
   });
 
+  test.each([
+    ['s::x ##[error]forged', 's::x # #[error]forged'],
+    ['##[add-mask]value', '# #[add-mask]value'],
+    ['a ##[group]b ##[endgroup]c', 'a # #[group]b # #[endgroup]c'],
+    ['a ###[error]b', 'a ## #[error]b'],
+    ['split #\n#[error] and ##\u0000[error]', 'split # #[error] and ## [error]'],
+  ])('the older command marker in %j is defused wherever it is', (value, expected) => {
+    expect(logValue(value)).toBe(expected);
+    expect(logValue(value)).not.toContain('##[');
+  });
+
+  test('a value is still bounded after a marker in it was defused', () => {
+    const value = logValue('##['.repeat(200), 50);
+    expect(value).toHaveLength(50);
+    expect(value).not.toContain('##[');
+  });
+
   test('a value is bounded', () => {
     expect(logValue('x'.repeat(1000))).toHaveLength(300);
     expect(logValue('x'.repeat(1000), 10)).toBe(`${'x'.repeat(9)}…`);
@@ -77,15 +94,31 @@ describe('logSafe', () => {
     }
   });
 
+  test.each([
+    [
+      '- `s::x ##[error]forged`: `m ##[add-mask]the`',
+      '- `s::x # #[error]forged`: `m # #[add-mask]the`',
+    ],
+    ['text ##[stop-commands]token', 'text # #[stop-commands]token'],
+    ['::error::a ##[error]b', ': :error::a # #[error]b'],
+    ['a ###[error]b', 'a ## #[error]b'],
+    ['a #\u0000#[error]b ##\u001b[error]c', 'a # #[error]b ## [error]c'],
+  ])('the older command marker inside a line (%j) is defused', (line, expected) => {
+    expect(logSafe(line)).toBe(expected);
+    expect(logSafe(`first\n${line}\nlast`)).toBe(`first\n${expected}\nlast`);
+    expect(logSafe(`first\n${line}\nlast`)).not.toContain('##[');
+  });
+
   test('"::" inside a line is left alone', () => {
     expect(logSafe('- `suite::test`')).toBe('- `suite::test`');
   });
 
-  test('control characters are removed', () => {
+  test('control characters become a space', () => {
+    expect(logSafe('a\u0007b')).toBe('a b');
     expect(logSafe('a\u001b[31mb\u0000c')).toBe('a [31mb c');
   });
 
-  test('bidirectional controls are removed', () => {
+  test('bidirectional controls become a space', () => {
     expect(logSafe('a\u200Eb\u200Fc\u061Cd\u202Ee\u2067f')).toBe('a b c d e f');
   });
 });
