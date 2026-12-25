@@ -54,10 +54,19 @@ const REQUEST_TIMEOUT_MS = 15000;
 const PERMISSIONS_HINT =
   'Give the job "permissions: pull-requests: write" (or "issues: write") and pass a token ' +
   'that has it.';
+/**
+ * Only a fork takes the permission out of the workflow's hands (a private
+ * repository can give it back in its settings). For a Dependabot pull request
+ * the read-only token is a default that `permissions` raises, so the two are
+ * not told in one sentence: the fix for the one is not available to the other.
+ */
 const FORK_HINT =
-  'For a pull request from a fork (and for Dependabot pull requests) the GITHUB_TOKEN of a ' +
-  '"pull_request" run is read-only whatever the workflow asks for, so the comment cannot be ' +
-  'posted there.';
+  'For a pull request from a fork the GITHUB_TOKEN of a "pull_request" run is read-only ' +
+  'whatever the workflow asks for (unless a private repository is set to send write tokens to ' +
+  'such runs), so the comment cannot be posted there.';
+const DEPENDABOT_HINT =
+  'For a Dependabot pull request the GITHUB_TOKEN is read-only by default only: that ' +
+  '"permissions" entry in the workflow enables the comment there too.';
 const SUMMARY_HINT = 'The report is in the job summary.';
 
 /** A response of the API that is not a success. */
@@ -349,9 +358,14 @@ function failureWarning(error, { fromFork }) {
     const lead = fromFork
       ? 'This pull request comes from a fork, and the token may not write to it'
       : 'The token may not write to this pull request';
+    // Dependabot's branches are in the repository itself: on a pull request
+    // that is known to come from a fork its hint has nothing to say.
+    const hints = fromFork
+      ? [PERMISSIONS_HINT, FORK_HINT]
+      : [PERMISSIONS_HINT, FORK_HINT, DEPENDABOT_HINT];
     return (
       `Could not post the report as a PR comment. ${lead} (${said}). ` +
-      `${PERMISSIONS_HINT} ${FORK_HINT} ${SUMMARY_HINT}`
+      `${hints.join(' ')} ${SUMMARY_HINT}`
     );
   }
   return `Could not post the report as a PR comment: ${logValue(failureReason(error))}. ${SUMMARY_HINT}`;

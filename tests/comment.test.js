@@ -734,9 +734,33 @@ describe('when the comment cannot be posted', () => {
     expect(warning).toContain('HTTP 403: Resource not accessible by integration');
     expect(warning).toContain('pull-requests: write');
     expect(warning).toContain('issues: write');
-    expect(warning).toMatch(/from a fork .* read-only/);
     expect(warning).toContain('The report is in the job summary.');
     expect(t.core.calls.failed).toEqual([]);
+  });
+
+  test('the warning tells a fork, where no permission helps, from Dependabot, where it does', async () => {
+    const t = setup({ fetch: fakeFetch(() => response(403, FORBIDDEN)) });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toEqual([
+      'Could not post the report as a PR comment. The token may not write to this pull request ' +
+        '(HTTP 403: Resource not accessible by integration). ' +
+        'Give the job "permissions: pull-requests: write" (or "issues: write") and pass a token ' +
+        'that has it. ' +
+        'For a pull request from a fork the GITHUB_TOKEN of a "pull_request" run is read-only ' +
+        'whatever the workflow asks for (unless a private repository is set to send write ' +
+        'tokens to such runs), so the comment cannot be posted there. ' +
+        'For a Dependabot pull request the GITHUB_TOKEN is read-only by default only: that ' +
+        '"permissions" entry in the workflow enables the comment there too. ' +
+        'The report is in the job summary.',
+    ]);
+    // What cannot be changed is said of forks alone.
+    const sentences = t.core.calls.warnings[0].split('. ');
+    const unconditional = sentences.filter((s) => /whatever the workflow asks for/.test(s));
+    expect(unconditional).toHaveLength(1);
+    expect(unconditional[0]).toMatch(/^For a pull request from a fork /);
+    expect(unconditional[0]).not.toMatch(/Dependabot/i);
+    expect(t.core.calls.warnings[0]).not.toMatch(/Dependabot[^.]*cannot be posted/i);
   });
 
   test('on a pull request from a fork the warning says so', async () => {
@@ -752,6 +776,9 @@ describe('when the comment cannot be posted', () => {
       'This pull request comes from a fork, and the token may not write to it'
     );
     expect(t.core.calls.warnings[0]).toContain('pull-requests: write');
+    expect(t.core.calls.warnings[0]).toMatch(/from a fork the GITHUB_TOKEN .* is read-only/);
+    // Dependabot's branches are in the repository: nothing about it applies here.
+    expect(t.core.calls.warnings[0]).not.toMatch(/Dependabot/i);
   });
 
   test.each([
@@ -771,6 +798,7 @@ describe('when the comment cannot be posted', () => {
         '(HTTP 403: Resource not accessible by integration). '
     );
     expect(t.core.calls.warnings[0]).not.toContain('comes from a fork');
+    expect(t.core.calls.warnings[0]).toContain('For a Dependabot pull request');
   });
 
   test.each([
@@ -890,6 +918,72 @@ describe('when the comment cannot be posted', () => {
     expect(t.core.calls.warnings).toHaveLength(1);
     expect(t.core.calls.warnings[0]).not.toMatch(/[\r\n]/);
     expect(t.core.calls.warnings[0].length).toBeLessThan(800);
+  });
+
+  test('the API message of a 403 cannot forge a log line or flood the log', async () => {
+    // The permissions warning quotes the message as the API gave it, so what
+    // cleans it there is the reading of the response and nothing after it.
+    const message = `denied\n::error file=README.md::forged\r\n##[error]forged too ${'x'.repeat(5000)}`;
+    const t = setup({ fetch: fakeFetch(() => response(403, { message })) });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    const warning = t.core.calls.warnings[0];
+    expect(warning).not.toMatch(/[\r\n]/);
+    expect(warning).not.toContain('##[');
+    expect(warning).toContain(
+      '(HTTP 403: denied ::error file=README.md::forged # #[error]forged too xxx'
+    );
+    // 300 characters of the message, the last of them the ellipsis.
+    expect(warning).toMatch(/x…\)\. Give the job "permissions: pull-requests: write"/);
+    const quoted = warning.slice(warning.indexOf('HTTP 403: ') + 'HTTP 403: '.length);
+    expect(quoted.indexOf('…')).toBe(299);
+    expect(warning.length).toBeLessThan(1200);
+    expect(warning).toContain('The report is in the job summary.');
+  });
+
+  test.each([
+    [
+      'the cause of a request that got no response',
+      () =>
+        new TypeError('fetch failed', {
+          cause: new Error(`a\n::error::forged ##[error]too ${'x'.repeat(5000)}`),
+        }),
+      'fetch failed (a ::error::forged # #[error]too xxx',
+    ],
+    [
+      'an error that is not one of the API',
+      () => new Error(`boom\r\n::error::forged\u2028##[error]too ${'x'.repeat(5000)}`),
+      'boom ::error::forged # #[error]too xxx',
+    ],
+  ])('%s cannot forge a log line or flood the log', async (_, thrown, shown) => {
+    // No API message is involved, so nothing was cleaned before the warning is
+    // put together.
+    const t = setup({
+      fetch: fakeFetch(() => {
+        throw thrown();
+      }),
+    });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    const warning = t.core.calls.warnings[0];
+    expect(warning).not.toMatch(/[\r\n\u2028]/);
+    expect(warning).not.toContain('##[');
+    expect(warning).toContain(`Could not post the report as a PR comment: ${shown}`);
+    expect(warning.endsWith('x…. The report is in the job summary.')).toBe(true);
+    expect(warning.length).toBeLessThan(400);
+  });
+
+  test('an event payload that is not JSON cannot put its text on a log line of its own', async () => {
+    // The parser quotes what it could not read.
+    const t = setup({ payload: `\n::error::forged ##[error]too ${'x'.repeat(5000)}` });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).not.toMatch(/[\r\n]/);
+    expect(t.core.calls.warnings[0]).not.toContain('##[');
+    expect(t.core.calls.warnings[0].length).toBeLessThan(400);
   });
 
   test.each([

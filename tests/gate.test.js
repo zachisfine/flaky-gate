@@ -47,6 +47,9 @@ function junit(cases) {
         return `${open}><failure type="AssertionError">${message}</failure></testcase>`;
       if (outcome === 'error') return `${open}><error type="Error">${message}</error></testcase>`;
       if (outcome === 'skipped') return `${open}><skipped/></testcase>`;
+      // Failed, was re-run by the reporter and passed (Maven Surefire).
+      if (outcome === 'flaky')
+        return `${open}><flakyFailure type="AssertionError">${message}</flakyFailure></testcase>`;
       return `${open}/>`;
     })
     .join('\n');
@@ -3363,6 +3366,94 @@ describe('text from the results in the log', () => {
     expect(t.core.calls.warnings[0]).toContain(`: suite::evil ${FORGED} # #[error]forged too.`);
     expect(t.core.calls.warnings[0]).not.toMatch(/[\r\n]/);
     expectNoForgedLine(t.core);
+  });
+
+  test('a test that failed and passed within the run is named on one line', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: NAME, outcome: 'flaky' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    const lines = t.core.calls.info.filter((message) => message.includes('re-run within this run'));
+    expect(lines).toEqual([
+      '1 test failed and then passed when re-run within this run; each is recorded as a failure ' +
+        `followed by a pass: suite::evil ${FORGED} # #[error]forged too.`,
+    ]);
+    expectNoForgedLine(t.core);
+  });
+
+  describe('a test id that is too long for a line of the log', () => {
+    // 1024 characters are shown, the last of them the ellipsis.
+    const LONG_NAME = `long ${'n'.repeat(3000)}`;
+    const LONG_ID = `suite::${LONG_NAME}`;
+    const SHOWN = `${LONG_ID.slice(0, 1023)}…`;
+
+    test('the shown id is 1024 characters, whatever the length of the id', () => {
+      expect(LONG_ID.length).toBeGreaterThan(1024);
+      expect(SHOWN).toHaveLength(1024);
+    });
+
+    test('is cut where the tests that passed on a re-run are listed', async () => {
+      const t = setup({
+        command: () => {
+          writeResults(t.paths.result, [{ name: LONG_NAME, outcome: 'flaky' }]);
+          return 0;
+        },
+      });
+      await t.go();
+
+      const line = t.core.calls.info.find((message) => message.includes('re-run within this run'));
+      expect(line.endsWith(`followed by a pass: ${SHOWN}.`)).toBe(true);
+    });
+
+    test('is cut where the tests added to the quarantine are listed', async () => {
+      const t = setup({
+        command: () => {
+          writeResults(t.paths.result, [{ name: LONG_NAME, outcome: 'fail' }]);
+          return 1;
+        },
+      });
+      writeHistory(t.paths.history, { [LONG_ID]: 'PFPFP' });
+      await t.go();
+
+      // The files hold the whole id; only the log line is cut.
+      expect(Object.keys(readJson(t.paths.quarantine).quarantined)).toEqual([LONG_ID]);
+      const line = t.core.calls.info.find((message) => message.startsWith('Quarantined 1 flaky'));
+      expect(line).toBe(`Quarantined 1 flaky test: ${SHOWN}.`);
+    });
+
+    test('is cut where the ids that appear twice are listed', async () => {
+      const t = setup({
+        command: () => {
+          writeResults(t.paths.result, [{ name: LONG_NAME }, { name: LONG_NAME }]);
+          return 0;
+        },
+      });
+      await t.go();
+
+      expect(t.core.calls.warnings).toHaveLength(1);
+      expect(t.core.calls.warnings[0].endsWith(`entries failed: ${SHOWN}.`)).toBe(true);
+    });
+
+    test('a file name is cut the same way in the pass message', () => {
+      const file = `/w/reports/${'f'.repeat(3000)}.xml`;
+      const { message } = decideGate({
+        exitCode: 0,
+        counts: { total: 0, passed: 0, failed: 0, skipped: 0 },
+        classification: { blocking: [], flaky: [], quarantined: [] },
+        failOnFlaky: false,
+        resultFiles: [file],
+      });
+
+      expect(message).toBe(
+        `No test cases were parsed from result file "${file.slice(0, 1023)}…", so there is ` +
+          'nothing to fail on. Gate passes.'
+      );
+    });
   });
 
   test('the pass message names a result file without test cases on one line', () => {
