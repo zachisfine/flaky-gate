@@ -22,9 +22,11 @@ Add this to any workflow that runs tests:
 - name: Test with flaky gate
   uses: zachisfine/flaky-gate@v1
   with:
-    command: npm test
+    command: npx jest --reporters=default --reporters=jest-junit
     result-file: junit.xml
 ```
+
+The command has to write a JUnit XML report, and `result-file` names it. The example is Jest with the [jest-junit](https://github.com/jest-community/jest-junit) reporter (`npm install --save-dev jest-junit`), which writes `junit.xml` into the directory it runs in; a command that writes no report, such as a bare `npm test`, fails the step (`Result file "<path>/junit.xml" does not exist`). [Language support](#language-support) has the command for other frameworks.
 
 A test that fails in this run fails the step unless it is quarantined or its recorded history shows that it is flaky. That history lives in a JSON file, so flaky tests are only recognised once you [keep the state files between runs](#persisting-state-between-runs). Without them every failing test blocks, exactly as it would without flaky-gate.
 
@@ -78,8 +80,10 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 ```yaml
 - uses: zachisfine/flaky-gate@v1
   with:
-    command: npm test
+    command: npx jest --reporters=default --reporters=jest-junit
 ```
+
+`result-file` is left out here: `junit.xml`, which jest-junit writes, is one of the [locations looked at by default](#result-files).
 
 ### With PR reporting
 
@@ -96,6 +100,10 @@ jobs:
       pull-requests: write # lets the token post the report comment
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - run: pip install pytest
       - uses: zachisfine/flaky-gate@v1
         with:
           command: pytest --junitxml=results.xml
@@ -110,11 +118,14 @@ The report is then also kept in one comment on the pull request; see [PR comment
 ```yaml
 - uses: zachisfine/flaky-gate@v1
   with:
-    command: go test ./...
+    command: gotestsum --junitfile junit.xml ./...
+    result-file: junit.xml
     min-runs: '5'
     quarantine-threshold: '3'
     fail-on-flaky: 'false'
 ```
+
+`go test` writes no JUnit XML by itself; [gotestsum](https://github.com/gotestyourself/gotestsum) (`go install gotest.tools/gotestsum@latest` in an earlier step) runs it and writes the report.
 
 ---
 
@@ -161,6 +172,8 @@ Log lines, warnings and errors show the **resolved, absolute path** of `workdir`
       **/target/failsafe-reports/TEST-*.xml
 ```
 
+List only what the build writes: this example is for a build with both unit tests (Surefire) and integration tests (Failsafe), and without the Failsafe plugin its second line would match nothing and fail the step.
+
 In a pattern, `*` matches any run of characters within one path segment, `?` matches one character, and `**` as a whole segment matches any number of directories (including none). There are no other wildcards: braces, brackets and `!` are ordinary characters. `**` does not descend into `node_modules`, into directories whose name starts with a dot, or through symbolic links, and a name that starts with a dot is matched only by a segment that starts with a dot. A pattern that would have to search more than 20000 directories, or more than 256 levels deep, fails the step: make it more specific.
 
 Every entry must name at least one file written by this run. A file matched by a pattern but left over from an earlier run is left out, with a warning, as long as the same entry also matches a fresh file.
@@ -196,7 +209,7 @@ Results in several locations are merged, like the files of a `result-file` list:
     result-file: junit.xml
 ```
 
-With `pipefail`, a failing `go test` still makes the pipeline exit non-zero. That holds for the bash row only: `sh` and `cmd.exe` have no `pipefail`, so in a pipeline they report only the last command's exit status, and a crash or build failure on the left of a pipe reaches the gate as exit 0. A test command that must be piped needs bash (or a script that checks the status itself) for such a failure to fail the step. On Windows the command must be a single `cmd.exe` line: use `%VAR%`, not `$VAR`, and `set VAR=value&& cmd` instead of `VAR=value cmd` (no space before `&&`, or the space becomes part of the value). `cmd.exe /C` would run only the first line of a multi-line value, so a `command` containing a line break (for example a `command: |` block with several lines) fails the step on Windows before anything runs: join the commands with `&&`, or put them in a script and run that. Multi-line commands work with bash and sh. To use another shell on Windows, invoke it explicitly, for example `command: bash -c "..."` or `command: bash ./ci/test.sh`.
+[go-junit-report](https://github.com/jstemmer/go-junit-report) has to be installed in an earlier step (`go install github.com/jstemmer/go-junit-report/v2@latest`). With `pipefail`, a failing `go test` still makes the pipeline exit non-zero. That holds for the bash row only: `sh` and `cmd.exe` have no `pipefail`, so in a pipeline they report only the last command's exit status, and a crash or build failure on the left of a pipe reaches the gate as exit 0. A test command that must be piped needs bash (or a script that checks the status itself) for such a failure to fail the step. On Windows the command must be a single `cmd.exe` line: use `%VAR%`, not `$VAR`, and `set VAR=value&& cmd` instead of `VAR=value cmd` (no space before `&&`, or the space becomes part of the value). `cmd.exe /C` would run only the first line of a multi-line value, so a `command` containing a line break (for example a `command: |` block with several lines) fails the step on Windows before anything runs: join the commands with `&&`, or put them in a script and run that. Multi-line commands work with bash and sh. To use another shell on Windows, invoke it explicitly, for example `command: bash -c "..."` or `command: bash ./ci/test.sh`.
 
 The command writes directly to the step log: its stdout and stderr are the action's own, so the output is not captured, buffered or reformatted by the action on any runner, however long it is. Its stdin is closed (reads return end-of-file).
 
@@ -245,11 +258,13 @@ Use outputs in later steps:
 - id: gate
   uses: zachisfine/flaky-gate@v1
   with:
-    command: npm test
+    command: npx jest --reporters=default --reporters=jest-junit
 
 - if: steps.gate.outputs.flaky-count > 0
   run: echo "${{ steps.gate.outputs.flaky-count }} flaky or quarantined test(s) failed"
 ```
+
+A step like this one runs only when the gate passed. To read the outputs after a failed gate as well, start the condition with `always() &&`, as the [full workflow example](#full-workflow-example) does.
 
 ---
 
@@ -299,7 +314,7 @@ Restore the files before the gate and save them afterwards, also when the gate f
 - name: Test with flaky gate
   uses: zachisfine/flaky-gate@v1
   with:
-    command: npm test
+    command: npx jest --reporters=default --reporters=jest-junit
     result-file: junit.xml
 
 - name: Save flaky-gate state
@@ -360,6 +375,7 @@ jobs:
           node-version: '24'
           cache: 'npm'
 
+      # jest and jest-junit are devDependencies of the project
       - run: npm ci
 
       - name: Restore flaky-gate state
@@ -376,7 +392,7 @@ jobs:
         id: gate
         uses: zachisfine/flaky-gate@v1
         with:
-          command: npm test
+          command: npx jest --reporters=default --reporters=jest-junit
           result-file: junit.xml
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -400,17 +416,40 @@ jobs:
 
 ## Language support
 
-flaky-gate works with any framework that emits JUnit XML. Reports in the shape written by jest-junit, pytest, Maven Surefire, Gradle, gotestsum, go-junit-report, mocha-junit-reporter and PHPUnit (nested suites) are part of the test suite:
+flaky-gate works with any framework that can write JUnit XML. Reports in the shape written by jest-junit, pytest, Maven Surefire, Gradle, gotestsum, go-junit-report, mocha-junit-reporter and PHPUnit (nested suites) are part of the test suite.
 
-| Language              | Framework     | Command                                                |
-| --------------------- | ------------- | ------------------------------------------------------ |
-| JavaScript/TypeScript | Jest          | `jest --reporters=jest-junit`                          |
-| Python                | pytest        | `pytest --junitxml=junit.xml`                          |
-| Go                    | go-test       | `go test -v ./... 2>&1 \| go-junit-report > junit.xml` |
-| Java                  | Maven         | `mvn test` (`target/surefire-reports`, auto-detected)  |
-| Java/Kotlin           | Gradle        | `gradle test` (`build/test-results`, auto-detected)    |
-| Ruby                  | RSpec         | `rspec --format j`                                     |
-| Rust                  | cargo-nextest | `cargo nextest run`                                    |
+No framework in this table writes JUnit XML unless it is asked to, and a command that writes none fails the step. Each row gives a `command` that does write a report and the `result-file` that names it; "auto" means the file is in one of the [locations looked at by default](#result-files), so `result-file` can be left out. Paths are those of a command that runs in the repository root: with a `workdir`, put it in front of the `result-file` (see [Paths](#paths)).
+
+| Language              | Framework     | `command`                                                                          | `result-file`                    | Needs                                                                            |
+| --------------------- | ------------- | ---------------------------------------------------------------------------------- | -------------------------------- | -------------------------------------------------------------------------------- |
+| JavaScript/TypeScript | Jest          | `npx jest --reporters=default --reporters=jest-junit`                              | `junit.xml` (auto)               | the `jest-junit` package                                                         |
+| JavaScript/TypeScript | Mocha         | `npx mocha --reporter mocha-junit-reporter`                                        | `test-results.xml`               | the `mocha-junit-reporter` package                                               |
+| Python                | pytest        | `pytest --junitxml=junit.xml`                                                      | `junit.xml` (auto)               |                                                                                  |
+| Go                    | gotestsum     | `gotestsum --junitfile junit.xml ./...`                                            | `junit.xml` (auto)               | `gotestsum` installed                                                            |
+| Go                    | go test       | `go test -v ./... 2>&1 \| go-junit-report > junit.xml`                             | `junit.xml` (auto)               | `go-junit-report` installed; bash, see [the shell](#the-command-runs-in-a-shell) |
+| Java                  | Maven         | `mvn -B test`                                                                      | `target/surefire-reports` (auto) | a single-module build; otherwise `**/target/surefire-reports/TEST-*.xml`         |
+| Java/Kotlin           | Gradle        | `gradle test`                                                                      | `build/test-results` (auto)      | a single-project build; otherwise `**/build/test-results/*/TEST-*.xml`           |
+| PHP                   | PHPUnit       | `vendor/bin/phpunit --log-junit junit.xml`                                         | `junit.xml` (auto)               |                                                                                  |
+| Ruby                  | RSpec         | `bundle exec rspec --format progress --format RspecJunitFormatter --out rspec.xml` | `rspec.xml`                      | the `rspec_junit_formatter` gem                                                  |
+| Rust                  | cargo-nextest | `cargo nextest run --profile ci`                                                   | `target/nextest/ci/junit.xml`    | `cargo-nextest` installed, and the profile below in `.config/nextest.toml`       |
+
+nextest writes JUnit XML only for a profile that configures it:
+
+```toml
+[profile.ci.junit]
+path = "junit.xml"
+```
+
+Other reporters' own output formats (RSpec's `--format json`, `go test -json`, TAP) are not read: only JUnit XML is.
+
+--------------------- | ------------- | ------------------------------------------------------ |
+| JavaScript/TypeScript | Jest | `jest --reporters=jest-junit` |
+| Python | pytest | `pytest --junitxml=junit.xml` |
+| Go | go-test | `go test -v ./... 2>&1 \| go-junit-report > junit.xml` |
+| Java | Maven | `mvn test` (`target/surefire-reports`, auto-detected) |
+| Java/Kotlin | Gradle | `gradle test` (`build/test-results`, auto-detected) |
+| Ruby | RSpec | `rspec --format j` |
+| Rust | cargo-nextest | `cargo nextest run` |
 
 ---
 
@@ -508,6 +547,45 @@ So `Expected "alice" to equal "bob" at row 42` is shown as `Expected "<STR>" to 
 
 ---
 
+## History file
+
+The history is what a test did in its last runs, and nothing else. `history-file` is written by the action at the end of every run whose result files it could read:
+
+```json
+{
+  "version": 2,
+  "runs": 42,
+  "tests": {
+    "user.test::login": {
+      "lastRun": 42,
+      "outcomes": [
+        { "sha": "3f9a2c1d5e6b7a8c9d0e1f2a3b4c5d6e7f8a9b0c", "outcome": "pass" },
+        { "sha": "3f9a2c1d5e6b7a8c9d0e1f2a3b4c5d6e7f8a9b0c", "outcome": "fail" },
+        { "sha": null, "outcome": "pass" }
+      ]
+    }
+  }
+}
+```
+
+| Field                | Meaning                                                                                                                                  |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`            | Format of the file, `2`. A file with any other version is not converted: a warning names it and the history starts empty                 |
+| `runs`               | Number of runs recorded so far. A run whose result files hold no test case is not counted                                                |
+| `tests`              | One entry per [test id](#test-ids)                                                                                                       |
+| `lastRun`            | The value of `runs` when the test last passed or failed; this is how tests that no longer run are found                                  |
+| `outcomes`           | The window: the last 20 outcomes of the test, oldest first                                                                               |
+| `outcomes[].sha`     | The commit the run tested, or `null` when the event does not [identify the tested code](#which-commit-a-run-is-recorded-under)           |
+| `outcomes[].outcome` | `pass` or `fail` (a JUnit failure or error). Skips are not recorded, and neither are failure messages: they play no part in any decision |
+
+The file stays small without any maintenance: 20 outcomes per test, a test that has not passed or failed for 50 recorded runs is dropped, and at most 5000 tests are kept (see [What is recorded](#what-is-recorded)). There is nothing to edit in it by hand, and an edit can only change what the gate excuses, so treat a committed history file [like the workflow file](#alternative-committing-the-files).
+
+**Starting over.** Deleting the file resets the history, and the gate is strict again until a new one has built up: every failing test that is not quarantined blocks. With the [cache setup above](#recommended-the-actions-cache) the file lives in the cache entries, so delete those (the repository's _Actions → Caches_ page, or `gh cache list --key flaky-gate/` and `gh cache delete <id>`) on the default branch and on the branches that have their own. To forget a single test, remove its entry from `tests`. The quarantine file is separate: a test that is quarantined stays excused whatever happens to the history, until it is [removed from the quarantine](#removing-a-test-from-the-quarantine).
+
+A history file that cannot be used, or is damaged in part, never fails the step by itself; [When the step fails](#when-the-step-fails) says what happens to it.
+
+---
+
 ## Quarantine file
 
 Quarantined tests still run and are still reported; their failures just do not block (unless `fail-on-flaky` is set). The file is keyed by test id:
@@ -543,6 +621,15 @@ A quarantined test that turns into a real, permanent failure keeps being excused
 
 The file has to be [kept between runs](#persisting-state-between-runs) like the history.
 
+### Removing a test from the quarantine
+
+Delete its entry from `quarantined` (and keep the rest of the file valid JSON). Where the file lives decides how:
+
+- **Committed file** — edit it in a pull request.
+- **File in the cache** — a cache entry cannot be edited, but the file can be changed once it is restored. For one run on the default branch (whose cache every pull request starts from), add a step between the restore step and the gate that deletes the entry, for example `jq 'del(.quarantined["user.test::login"])' .flaky-gate-quarantine.json > q.json && mv q.json .flaky-gate-quarantine.json`; the save step then stores the file without it. Or start again: delete the cache entries as described under [History file](#history-file), which empties the quarantine and the history together.
+
+Removing the entry is not enough while the history still shows the test as flaky: with `update-quarantine` on, its next failure is excused by the history and puts it back. A test that has really been fixed needs no removal at all, because it is released by itself after 20 passes in a row; to make its failures block before that, remove its entry from the history file's `tests` as well.
+
 ### An unusable quarantine file
 
 A file that exists but cannot be used (it cannot be read, is not valid JSON, states a `version` other than 1, or is not an object with a `quarantined` object keyed by test id, as with `{}`, a misspelt key or ids at the top level) is ignored with a warning: no test is treated as quarantined. It is also **left exactly as it is**. Nothing is added, released or dropped in that run, flaky tests are reported as "not added", and `quarantined-count` is 0, so a typo in a hand edit cannot cost you the rest of the list. Correct the file, or delete it to start a new one.
@@ -556,6 +643,7 @@ git clone https://github.com/zachisfine/flaky-gate
 cd flaky-gate
 npm ci
 npm test               # run the Jest suite
+npm run test:coverage  # the same with coverage; fails below the thresholds
 npm run lint           # ESLint (flat config)
 npm run format         # format with Prettier (format:check only verifies)
 npm run build          # bundle dist/index.js and dist/post/index.js
@@ -564,7 +652,11 @@ npm run check-dist     # clean rebuild; fail if dist/ differs from what is commi
 
 The action runs on Node 24 (`runs.using` in `action.yml`); `.node-version` and `engines` in `package.json` track it.
 
-`dist/` is committed because GitHub runs the bundle directly. After changing anything under `src/` or bumping a dependency, run `npm run clean && npm run build` and commit the result — CI runs lint, the format check, the tests and `check-dist`, and fails when the bundle is stale. `.gitattributes` forces LF line endings so the build is identical on every platform.
+Coverage is measured over every file in `src/` and `scripts/`, none excluded, and `npm run test:coverage` fails when statements, branches, functions or lines fall below the thresholds in `package.json` (`jest.coverageThreshold`, 90% each). New code comes with tests; lowering a threshold or excluding a file is not the way to get a change through.
+
+`dist/` is committed because GitHub runs the bundle directly. After changing anything under `src/` or bumping a dependency, run `npm run clean && npm run build` and commit the result — CI runs lint, the format check, the tests with the coverage thresholds and `check-dist`, and fails when the bundle is stale.
+
+CI then runs the built action itself (`uses: ./`): once on this repository's own test suite, and once on each of the prepared cases in `tests/fixtures/dogfood` (a failure with no history, one with a flaky history, a quarantined one, `fail-on-flaky`, a command that fails with a green report, and one that writes no report). Every case is followed by a step that compares the step's outcome and outputs with what the gate had to decide (`scripts/assert-step.js`), so a bundle that passes a failure it should block, or blocks one it should excuse, fails CI. `tests/dogfood.test.js` runs the same cases locally. `.gitattributes` forces LF line endings so the build is identical on every platform.
 
 ---
 

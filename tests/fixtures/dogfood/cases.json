@@ -1,0 +1,86 @@
+[
+  {
+    "id": "deterministic",
+    "title": "a failure without a history fails the gate",
+    "report": "one-failure.xml",
+    "exitCode": 1,
+    "inputs": {},
+    "expect": {
+      "outcome": "failure",
+      "exit-code": "1",
+      "deterministic-failures": "1",
+      "flaky-count": "0",
+      "quarantined-count": "0"
+    }
+  },
+  {
+    "id": "flaky",
+    "title": "a failure of a test with a flaky history passes the gate and is quarantined",
+    "report": "one-failure.xml",
+    "exitCode": 1,
+    "inputs": {},
+    "expect": {
+      "outcome": "success",
+      "exit-code": "1",
+      "deterministic-failures": "0",
+      "flaky-count": "1",
+      "quarantined-count": "1"
+    }
+  },
+  {
+    "id": "quarantined",
+    "title": "a failure of a quarantined test passes the gate",
+    "report": "one-failure.xml",
+    "exitCode": 1,
+    "inputs": {},
+    "expect": {
+      "outcome": "success",
+      "exit-code": "1",
+      "deterministic-failures": "0",
+      "flaky-count": "1",
+      "quarantined-count": "1"
+    }
+  },
+  {
+    "id": "strict",
+    "title": "with fail-on-flaky a failure of a quarantined test fails the gate",
+    "report": "one-failure.xml",
+    "exitCode": 1,
+    "inputs": { "fail-on-flaky": "true" },
+    "expect": {
+      "outcome": "failure",
+      "exit-code": "1",
+      "deterministic-failures": "0",
+      "flaky-count": "1",
+      "quarantined-count": "1"
+    }
+  },
+  {
+    "id": "crash",
+    "title": "a command that fails although every reported test passed fails the gate",
+    "report": "all-pass.xml",
+    "exitCode": 3,
+    "inputs": {},
+    "expect": {
+      "outcome": "failure",
+      "exit-code": "3",
+      "deterministic-failures": "0",
+      "flaky-count": "0",
+      "quarantined-count": "0"
+    }
+  },
+  {
+    "id": "no-report",
+    "title": "a command that fails without writing a report fails the gate",
+    "report": "-",
+    "exitCode": 2,
+    "inputs": {},
+    "expect": {
+      "outcome": "failure",
+      "exit-code": "2",
+      "deterministic-failures": "0",
+      "flaky-count": "0",
+      "quarantined-count": "0"
+    }
+  }
+]

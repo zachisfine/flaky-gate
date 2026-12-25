@@ -6,6 +6,7 @@
   "main": "dist/index.js",
   "scripts": {
     "test": "jest",
+    "test:coverage": "jest --coverage",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -42,7 +43,27 @@
     "globals": "^17.15.1",
     "jest": "^30.5.2",
     "jest-junit": "^17.0.0",
-    "prettier": "^3.10.3"
+    "prettier": "^3.10.3",
+    "yaml": "^2.9.1"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "collectCoverageFrom": [
+      "src/**/*.js",
+      "scripts/**/*.js"
+    ],
+    "coverageReporters": [
+      "text",
+      "lcov"
+    ],
+    "coverageThreshold": {
+      "global": {
+        "statements": 90,
+        "branches": 90,
+        "functions": 90,
+        "lines": 90
+      }
+    }
   },
   "overrides": {
     "glob": "^14.0.6",

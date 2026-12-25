@@ -30,7 +30,8 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
-      - run: npm test
+      # Tests with coverage: fails below the thresholds in package.json (jest.coverageThreshold).
+      - run: npm run test:coverage
 
       - name: Verify dist/ matches a fresh build
         run: npm run check-dist
@@ -58,6 +59,11 @@ jobs:
         env:
           JEST_JUNIT_OUTPUT_FILE: junit.xml
 
+      - name: Assert the gate passed its own tests
+        run: node scripts/assert-step.js outcome=success exit-code=0 deterministic-failures=0
+        env:
+          STEP: ${{ toJSON(steps.gate) }}
+
       # Also after a failed gate: those runs are the ones the history needs.
       - name: Save flaky-gate state
         if: always() && steps.gate.outputs.exit-code != ''
@@ -67,3 +73,108 @@ jobs:
             .flaky-gate-history.json
             .flaky-gate-quarantine.json
           key: flaky-gate/${{ github.workflow }}/${{ github.job }}/${{ github.run_id }}-${{ github.run_attempt }}
+
+      # The run above only shows that the gate passes a green suite. The steps
+      # below run the built action on prepared reports and state
+      # (tests/fixtures/dogfood, the same cases as tests/dogfood.test.js) where
+      # the right answer is known, including the ones where it is to fail. Each
+      # case keeps its files under its own directory outside the workspace, so
+      # none of it reaches the cached state. Every case step may fail without
+      # ending the job; the step after it compares what it did (its outcome
+      # before continue-on-error, and its outputs) with what it had to do, and
+      # that step is the one that fails the job.
+      - name: Prepare the state of the dogfood cases
+        run: |
+          mkdir -p "$RUNNER_TEMP/dogfood"
+          cp -R tests/fixtures/dogfood/state/. "$RUNNER_TEMP/dogfood"
+
+      - name: Dogfood — a failure with no history must fail the gate
+        id: deterministic
+        continue-on-error: true
+        uses: ./
+        with:
+          command: node tests/fixtures/dogfood/emit.js one-failure.xml "$RUNNER_TEMP/dogfood/deterministic/report.xml" 1
+          result-file: ${{ runner.temp }}/dogfood/deterministic/report.xml
+          history-file: ${{ runner.temp }}/dogfood/deterministic/history.json
+          quarantine-file: ${{ runner.temp }}/dogfood/deterministic/quarantine.json
+
+      - name: Assert — a failure with no history must fail the gate
+        run: node scripts/assert-step.js outcome=failure exit-code=1 deterministic-failures=1 flaky-count=0 quarantined-count=0
+        env:
+          STEP: ${{ toJSON(steps.deterministic) }}
+
+      - name: Dogfood — a failure of a test with a flaky history must pass the gate
+        id: flaky
+        continue-on-error: true
+        uses: ./
+        with:
+          command: node tests/fixtures/dogfood/emit.js one-failure.xml "$RUNNER_TEMP/dogfood/flaky/report.xml" 1
+          result-file: ${{ runner.temp }}/dogfood/flaky/report.xml
+          history-file: ${{ runner.temp }}/dogfood/flaky/history.json
+          quarantine-file: ${{ runner.temp }}/dogfood/flaky/quarantine.json
+
+      - name: Assert — a failure of a test with a flaky history must pass the gate
+        run: node scripts/assert-step.js outcome=success exit-code=1 deterministic-failures=0 flaky-count=1 quarantined-count=1
+        env:
+          STEP: ${{ toJSON(steps.flaky) }}
+
+      - name: Dogfood — a failure of a quarantined test must pass the gate
+        id: quarantined
+        continue-on-error: true
+        uses: ./
+        with:
+          command: node tests/fixtures/dogfood/emit.js one-failure.xml "$RUNNER_TEMP/dogfood/quarantined/report.xml" 1
+          result-file: ${{ runner.temp }}/dogfood/quarantined/report.xml
+          history-file: ${{ runner.temp }}/dogfood/quarantined/history.json
+          quarantine-file: ${{ runner.temp }}/dogfood/quarantined/quarantine.json
+
+      - name: Assert — a failure of a quarantined test must pass the gate
+        run: node scripts/assert-step.js outcome=success exit-code=1 deterministic-failures=0 flaky-count=1 quarantined-count=1
+        env:
+          STEP: ${{ toJSON(steps.quarantined) }}
+
+      - name: Dogfood — with fail-on-flaky a quarantined failure must fail the gate
+        id: strict
+        continue-on-error: true
+        uses: ./
+        with:
+          command: node tests/fixtures/dogfood/emit.js one-failure.xml "$RUNNER_TEMP/dogfood/strict/report.xml" 1
+          result-file: ${{ runner.temp }}/dogfood/strict/report.xml
+          history-file: ${{ runner.temp }}/dogfood/strict/history.json
+          quarantine-file: ${{ runner.temp }}/dogfood/strict/quarantine.json
+          fail-on-flaky: 'true'
+
+      - name: Assert — with fail-on-flaky a quarantined failure must fail the gate
+        run: node scripts/assert-step.js outcome=failure exit-code=1 deterministic-failures=0 flaky-count=1 quarantined-count=1
+        env:
+          STEP: ${{ toJSON(steps.strict) }}
+
+      - name: Dogfood — a failing command whose report has no failure must fail the gate
+        id: crash
+        continue-on-error: true
+        uses: ./
+        with:
+          command: node tests/fixtures/dogfood/emit.js all-pass.xml "$RUNNER_TEMP/dogfood/crash/report.xml" 3
+          result-file: ${{ runner.temp }}/dogfood/crash/report.xml
+          history-file: ${{ runner.temp }}/dogfood/crash/history.json
+          quarantine-file: ${{ runner.temp }}/dogfood/crash/quarantine.json
+
+      - name: Assert — a failing command whose report has no failure must fail the gate
+        run: node scripts/assert-step.js outcome=failure exit-code=3 deterministic-failures=0 flaky-count=0 quarantined-count=0
+        env:
+          STEP: ${{ toJSON(steps.crash) }}
+
+      - name: Dogfood — a failing command that writes no report must fail the gate
+        id: no-report
+        continue-on-error: true
+        uses: ./
+        with:
+          command: node tests/fixtures/dogfood/emit.js - - 2
+          result-file: ${{ runner.temp }}/dogfood/no-report/report.xml
+          history-file: ${{ runner.temp }}/dogfood/no-report/history.json
+          quarantine-file: ${{ runner.temp }}/dogfood/no-report/quarantine.json
+
+      - name: Assert — a failing command that writes no report must fail the gate
+        run: node scripts/assert-step.js outcome=failure exit-code=2 deterministic-failures=0 flaky-count=0 quarantined-count=0
+        env:
+          STEP: ${{ toJSON(steps.no-report) }}
