@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "quarantined": {
+    "dogfood.checkout::applies the discount": {
+      "reason": "seeded by the self-test workflow",
+      "addedAt": "2026-01-01T00:00:00.000Z"
+    }
+  }
+}

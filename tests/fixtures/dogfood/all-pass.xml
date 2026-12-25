@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="dogfood" tests="2" failures="0" errors="0">
+  <testsuite name="dogfood.checkout" tests="2" failures="0" errors="0" skipped="0">
+    <testcase classname="dogfood.checkout" name="adds the items" time="0.004"/>
+    <testcase classname="dogfood.checkout" name="applies the discount" time="0.011"/>
+  </testsuite>
+</testsuites>

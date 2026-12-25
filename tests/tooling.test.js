@@ -76,13 +76,19 @@ describe('package.json metadata', () => {
     expect(pkg.homepage).toBe('https://github.com/zachisfine/flaky-gate#readme');
   });
 
-  test.each(['lint', 'format', 'format:check', 'clean', 'check-dist', 'build', 'test'])(
-    'defines the %s script',
-    (name) => {
-      expect(typeof pkg.scripts[name]).toBe('string');
-      expect(pkg.scripts[name].length).toBeGreaterThan(0);
-    }
-  );
+  test.each([
+    'lint',
+    'format',
+    'format:check',
+    'clean',
+    'check-dist',
+    'build',
+    'test',
+    'test:coverage',
+  ])('defines the %s script', (name) => {
+    expect(typeof pkg.scripts[name]).toBe('string');
+    expect(pkg.scripts[name].length).toBeGreaterThan(0);
+  });
 });
 
 describe('check-dist script', () => {
@@ -146,6 +152,28 @@ describe('Node version', () => {
     );
     const offenders = files.filter((file) => NODE_20.test(read(file)));
     expect(offenders).toEqual([]);
+  });
+});
+
+describe('test coverage', () => {
+  const METRICS = ['statements', 'branches', 'functions', 'lines'];
+
+  test('is measured over all of src and scripts, with no file left out', () => {
+    // The README names both directories; dropping either here would also make
+    // the global threshold easier to meet.
+    expect([...pkg.jest.collectCoverageFrom].sort()).toEqual(['scripts/**/*.js', 'src/**/*.js']);
+    expect(pkg.jest.collectCoverageFrom.filter((pattern) => pattern.startsWith('!'))).toEqual([]);
+    expect(pkg.jest.coveragePathIgnorePatterns).toBeUndefined();
+  });
+
+  test('has a threshold of at least 80% for every metric', () => {
+    const thresholds = pkg.jest.coverageThreshold.global;
+    expect(Object.keys(thresholds).sort()).toEqual([...METRICS].sort());
+    for (const metric of METRICS) expect(thresholds[metric]).toBeGreaterThanOrEqual(80);
+  });
+
+  test('the test:coverage script is the one that enforces it', () => {
+    expect(pkg.scripts['test:coverage']).toBe('jest --coverage');
   });
 });
 
@@ -227,12 +255,12 @@ describe('self-test workflow', () => {
     expect(workflow).not.toMatch(/node-version: /);
   });
 
-  test('runs lint, format check, tests and the dist check before dogfooding', () => {
+  test('runs lint, format check, tests with coverage and the dist check before dogfooding', () => {
     const order = [
       'npm ci',
       'npm run lint',
       'npm run format:check',
-      'npm test',
+      '- run: npm run test:coverage\n',
       'npm run check-dist',
       'uses: ./',
     ].map((needle) => workflow.indexOf(needle));

@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "runs": 3,
+  "tests": {
+    "dogfood.checkout::adds the items": {
+      "lastRun": 3,
+      "outcomes": [
+        { "sha": null, "outcome": "pass" },
+        { "sha": null, "outcome": "pass" },
+        { "sha": null, "outcome": "pass" }
+      ]
+    },
+    "dogfood.checkout::applies the discount": {
+      "lastRun": 3,
+      "outcomes": [
+        { "sha": null, "outcome": "pass" },
+        { "sha": null, "outcome": "fail" },
+        { "sha": null, "outcome": "pass" }
+      ]
+    }
+  }
+}
