@@ -211,6 +211,32 @@ describe('describeEvidence', () => {
       describeEvidence({ kind: 'same-commit', sha: '0123456789abcdef0123456789abcdef01234567' })
     ).toBe('passed and failed on the same commit (0123456789ab)');
   });
+
+  // The cell this text goes into is the one value of the flaky table that is
+  // not a code span.
+  test.each([
+    ['ab|c`<b>@x\n::error::y', 'abcbxerrory'],
+    ['<img src=x onerror=alert(1)>', 'imgsrcxonerr'],
+    ['[x](https://example.test) | a | b', 'xhttpsexampl'],
+    ['\u202Eabc\u200Fdef', 'abcdef'],
+    ['---', ''],
+  ])('only the letters and digits of a commit (%j) are shown', (sha, shown) => {
+    const text = describeEvidence({ kind: 'same-commit', sha });
+    expect(text).toBe(`passed and failed on the same commit (${shown})`);
+    expect(text).toMatch(/^[ A-Za-z]+\([0-9A-Za-z]{0,12}\)$/);
+  });
+
+  test.each([[undefined], [null]])('a commit of %s is shown as nothing', (sha) => {
+    expect(describeEvidence({ kind: 'same-commit', sha })).toBe(
+      'passed and failed on the same commit ()'
+    );
+  });
+
+  test('a commit that is not text is shown by its letters and digits', () => {
+    expect(describeEvidence({ kind: 'same-commit', sha: 1234567 })).toBe(
+      'passed and failed on the same commit (1234567)'
+    );
+  });
 });
 
 describe('classifyRun', () => {

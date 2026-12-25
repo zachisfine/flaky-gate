@@ -1,6 +1,7 @@
 'use strict';
 
 const { describeEvidence } = require('./detect');
+const { singleLine, truncate } = require('./sanitize');
 
 /**
  * Report generation: markdown for the GitHub step summary and the PR comment.
@@ -8,17 +9,55 @@ const { describeEvidence } = require('./detect');
  * Every number comes from the same values as the action outputs, and the
  * quarantine sections describe what was actually written to the quarantine
  * file in this run.
+ *
+ * Test ids and failure messages are not written by the workflow author, so
+ * each of them is shown through `code` and nothing else: as an inline code
+ * span, in which markdown, HTML, links, images, @mentions and issue references
+ * are all plain text. (The commit in the evidence of a flaky test comes from
+ * the history file; ./detect reduces it to letters and digits.)
+ *
+ * The report is bounded: every list shows at most MAX_LISTED entries, and an
+ * id or a message at most MAX_VALUE_LENGTH characters. Its largest possible
+ * size is well below what a step summary (1 MiB) and a PR comment (65536
+ * characters) can hold.
  */
 
+/** Entries shown per list; the rest is counted in an "...and N more" line. */
 const MAX_LISTED = 25;
 
-/** A test id as inline code that cannot break a list or a table. */
-function code(text) {
-  const clean = String(text)
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/`/g, "'")
-    .replace(/\|/g, '\\|');
-  return `\`${clean}\``;
+/** Longest test id or failure message shown. */
+const MAX_VALUE_LENGTH = 200;
+
+/** Shown for a value with nothing in it: an empty code span is not one. */
+const EMPTY = '(empty)';
+
+/**
+ * A pipe inside a table cell has to be escaped, also within a code span. The
+ * backslashes in front of it are part of what the table reads: an odd number
+ * of them would escape each other and leave the pipe to end the cell, so one
+ * more is added to make the number even.
+ */
+function escapeTablePipes(text) {
+  return text.replace(
+    /(\\*)\|/g,
+    (_, slashes) => `${slashes}${slashes.length % 2 === 1 ? '\\' : ''}\\|`
+  );
+}
+
+/**
+ * An untrusted value as an inline code span that cannot be left from inside.
+ *
+ * Line breaks and control characters become spaces, so the value stays on its
+ * line; it is cut to MAX_VALUE_LENGTH; a backtick, the only character that
+ * could end the span, becomes an apostrophe. With `table` set the result is
+ * also safe as the content of a table cell.
+ *
+ * @param {unknown} text
+ * @param {{table?: boolean}} [options]
+ */
+function code(text, { table = false } = {}) {
+  const clean = truncate(singleLine(text), MAX_VALUE_LENGTH).replace(/`/g, "'") || EMPTY;
+  return `\`${table ? escapeTablePipes(clean) : clean}\``;
 }
 
 function listSection(lines, title, intro, items, render) {
@@ -31,7 +70,7 @@ function listSection(lines, title, intro, items, render) {
 }
 
 function withMessage({ testId, message }) {
-  return message ? `${code(testId)}: ${message}` : code(testId);
+  return singleLine(message) ? `${code(testId)}: ${code(message)}` : code(testId);
 }
 
 /**
@@ -98,7 +137,9 @@ function buildReport({
           : quarantineUnusable
             ? 'not added (the quarantine file could not be used and was left as it is)'
             : 'not added (the quarantine file was not written)';
-      lines.push(`| ${code(f.testId)} | ${describeEvidence(f.evidence)} | ${state} |`);
+      lines.push(
+        `| ${code(f.testId, { table: true })} | ${describeEvidence(f.evidence)} | ${state} |`
+      );
     }
     if (flaky.length > MAX_LISTED) lines.push(`| ...and ${flaky.length - MAX_LISTED} more | | |`);
     lines.push('');
@@ -117,17 +158,17 @@ function buildReport({
     'Released from quarantine',
     'Every recorded run in the history window of these tests passed.',
     released,
-    code
+    (testId) => code(testId)
   );
   listSection(
     lines,
     'Dropped from quarantine',
     'These tests have not been part of the results for a long time.',
     expired,
-    code
+    (testId) => code(testId)
   );
 
   return lines.join('\n');
 }
 
-module.exports = { buildReport };
+module.exports = { buildReport, code, MAX_LISTED, MAX_VALUE_LENGTH };
