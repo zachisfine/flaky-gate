@@ -9,7 +9,7 @@
 const { main, runContext } = require('../src/index');
 
 function makeCore() {
-  return { failed: [], setFailed: jest.fn() };
+  return { setFailed: jest.fn() };
 }
 
 function makeDeps(overrides = {}) {

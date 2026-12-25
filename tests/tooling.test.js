@@ -158,8 +158,10 @@ describe('Node version', () => {
 describe('test coverage', () => {
   const METRICS = ['statements', 'branches', 'functions', 'lines'];
 
-  test('is measured over all of src, with no file left out', () => {
-    expect(pkg.jest.collectCoverageFrom).toEqual(expect.arrayContaining(['src/**/*.js']));
+  test('is measured over all of src and scripts, with no file left out', () => {
+    // The README names both directories; dropping either here would also make
+    // the global threshold easier to meet.
+    expect([...pkg.jest.collectCoverageFrom].sort()).toEqual(['scripts/**/*.js', 'src/**/*.js']);
     expect(pkg.jest.collectCoverageFrom.filter((pattern) => pattern.startsWith('!'))).toEqual([]);
     expect(pkg.jest.coveragePathIgnorePatterns).toBeUndefined();
   });
