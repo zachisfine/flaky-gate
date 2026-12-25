@@ -12,11 +12,12 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const { MARKER } = require('../src/comment');
 
 const ENTRY = path.resolve(__dirname, '..', 'src', 'post.js');
+const MAIN_ENTRY = path.resolve(__dirname, '..', 'src', 'index.js');
 const POST_TIMEOUT_MS = 30000;
 const TOKEN = 'ghs_e2e_fake_token_value';
 const REPORT = '## Flaky Gate Report\n\n- `s::bad`: `boom`';
@@ -93,6 +94,38 @@ function runPost({ token = TOKEN, report = REPORT, event, env: extraEnv = {} } =
 
 const PULL_REQUEST_EVENT = { pull_request: { number: 12 } };
 
+/**
+ * Run the main step with a test command that exits with 2 and writes no
+ * results, and return the report it saved for the post step.
+ */
+function reportOfCrashedMainStep() {
+  const state = path.join(tmp, 'github-state');
+  fs.writeFileSync(state, '');
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !/^(INPUT_|STATE_|GITHUB_|GH_)/i.test(name))
+  );
+  Object.assign(env, {
+    INPUT_COMMAND: 'exit 2',
+    INPUT_WORKDIR: tmp,
+    'INPUT_RESULT-FILE': path.join(tmp, 'junit.xml'),
+    'INPUT_HISTORY-FILE': path.join(tmp, 'history.json'),
+    'INPUT_QUARANTINE-FILE': path.join(tmp, 'quarantine.json'),
+    GITHUB_STATE: state,
+  });
+  const main = spawnSync(process.execPath, [MAIN_ENTRY], {
+    cwd: tmp,
+    env,
+    encoding: 'utf8',
+    timeout: POST_TIMEOUT_MS,
+  });
+  expect(main.status).toBe(1);
+  const [, delimiter] = fs.readFileSync(state, 'utf8').match(/^report<<(.+)$/m);
+  const lines = fs.readFileSync(state, 'utf8').split(/\r?\n/);
+  return lines
+    .slice(lines.indexOf(`report<<${delimiter}`) + 1, lines.indexOf(delimiter))
+    .join('\n');
+}
+
 describe('post step entry point', () => {
   test('creates the comment through the API of the instance the job runs on', async () => {
     respond = ({ method }) =>
@@ -139,6 +172,37 @@ describe('post step entry point', () => {
       'GET /api/v3/repos/octo/widgets/issues/12/comments?per_page=100&page=1',
       'PATCH /api/v3/repos/octo/widgets/issues/comments/6',
     ]);
+  });
+
+  test('a main step that failed before it had results replaces the comment of a green run', async () => {
+    const report = reportOfCrashedMainStep();
+    expect(report).toMatch(
+      /^## Flaky Gate Report\n\n\*\*Gate failed\.\*\* The test command exited 2\.\n\n- `Result file /
+    );
+
+    respond = ({ method }) =>
+      method === 'GET'
+        ? {
+            status: 200,
+            body: [
+              {
+                id: 6,
+                body: `${MARKER}\n## Flaky Gate Report\n\n**Gate passed.** The test command exited 0.`,
+                user: { login: 'github-actions[bot]', type: 'Bot' },
+                author_association: 'NONE',
+              },
+            ],
+          }
+        : { status: 200, body: { id: 6 } };
+    const r = await runPost({ report, event: PULL_REQUEST_EVENT });
+
+    expect(r.status).toBe(0);
+    expect(r.log).toContain('Updated the flaky-gate report comment on pull request #12.');
+    expect(requests.map((q) => `${q.method} ${q.url}`)).toEqual([
+      'GET /api/v3/repos/octo/widgets/issues/12/comments?per_page=100&page=1',
+      'PATCH /api/v3/repos/octo/widgets/issues/comments/6',
+    ]);
+    expect(requests[1].body).toEqual({ body: `${MARKER}\n${report}` });
   });
 
   // The API answers a create or an update with the whole comment. Left unread,

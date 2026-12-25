@@ -53,7 +53,7 @@ A test that fails in this run fails the step unless it is quarantined or its rec
 2. **Parses results** — one outcome per test for this run: pass, fail (a failure or an error) or skipped
 3. **Tracks history** — appends the outcome and the commit it was seen on to a bounded per-test window in a JSON file
 4. **Classifies the tests that failed in this run** — quarantined, flaky by history, or blocking
-5. **Gates** — any blocking failure fails the step; flaky and quarantined failures are reported but do not block
+5. **Gates** — any blocking failure fails the step; flaky and quarantined failures are reported but do not block, unless `fail-on-flaky` is set
 6. **Maintains the quarantine** — newly detected flaky tests are added, and tests that have been stable for a whole window are released
 
 Only tests that ran in this run are considered: what an older run recorded about a test that has since been fixed, deleted or renamed never fails or excuses anything. See [How detection works](#how-detection-works).
@@ -231,13 +231,15 @@ Besides blocking test failures (and flaky or quarantined failures when `fail-on-
 - **`result-format` is not supported.**
 - **`min-runs` or `quarantine-threshold` is not a whole number of at least 1** — the step fails before the command runs instead of quietly using a different rule.
 - **`update-quarantine` or `fail-on-flaky` is not [a true or false value](#true-or-false-inputs)** — the step fails before the command runs.
-- **The history or quarantine file cannot be written.** The error names the file and the input it came from (`Could not write quarantine file "<path>" (input "quarantine-file"): ...`). The two files are written independently and the report comes after both attempts, so a quarantine file that cannot be written does not cost the run's history, its outputs, the summary or the PR comment.
+- **The history or quarantine file cannot be written.** The error names the file and the input it came from (`Could not write quarantine file "<path>" (input "quarantine-file"): ...`). The two files are written independently and the report comes after both attempts, so a quarantine file that cannot be written does not cost the run's history, its outputs, the summary or the PR comment. The report lists the failed write among the reasons the gate failed.
 
 A history or quarantine file that exists but cannot be used (unreadable, not valid JSON, another format version, no `quarantined` object) does not fail the step by itself: a warning names the file, it is treated as empty, and so no test is excused because of it. An unusable history file is replaced by this run's history; an unusable [quarantine file](#quarantine-file) is left untouched.
 
 A history file that is only damaged in part (an entry that is not an object, an outcome that is neither `pass` nor `fail`, a run counter that is not a number) is not thrown away: a warning says what was wrong and names the first tests affected, the entries that can be read are used, and the file is rewritten from them. The same file always gives the same result.
 
 A non-zero exit that _is_ explained by failing tests is handled by the classification described in [How detection works](#how-detection-works).
+
+Whatever the step fails for, the reason is in its error annotation and in the [report](#report).
 
 ---
 
@@ -250,7 +252,7 @@ A non-zero exit that _is_ explained by failing tests is handled by the classific
 | `flaky-count`            | Tests that failed in this run and do not block the gate: flaky by history, or quarantined             |
 | `quarantined-count`      | Entries in the quarantine file after this run, whether or not those tests ran                         |
 
-All four outputs are set on every run, including when the step fails. Every test that failed in this run is counted in exactly one of `deterministic-failures` and `flaky-count`; a test that passed or was skipped is counted in neither. The step summary shows the same numbers.
+All four outputs are set on every run, including when the step fails. Every test that failed in this run is counted in exactly one of `deterministic-failures` and `flaky-count`; a test that passed or was skipped is counted in neither. The [report](#report) of a run that got as far as its results shows the same numbers.
 
 Use outputs in later steps:
 
@@ -268,9 +270,22 @@ A step like this one runs only when the gate passed. To read the outputs after a
 
 ---
 
+## Report
+
+Every run writes its report to the job summary and to the step log, whether the step passes or fails.
+
+- **The verdict comes first.** The report opens with **Gate passed.** or **Gate failed.** and with how the test command ended: `exited 1`, `was terminated by a signal without an exit code`, or `was not run`.
+- **A failed gate gives every reason.** Under the verdict is one line for each reason the step failed, in the words of its error annotations: blocking failures, flaky or quarantined failures under `fail-on-flaky`, a non-zero exit that no failing test explains, a history or quarantine file that could not be written.
+- **Then the results.** The counts of the run and the tests that failed in it, listed as blocking, flaky and quarantined. The flaky and quarantined lists say whether these failures fail the gate, which depends on `fail-on-flaky`.
+- **A step that fails early still reports.** When the step fails before it has results it can use (an invalid input, a command that cannot be started, a result file that is missing, stale, unreadable or not a usable report; see [When the step fails](#when-the-step-fails)), the report is short: the verdict, how the command ended and the reason, with a line saying that there are no counts. The job summary of such a step is not empty, and the [PR comment](#pr-comment) is replaced by this report instead of staying as an earlier run left it.
+
+A job summary file that cannot be written is a warning in the log; the report still goes to the log and to the PR comment.
+
+---
+
 ## PR comment
 
-Every run writes its report to the job summary. With `github-token` set, a run triggered by a pull request also keeps the report in a comment on that pull request:
+With `github-token` set, a run triggered by a pull request also keeps its [report](#report) in a comment on that pull request:
 
 ```yaml
 permissions:
@@ -280,15 +295,15 @@ permissions:
 
 - **Permission.** The token has to be allowed to comment: `pull-requests: write` (or `issues: write`) in the `permissions` of the job or the workflow. When a workflow sets `permissions`, everything it does not list is off, so list `contents: read` as well for the checkout. A fine-grained personal access token or a GitHub App token needs "Pull requests: write" on the repository.
 - **Only the input is used.** Without `github-token` no comment is posted and no request is made, also when the job has a `GITHUB_TOKEN` in its environment for another tool.
-- **Pull requests only.** On any event whose payload has no pull request (`push`, `schedule`, `workflow_dispatch`, ...) the comment is skipped and the log says so. It is also skipped when the main step ended before it had a report (an invalid input, for example).
+- **Pull requests only.** On any event whose payload has no pull request (`push`, `schedule`, `workflow_dispatch`, ...) the comment is skipped and the log says so. It is also skipped, and the log says so, when the main step left no report for the post step: it was stopped before its end (a cancelled job or a timeout, for example), or it could not save the report, which its own log then says. A step that fails, however early, does leave one.
 - **One comment, kept up to date.** The first run posts the comment; every later run on the same pull request, re-runs included, replaces its content instead of adding another. The comment is recognised by a hidden marker on its first line (`<!-- flaky-gate:report -->`) together with its author: only a comment written by a bot account (the `GITHUB_TOKEN` and GitHub App tokens post as one) or by the repository's owner, a member of its organisation or a collaborator (a personal access token posts as its owner) is updated. A comment that someone else starts with the marker is left alone, so the report never ends up in a comment an outside contributor can edit. All jobs that use the action on a pull request share that one comment, so with several jobs or a matrix it shows the report of the job that finished last; each job's own report is always in its job summary. To have a comment only from one job, pass `github-token` in that job only.
 - **Dependabot.** For a pull request opened by Dependabot the `GITHUB_TOKEN` is read-only by default, but only by default: the `permissions` block above raises it, so with `pull-requests: write` in the workflow these pull requests get the comment like any other. Without it the step logs a warning that names the permission.
 - **Pull requests from forks.** For these the `GITHUB_TOKEN` of a `pull_request` run is read-only whatever `permissions` asks for, so the comment cannot be posted. (The one exception is a private repository whose Actions settings send write tokens to workflows from fork pull requests.) The step logs one warning that says so, and the gate itself is not affected. Do not switch the workflow to `pull_request_target` to get a token that can write: that event runs with the base repository's secrets, and a test command that then checks out and runs the pull request's code hands them to it. The job summary works for every pull request.
 - **Never fails the job.** The comment is posted in the action's post step. Whatever goes wrong there (missing permission, rate limit, network error, an API that cannot be reached) is a single warning in the log; it changes neither the step's result nor its outputs.
 - **GitHub Enterprise.** Requests go to the API of the instance the job runs on (`GITHUB_API_URL`, set by the runner), so GitHub Enterprise Server and GHE.com work without configuration. The token is sent nowhere else.
-- **Size.** A comment can hold 65536 characters. The report is bounded well below that: each list shows at most 25 tests and each test id and message at most 200 characters, with a count of the rest. Should a report still be too long, the comment is cut at the end of a line and says that the job summary has all of it.
+- **Size.** A comment can hold 65536 characters. The report is bounded well below that: it shows at most 10 reasons for a failed gate, each cut at 1000 characters, and each list shows at most 25 tests and each test id and message at most 200 characters, with a count of the rest. The error annotations of the step carry the reasons in full. Should a report still be too long, the comment is cut at the end of a line and says that the job summary has all of it.
 
-Test ids and failure messages come from the code under test, so the report shows each of them as inline code and nothing else: HTML, links, images, `@mentions` and issue references in them are plain text, a line break, a control character or a bidirectional control (marks, overrides, isolates) becomes a space, and a backtick is shown as an apostrophe. The same values are written to the step log on one line each, so a test name cannot start a line that the runner would read as a workflow command (`::error::`, `::add-mask::`, ...). The older form of a command, `##[error]` and the like, is read by the runner wherever it stands in a line, so in the log every `##[` from these values is written `# #[`; the job summary and the comment show the text as it is.
+Test ids and failure messages come from the code under test, and the reasons for a failed gate quote them along with paths and input values, so the report shows each of these as inline code and nothing else: HTML, links, images, `@mentions` and issue references in them are plain text, a line break, a control character or a bidirectional control (marks, overrides, isolates) becomes a space, and a backtick is shown as an apostrophe. The same values are written to the step log on one line each, so a test name cannot start a line that the runner would read as a workflow command (`::error::`, `::add-mask::`, ...). The older form of a command, `##[error]` and the like, is read by the runner wherever it stands in a line, so in the log every `##[` from these values is written `# #[`; the job summary and the comment show the text as it is.
 
 ---
 
