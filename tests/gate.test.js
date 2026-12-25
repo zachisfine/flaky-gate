@@ -3399,7 +3399,8 @@ describe('text from the results in the log', () => {
   const onPosix = process.platform === 'win32' ? describe.skip : describe;
 
   onPosix('a result file whose name has a line break in it', () => {
-    const fileName = `a\n${FORGED}.xml`;
+    const fileName = `a\n${FORGED} ##[error]forged too.xml`;
+    const shownName = `a ${FORGED} # #[error]forged too.xml`;
 
     function setupWithHostileFile(cases, exitCode = 0) {
       const dir = path.join(tmp, 'reports');
@@ -3419,7 +3420,7 @@ describe('text from the results in the log', () => {
 
       expect(t.core.calls.failed).toEqual([]);
       const line = t.core.calls.info.find((message) => message.startsWith('Parsed 1 tests from'));
-      expect(line).toBe(`Parsed 1 tests from ${path.join(tmp, 'reports', `a ${FORGED}.xml`)}`);
+      expect(line).toBe(`Parsed 1 tests from ${path.join(tmp, 'reports', shownName)}`);
       expectNoForgedLine(t.core);
     });
 
@@ -3428,7 +3429,7 @@ describe('text from the results in the log', () => {
       await t.go();
 
       expect(t.core.calls.failed).toEqual([]);
-      const shown = path.join(tmp, 'reports', `a ${FORGED}.xml`);
+      const shown = path.join(tmp, 'reports', shownName);
       expect(t.core.calls.warnings).toEqual([`No test cases parsed from result file "${shown}".`]);
       expect(t.core.calls.info[t.core.calls.info.length - 1]).toBe(
         `No test cases were parsed from result file "${shown}", so there is nothing to fail on. ` +
@@ -3443,6 +3444,9 @@ describe('text from the results in the log', () => {
 
       expect(t.core.calls.failed).toHaveLength(1);
       expect(t.core.calls.failed[0]).not.toMatch(/[\r\n]/);
+      expect(t.core.calls.failed[0]).toContain(
+        `result file "${path.join(tmp, 'reports', shownName)}"`
+      );
       expectNoForgedLine(t.core);
     });
   });
