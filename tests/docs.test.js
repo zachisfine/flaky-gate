@@ -530,6 +530,26 @@ describe('README links', () => {
     expect(paragraphs.filter((text) => text.includes('.gitattributes'))).toEqual(bundle);
   });
 
+  test('the coverage figure in the text is the threshold in package.json', () => {
+    const thresholds = JSON.parse(read('package.json')).jest.coverageThreshold.global;
+    const values = [...new Set(Object.values(thresholds))];
+    // "N% each" only makes sense while the four thresholds are the same.
+    expect(Object.keys(thresholds).sort()).toEqual([
+      'branches',
+      'functions',
+      'lines',
+      'statements',
+    ]);
+    expect(values).toHaveLength(1);
+
+    const coverage = section('Development')
+      .split('\n\n')
+      .filter((text) => text.includes('jest.coverageThreshold'));
+    expect(coverage).toHaveLength(1);
+    expect(coverage[0]).toContain(`(\`jest.coverageThreshold\`, ${values[0]}% each)`);
+    expect(coverage[0].match(/\d+(?:\.\d+)?%/g)).toEqual([`${values[0]}%`]);
+  });
+
   test('every file the README points into exists', () => {
     for (const file of [
       'LICENSE',

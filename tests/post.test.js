@@ -24,8 +24,22 @@ function makeDeps(overrides = {}) {
 }
 
 describe('main', () => {
-  test('requiring the module does not start the post step', () => {
-    expect(typeof main).toBe('function');
+  test('requiring the module does not start the post step', async () => {
+    // A post step that started here would fail to load the toolkit (Jest does
+    // not run the dynamic import) and say so on the console.
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let loaded;
+      jest.isolateModules(() => {
+        loaded = require('../src/post');
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(typeof loaded.main).toBe('function');
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test('hands the toolkit, fetch and the environment to the comment logic', async () => {
