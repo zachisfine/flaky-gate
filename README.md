@@ -420,18 +420,18 @@ flaky-gate works with any framework that can write JUnit XML. Reports in the sha
 
 No framework in this table writes JUnit XML unless it is asked to, and a command that writes none fails the step. Each row gives a `command` that does write a report and the `result-file` that names it; "auto" means the file is in one of the [locations looked at by default](#result-files), so `result-file` can be left out. Paths are those of a command that runs in the repository root: with a `workdir`, put it in front of the `result-file` (see [Paths](#paths)).
 
-| Language              | Framework     | `command`                                                                          | `result-file`                    | Needs                                                                            |
-| --------------------- | ------------- | ---------------------------------------------------------------------------------- | -------------------------------- | -------------------------------------------------------------------------------- |
-| JavaScript/TypeScript | Jest          | `npx jest --reporters=default --reporters=jest-junit`                              | `junit.xml` (auto)               | the `jest-junit` package                                                         |
-| JavaScript/TypeScript | Mocha         | `npx mocha --reporter mocha-junit-reporter`                                        | `test-results.xml`               | the `mocha-junit-reporter` package                                               |
-| Python                | pytest        | `pytest --junitxml=junit.xml`                                                      | `junit.xml` (auto)               |                                                                                  |
-| Go                    | gotestsum     | `gotestsum --junitfile junit.xml ./...`                                            | `junit.xml` (auto)               | `gotestsum` installed                                                            |
-| Go                    | go test       | `go test -v ./... 2>&1 \| go-junit-report > junit.xml`                             | `junit.xml` (auto)               | `go-junit-report` installed; bash, see [the shell](#the-command-runs-in-a-shell) |
-| Java                  | Maven         | `mvn -B test`                                                                      | `target/surefire-reports` (auto) | a single-module build; otherwise `**/target/surefire-reports/TEST-*.xml`         |
-| Java/Kotlin           | Gradle        | `gradle test`                                                                      | `build/test-results` (auto)      | a single-project build; otherwise `**/build/test-results/*/TEST-*.xml`           |
-| PHP                   | PHPUnit       | `vendor/bin/phpunit --log-junit junit.xml`                                         | `junit.xml` (auto)               |                                                                                  |
-| Ruby                  | RSpec         | `bundle exec rspec --format progress --format RspecJunitFormatter --out rspec.xml` | `rspec.xml`                      | the `rspec_junit_formatter` gem                                                  |
-| Rust                  | cargo-nextest | `cargo nextest run --profile ci`                                                   | `target/nextest/ci/junit.xml`    | `cargo-nextest` installed, and the profile below in `.config/nextest.toml`       |
+| Language              | Framework     | `command`                                                                          | `result-file`                               | Needs                                                                            |
+| --------------------- | ------------- | ---------------------------------------------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
+| JavaScript/TypeScript | Jest          | `npx jest --reporters=default --reporters=jest-junit`                              | `junit.xml` (auto)                          | the `jest-junit` package                                                         |
+| JavaScript/TypeScript | Mocha         | `npx mocha --reporter mocha-junit-reporter`                                        | `test-results.xml`                          | the `mocha-junit-reporter` package                                               |
+| Python                | pytest        | `pytest --junitxml=junit.xml`                                                      | `junit.xml` (auto)                          |                                                                                  |
+| Go                    | gotestsum     | `gotestsum --junitfile junit.xml ./...`                                            | `junit.xml` (auto)                          | `gotestsum` installed                                                            |
+| Go                    | go test       | `go test -v ./... 2>&1 \| go-junit-report > junit.xml`                             | `junit.xml` (auto)                          | `go-junit-report` installed; bash, see [the shell](#the-command-runs-in-a-shell) |
+| Java                  | Maven         | `mvn -B test`                                                                      | `target/surefire-reports/TEST-*.xml` (auto) | a single-module build; otherwise `**/target/surefire-reports/TEST-*.xml`         |
+| Java/Kotlin           | Gradle        | `gradle test`                                                                      | `build/test-results/*/TEST-*.xml` (auto)    | a single-project build; otherwise `**/build/test-results/*/TEST-*.xml`           |
+| PHP                   | PHPUnit       | `vendor/bin/phpunit --log-junit junit.xml`                                         | `junit.xml` (auto)                          |                                                                                  |
+| Ruby                  | RSpec         | `bundle exec rspec --format progress --format RspecJunitFormatter --out rspec.xml` | `rspec.xml`                                 | the `rspec_junit_formatter` gem                                                  |
+| Rust                  | cargo-nextest | `cargo nextest run --profile ci`                                                   | `target/nextest/ci/junit.xml`               | `cargo-nextest` installed, and the profile below in `.config/nextest.toml`       |
 
 nextest writes JUnit XML only for a profile that configures it:
 
@@ -441,15 +441,6 @@ path = "junit.xml"
 ```
 
 Other reporters' own output formats (RSpec's `--format json`, `go test -json`, TAP) are not read: only JUnit XML is.
-
---------------------- | ------------- | ------------------------------------------------------ |
-| JavaScript/TypeScript | Jest | `jest --reporters=jest-junit` |
-| Python | pytest | `pytest --junitxml=junit.xml` |
-| Go | go-test | `go test -v ./... 2>&1 \| go-junit-report > junit.xml` |
-| Java | Maven | `mvn test` (`target/surefire-reports`, auto-detected) |
-| Java/Kotlin | Gradle | `gradle test` (`build/test-results`, auto-detected) |
-| Ruby | RSpec | `rspec --format j` |
-| Rust | cargo-nextest | `cargo nextest run` |
 
 ---
 
@@ -654,9 +645,9 @@ The action runs on Node 24 (`runs.using` in `action.yml`); `.node-version` and `
 
 Coverage is measured over every file in `src/` and `scripts/`, none excluded, and `npm run test:coverage` fails when statements, branches, functions or lines fall below the thresholds in `package.json` (`jest.coverageThreshold`, 90% each). New code comes with tests; lowering a threshold or excluding a file is not the way to get a change through.
 
-`dist/` is committed because GitHub runs the bundle directly. After changing anything under `src/` or bumping a dependency, run `npm run clean && npm run build` and commit the result — CI runs lint, the format check, the tests with the coverage thresholds and `check-dist`, and fails when the bundle is stale.
+`dist/` is committed because GitHub runs the bundle directly. After changing anything under `src/` or bumping a dependency, run `npm run clean && npm run build` and commit the result — CI runs lint, the format check, the tests with the coverage thresholds and `check-dist`, and fails when the bundle is stale. `.gitattributes` forces LF line endings so the build is identical on every platform.
 
-CI then runs the built action itself (`uses: ./`): once on this repository's own test suite, and once on each of the prepared cases in `tests/fixtures/dogfood` (a failure with no history, one with a flaky history, a quarantined one, `fail-on-flaky`, a command that fails with a green report, and one that writes no report). Every case is followed by a step that compares the step's outcome and outputs with what the gate had to decide (`scripts/assert-step.js`), so a bundle that passes a failure it should block, or blocks one it should excuse, fails CI. `tests/dogfood.test.js` runs the same cases locally. `.gitattributes` forces LF line endings so the build is identical on every platform.
+CI then runs the built action itself (`uses: ./`): once on this repository's own test suite, and once on each of the prepared cases in `tests/fixtures/dogfood` (a failure with no history, one with a flaky history, a quarantined one, `fail-on-flaky`, a command that fails with a green report, and one that writes no report). Every case is followed by a step that compares the step's outcome and outputs with what the gate had to decide (`scripts/assert-step.js`), so a bundle that passes a failure it should block, or blocks one it should excuse, fails CI. `tests/dogfood.test.js` runs the same cases locally.
 
 ---
 

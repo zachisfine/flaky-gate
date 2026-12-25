@@ -66,6 +66,62 @@ function tableRows(text) {
 
 const unquote = (cell) => cell.replace(/^`|`$/g, '');
 
+/** `text` without its fenced code blocks, which may hold anything. */
+const withoutCode = (text) => text.replace(/^```[\s\S]*?^```$/gm, '');
+
+const DELIMITER_ROW = /^\|( :?-+:? \|)+$/;
+
+/**
+ * The tables in `text`, each as its lines, and what is wrong with them: a
+ * table needs a header and a delimiter row, and a row that has lost its
+ * leading "|" (or the table its header) shows up as plain text.
+ */
+function tablesOf(text) {
+  const lines = withoutCode(text).split('\n');
+  const tables = [];
+  const problems = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('|')) {
+      if (i > 0 && lines[i - 1].startsWith('|')) tables[tables.length - 1].push(line);
+      else tables.push([line]);
+    } else if (/^[-:]+ ?\|/.test(line) || /`\s*\|\s*$/.test(line)) {
+      // The rest of a delimiter row, or of a row of cells.
+      problems.push(`not part of a table: ${line}`);
+    }
+  }
+  for (const table of tables) {
+    if (table.length < 3 || DELIMITER_ROW.test(table[0]) || !DELIMITER_ROW.test(table[1])) {
+      problems.push(`no header and delimiter row: ${table[0]}`);
+    }
+    const width = (row) => row.slice(1, -1).split(/(?<!\\)\|/).length;
+    for (const row of table) {
+      if (!row.endsWith('|') || width(row) !== width(table[0])) {
+        problems.push(`not as wide as its header: ${row}`);
+      }
+    }
+  }
+  return { tables, problems };
+}
+
+/** Commands the README once recommended that write no JUnit XML, or hide the test output. */
+function unusableCommands(text) {
+  const found = [];
+  for (const [index, line] of text.split('\n').entries()) {
+    const at = (what) => found.push(`line ${index + 1}: ${what}`);
+    // "-f j" and "--format j" pick RSpec's JSON formatter.
+    if (/\brspec\b[^|\n]*(--format|-f) j(son)?\b/.test(line)) at('rspec with the JSON formatter');
+    if (/cargo nextest run(?! --profile \w)/.test(line)) at('cargo nextest run without a profile');
+    // jest-junit as the only reporter drops the output a person reads.
+    if (/--reporters=jest-junit\b/.test(line) && !/--reporters=default\b/.test(line)) {
+      at('jest-junit without the default reporter');
+    }
+    // Without a result file next to it, as the old table had it.
+    if (/`mvn test` \(/.test(line)) at('mvn test without a result file');
+  }
+  return found;
+}
+
 /** Every step of the README examples that uses the action, with the line of its block. */
 function gateSteps() {
   const found = [];
@@ -276,9 +332,9 @@ describe('README tables', () => {
     test('a file marked "auto" is in an auto-detected location, and no other is', () => {
       for (const row of rows) {
         const [, file, auto] = row.resultFile.match(/^`([^`]+)`( \(auto\))?$/);
-        const detected = autoDetected.some(
-          (location) => location === file || location.startsWith(`${file}/`)
-        );
+        // The cell is a value for the input, so it is the location itself:
+        // the folder the reports are in is not something `result-file` takes.
+        const detected = autoDetected.includes(file);
         expect({ framework: row.framework, file, detected }).toEqual({
           framework: row.framework,
           file,
@@ -305,6 +361,80 @@ describe('README tables', () => {
       expect(byFramework.Jest.command).toContain('--reporters=jest-junit');
       expect(readme).toContain('[profile.ci.junit]\npath = "junit.xml"');
     });
+
+    test('the section has that one table and no remains of another', () => {
+      const { tables, problems } = tablesOf(section('Language support'));
+      expect(problems).toEqual([]);
+      expect(tables).toHaveLength(1);
+      // Header, delimiter row and the rows the other tests look at.
+      expect(tables[0]).toHaveLength(rows.length + 2);
+    });
+
+    test('a result file is a file or a pattern for files, never the folder they are in', () => {
+      for (const row of rows) {
+        const file = row.resultFile.match(/^`([^`]+)`/)[1];
+        expect({ framework: row.framework, file, named: /\.xml$/.test(file) }).toEqual({
+          framework: row.framework,
+          file,
+          named: true,
+        });
+      }
+      const byFramework = Object.fromEntries(rows.map((row) => [row.framework, row]));
+      expect(byFramework.Maven.resultFile).toBe('`target/surefire-reports/TEST-*.xml` (auto)');
+      expect(byFramework.Gradle.resultFile).toBe('`build/test-results/*/TEST-*.xml` (auto)');
+    });
+  });
+
+  test('every table has a header and a delimiter row, and no row stands outside one', () => {
+    const { tables, problems } = tablesOf(readme);
+    expect(problems).toEqual([]);
+    expect(tables.length).toBeGreaterThanOrEqual(5);
+  });
+
+  test('the helpers see a table that lost its header, and the commands that never worked', () => {
+    const remains = [
+      'Text.',
+      '',
+      '--------------------- | ------------- | ------------------- |',
+      '| Ruby | RSpec | `rspec --format j` |',
+      '| Rust | cargo-nextest | `cargo nextest run` |',
+      '',
+    ].join('\n');
+    const { tables, problems } = tablesOf(remains);
+    expect(tables).toHaveLength(1);
+    expect(problems).toEqual([
+      'not part of a table: --------------------- | ------------- | ------------------- |',
+      'no header and delimiter row: | Ruby | RSpec | `rspec --format j` |',
+    ]);
+    expect(tablesOf('| a | b |\n| - | - |\n| 1 |\n').problems).toEqual([
+      'not as wide as its header: | 1 |',
+    ]);
+    expect(tablesOf('```\n| not | a table |\n```\n')).toEqual({ tables: [], problems: [] });
+
+    expect(unusableCommands(remains)).toEqual([
+      'line 4: rspec with the JSON formatter',
+      'line 5: cargo nextest run without a profile',
+    ]);
+    expect(unusableCommands('| Jest | `jest --reporters=jest-junit` |')).toEqual([
+      'line 1: jest-junit without the default reporter',
+    ]);
+    expect(unusableCommands('| Maven | `mvn test` (auto-detected) |')).toEqual([
+      'line 1: mvn test without a result file',
+    ]);
+    expect(
+      unusableCommands(
+        [
+          'npx jest --reporters=default --reporters=jest-junit',
+          'bundle exec rspec --format progress --format RspecJunitFormatter --out rspec.xml',
+          'cargo nextest run --profile ci',
+          "RSpec's `--format json` and `go test -json` are not read.",
+        ].join('\n')
+      )
+    ).toEqual([]);
+  });
+
+  test('no command anywhere in the README is one that writes no JUnit XML', () => {
+    expect(unusableCommands(readme)).toEqual([]);
   });
 });
 
@@ -390,6 +520,14 @@ describe('README links', () => {
     const targets = [...prose.matchAll(/\]\(#([^)]+)\)/g)].map((m) => m[1]);
     expect(targets.length).toBeGreaterThan(20);
     expect([...new Set(targets.filter((target) => !anchors.has(target)))]).toEqual([]);
+  });
+
+  test('the note on line endings is part of the paragraph about the committed bundle', () => {
+    const paragraphs = section('Development').split('\n\n');
+    const bundle = paragraphs.filter((text) => text.startsWith('`dist/` is committed'));
+    expect(bundle).toHaveLength(1);
+    expect(bundle[0]).toMatch(/fails when the bundle is stale\. `\.gitattributes` forces LF/);
+    expect(paragraphs.filter((text) => text.includes('.gitattributes'))).toEqual(bundle);
   });
 
   test('every file the README points into exists', () => {
