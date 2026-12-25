@@ -668,10 +668,12 @@ function listSome(names) {
 /**
  * The files the results of this run were read from, for a message:
  * `result file "a.xml"`, or `the 3 result files (a.xml, b.xml, c.xml)`.
+ * The names are on one line each, like every name in a message (see
+ * `listSome`): the pass message they end up in is written to the log as it is.
  */
 function describeResultFiles(files) {
   if (files.length === 0) return 'the result files';
-  if (files.length === 1) return `result file "${files[0]}"`;
+  if (files.length === 1) return `result file "${logValue(files[0], MAX_LOGGED_NAME)}"`;
   return `the ${files.length} result files (${listSome(files)})`;
 }
 

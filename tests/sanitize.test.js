@@ -10,6 +10,8 @@ describe('singleLine', () => {
     ['  padded \t text  ', 'padded text'],
     ['bell\u0007 esc\u001b[0m nul\u0000', 'bell esc [0m nul'],
     ['\u202Eoverride\u2066isolate\u2069', 'override isolate'],
+    ['left\u200Eto\u200Fright\u061Cmarks', 'left to right marks'],
+    ['\u200Fmark at the start', 'mark at the start'],
     ['', ''],
     [null, ''],
     [undefined, ''],
@@ -81,5 +83,9 @@ describe('logSafe', () => {
 
   test('control characters are removed', () => {
     expect(logSafe('a\u001b[31mb\u0000c')).toBe('a [31mb c');
+  });
+
+  test('bidirectional controls are removed', () => {
+    expect(logSafe('a\u200Eb\u200Fc\u061Cd\u202Ee\u2067f')).toBe('a b c d e f');
   });
 });

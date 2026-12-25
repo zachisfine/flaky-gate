@@ -122,7 +122,12 @@ describe('post step entry point', () => {
             status: 200,
             body: [
               { id: 5, body: 'hello' },
-              { id: 6, body: `${MARKER}\nold` },
+              {
+                id: 6,
+                body: `${MARKER}\nold`,
+                user: { login: 'github-actions[bot]', type: 'Bot' },
+                author_association: 'NONE',
+              },
             ],
           }
         : { status: 200, body: { id: 6 } };
@@ -135,6 +140,43 @@ describe('post step entry point', () => {
       'PATCH /api/v3/repos/octo/widgets/issues/comments/6',
     ]);
   });
+
+  // The API answers a create or an update with the whole comment. Left unread,
+  // a body of that size keeps the connection open, and the step with it, for
+  // seconds after the comment is posted.
+  test.each([
+    ['created', 'POST', 201, []],
+    [
+      'updated',
+      'PATCH',
+      200,
+      [
+        {
+          id: 6,
+          body: `${MARKER}\nold`,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+          author_association: 'NONE',
+        },
+      ],
+    ],
+  ])(
+    'the step ends promptly when the %s comment comes back in full',
+    async (_, method, status, comments) => {
+      const echoed = { id: 6, body: 'x'.repeat(60000), body_html: 'y'.repeat(60000) };
+      respond = (request) =>
+        request.method === 'GET' ? { status: 200, body: comments } : { status, body: echoed };
+
+      const startedAt = Date.now();
+      const r = await runPost({ event: PULL_REQUEST_EVENT });
+      const elapsed = Date.now() - startedAt;
+
+      expect(r.status).toBe(0);
+      expect(r.log).not.toContain('::warning');
+      expect(requests.map((q) => q.method)).toEqual(['GET', method]);
+      // With the body left unread the step takes more than 5 s to end.
+      expect(elapsed).toBeLessThan(4000);
+    }
+  );
 
   test('a token that may not write is one warning and the step still succeeds', async () => {
     respond = ({ method }) =>

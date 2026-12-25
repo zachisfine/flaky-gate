@@ -3297,4 +3297,125 @@ describe('text from the results in the log', () => {
     expect(line).not.toMatch(/[\r\n]/);
     expectNoForgedLine(t.core);
   });
+
+  test('a test dropped from the quarantine is named on one line', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'another test' }]);
+        return 0;
+      },
+    });
+    saveQuarantine(t.paths.quarantine, {
+      version: 1,
+      quarantined: { [ID]: { reason: 'manual', missedRuns: 49 } },
+      detected: {},
+    });
+    await t.go();
+
+    expect(readJson(t.paths.quarantine).quarantined).toEqual({});
+    const line = t.core.calls.info.find((message) => message.startsWith('Dropped 1 test'));
+    expect(line).toBe(
+      `Dropped 1 test that no longer run(s) from quarantine: suite::evil ${FORGED} ##[error]forged too.`
+    );
+    expectNoForgedLine(t.core);
+  });
+
+  test('a test id that appears twice is named on one line', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: NAME }, { name: NAME }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toMatch(/^1 test id appear\(s\) more than once/);
+    expect(t.core.calls.warnings[0]).toContain(`: suite::evil ${FORGED} ##[error]forged too.`);
+    expect(t.core.calls.warnings[0]).not.toMatch(/[\r\n]/);
+    expectNoForgedLine(t.core);
+  });
+
+  test('the pass message names a result file without test cases on one line', () => {
+    const { reasons, message } = decideGate({
+      exitCode: 0,
+      counts: { total: 0, passed: 0, failed: 0, skipped: 0 },
+      classification: { blocking: [], flaky: [], quarantined: [] },
+      failOnFlaky: false,
+      resultFiles: [`/w/reports/a\n${FORGED}\r\n##[error]forged too.xml`],
+    });
+
+    expect(reasons).toEqual([]);
+    expect(message).toBe(
+      `No test cases were parsed from result file "/w/reports/a ${FORGED} ##[error]forged too.xml", ` +
+        'so there is nothing to fail on. Gate passes.'
+    );
+  });
+
+  test('a non-zero exit without test cases names the result file on one line', () => {
+    const { reasons } = decideGate({
+      exitCode: 2,
+      counts: { total: 0, passed: 0, failed: 0, skipped: 0 },
+      classification: { blocking: [], flaky: [], quarantined: [] },
+      failOnFlaky: false,
+      resultFiles: [`/w/reports/a\n${FORGED}.xml`],
+    });
+
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toContain(`result file "/w/reports/a ${FORGED}.xml"`);
+    expect(reasons[0]).not.toMatch(/[\r\n]/);
+  });
+
+  // A file name with a line break in it: not something Windows can hold.
+  const onPosix = process.platform === 'win32' ? describe.skip : describe;
+
+  onPosix('a result file whose name has a line break in it', () => {
+    const fileName = `a\n${FORGED}.xml`;
+
+    function setupWithHostileFile(cases, exitCode = 0) {
+      const dir = path.join(tmp, 'reports');
+      const t = setup({
+        inputs: { 'result-file': path.join(dir, '*.xml') },
+        command: () => {
+          writeResults(path.join(dir, fileName), cases);
+          return exitCode;
+        },
+      });
+      return t;
+    }
+
+    test('is named on one line where the parsed tests are counted', async () => {
+      const t = setupWithHostileFile([{ name: 'fine' }]);
+      await t.go();
+
+      expect(t.core.calls.failed).toEqual([]);
+      const line = t.core.calls.info.find((message) => message.startsWith('Parsed 1 tests from'));
+      expect(line).toBe(`Parsed 1 tests from ${path.join(tmp, 'reports', `a ${FORGED}.xml`)}`);
+      expectNoForgedLine(t.core);
+    });
+
+    test('is named on one line when it holds no test cases', async () => {
+      const t = setupWithHostileFile([]);
+      await t.go();
+
+      expect(t.core.calls.failed).toEqual([]);
+      const shown = path.join(tmp, 'reports', `a ${FORGED}.xml`);
+      expect(t.core.calls.warnings).toEqual([`No test cases parsed from result file "${shown}".`]);
+      expect(t.core.calls.info[t.core.calls.info.length - 1]).toBe(
+        `No test cases were parsed from result file "${shown}", so there is nothing to fail on. ` +
+          'Gate passes.'
+      );
+      expectNoForgedLine(t.core);
+    });
+
+    test('is named on one line when the command failed without test cases', async () => {
+      const t = setupWithHostileFile([], 3);
+      await t.go();
+
+      expect(t.core.calls.failed).toHaveLength(1);
+      expect(t.core.calls.failed[0]).not.toMatch(/[\r\n]/);
+      expectNoForgedLine(t.core);
+    });
+  });
 });

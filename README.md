@@ -84,6 +84,10 @@ The gate **fails closed**: when it cannot trust the results, the step fails. See
 ### With PR reporting
 
 ```yaml
+name: Tests
+
+on: [pull_request]
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -262,13 +266,13 @@ permissions:
 - **Permission.** The token has to be allowed to comment: `pull-requests: write` (or `issues: write`) in the `permissions` of the job or the workflow. When a workflow sets `permissions`, everything it does not list is off, so list `contents: read` as well for the checkout. A fine-grained personal access token or a GitHub App token needs "Pull requests: write" on the repository.
 - **Only the input is used.** Without `github-token` no comment is posted and no request is made, also when the job has a `GITHUB_TOKEN` in its environment for another tool.
 - **Pull requests only.** On any event whose payload has no pull request (`push`, `schedule`, `workflow_dispatch`, ...) the comment is skipped and the log says so. It is also skipped when the main step ended before it had a report (an invalid input, for example).
-- **One comment, kept up to date.** The first run posts the comment; every later run on the same pull request, re-runs included, replaces its content instead of adding another. The comment is recognised by a hidden marker on its first line (`<!-- flaky-gate:report -->`). All jobs that use the action on a pull request share that one comment, so with several jobs or a matrix it shows the report of the job that finished last; each job's own report is always in its job summary. To have a comment only from one job, pass `github-token` in that job only.
+- **One comment, kept up to date.** The first run posts the comment; every later run on the same pull request, re-runs included, replaces its content instead of adding another. The comment is recognised by a hidden marker on its first line (`<!-- flaky-gate:report -->`) together with its author: only a comment written by a bot account (the `GITHUB_TOKEN` and GitHub App tokens post as one) or by the repository's owner, a member of its organisation or a collaborator (a personal access token posts as its owner) is updated. A comment that someone else starts with the marker is left alone, so the report never ends up in a comment an outside contributor can edit. All jobs that use the action on a pull request share that one comment, so with several jobs or a matrix it shows the report of the job that finished last; each job's own report is always in its job summary. To have a comment only from one job, pass `github-token` in that job only.
 - **Pull requests from forks, and Dependabot.** For these the `GITHUB_TOKEN` of a `pull_request` run is read-only whatever `permissions` asks for, so the comment cannot be posted. The step logs one warning that says so, and the gate itself is not affected. Do not switch the workflow to `pull_request_target` to get a token that can write: that event runs with the base repository's secrets, and a test command that then checks out and runs the pull request's code hands them to it. The job summary works for every pull request.
 - **Never fails the job.** The comment is posted in the action's post step. Whatever goes wrong there (missing permission, rate limit, network error, an API that cannot be reached) is a single warning in the log; it changes neither the step's result nor its outputs.
 - **GitHub Enterprise.** Requests go to the API of the instance the job runs on (`GITHUB_API_URL`, set by the runner), so GitHub Enterprise Server and GHE.com work without configuration. The token is sent nowhere else.
 - **Size.** A comment can hold 65536 characters. The report is bounded well below that: each list shows at most 25 tests and each test id and message at most 200 characters, with a count of the rest. Should a report still be too long, the comment is cut at the end of a line and says that the job summary has all of it.
 
-Test ids and failure messages come from the code under test, so the report shows each of them as inline code and nothing else: HTML, links, images, `@mentions` and issue references in them are plain text, a line break or control character becomes a space, and a backtick is shown as an apostrophe. The same values are written to the step log on one line each, so a test name cannot start a line that the runner would read as a workflow command (`::error::`, `::add-mask::`, ...).
+Test ids and failure messages come from the code under test, so the report shows each of them as inline code and nothing else: HTML, links, images, `@mentions` and issue references in them are plain text, a line break, a control character or a bidirectional control (marks, overrides, isolates) becomes a space, and a backtick is shown as an apostrophe. The same values are written to the step log on one line each, so a test name cannot start a line that the runner would read as a workflow command (`::error::`, `::add-mask::`, ...).
 
 ---
 

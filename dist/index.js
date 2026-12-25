@@ -29378,10 +29378,12 @@ function listSome(names) {
 /**
  * The files the results of this run were read from, for a message:
  * `result file "a.xml"`, or `the 3 result files (a.xml, b.xml, c.xml)`.
+ * The names are on one line each, like every name in a message (see
+ * `listSome`): the pass message they end up in is written to the log as it is.
  */
 function describeResultFiles(files) {
   if (files.length === 0) return 'the result files';
-  if (files.length === 1) return `result file "${files[0]}"`;
+  if (files.length === 1) return `result file "${logValue(files[0], MAX_LOGGED_NAME)}"`;
   return `the ${files.length} result files (${listSome(files)})`;
 }
 
@@ -31359,9 +31361,10 @@ module.exports = { mergeOutcomes, countOutcomes };
 /**
  * Characters that end a line or are invisible and change how text reads:
  * control characters (CR, LF, tab, escape, ...), the Unicode line and
- * paragraph separators, and the bidirectional-override controls.
+ * paragraph separators, and the bidirectional controls: the marks (LRM, RLM,
+ * ALM), the embeddings and overrides, and the isolates.
  */
-const UNSAFE_CHARS_RE = /[\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]+/gu;
+const UNSAFE_CHARS_RE = /[\p{Cc}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]+/gu;
 
 const ELLIPSIS = '…';
 

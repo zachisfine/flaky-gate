@@ -12,9 +12,10 @@
 /**
  * Characters that end a line or are invisible and change how text reads:
  * control characters (CR, LF, tab, escape, ...), the Unicode line and
- * paragraph separators, and the bidirectional-override controls.
+ * paragraph separators, and the bidirectional controls: the marks (LRM, RLM,
+ * ALM), the embeddings and overrides, and the isolates.
  */
-const UNSAFE_CHARS_RE = /[\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]+/gu;
+const UNSAFE_CHARS_RE = /[\p{Cc}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]+/gu;
 
 const ELLIPSIS = '…';
 

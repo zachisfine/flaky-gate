@@ -15,6 +15,7 @@ const {
   API_VERSION,
   PER_PAGE,
   MAX_PAGES,
+  REQUEST_TIMEOUT_MS,
 } = require('../src/comment');
 
 const TOKEN = 'ghs_unit_test_token';
@@ -34,20 +35,39 @@ function makeCore({ inputs = {}, state = {} } = {}) {
   };
 }
 
+/** What the API says about a comment posted with the GITHUB_TOKEN. */
+const BOT = { user: { login: 'github-actions[bot]', type: 'Bot' }, author_association: 'NONE' };
+
+/** What the API says about a comment of someone who only contributes to the repository. */
+const OUTSIDER = { user: { login: 'mallory', type: 'User' }, author_association: 'CONTRIBUTOR' };
+
+/**
+ * A response of the API. Like a real one, its body can be read once, in any
+ * of three ways; `bodyUsed` says whether it was.
+ */
 function response(status, body, headers = {}) {
   const text = typeof body === 'string' ? body : JSON.stringify(body);
-  return {
+  const res = {
     ok: status >= 200 && status < 300,
     status,
     headers: { get: (name) => headers[name.toLowerCase()] ?? null },
-    text: async () => text,
-    json: async () => JSON.parse(text),
+    bodyUsed: false,
   };
+  const read = () => {
+    if (res.bodyUsed) throw new TypeError('Body is unusable: Body has already been read');
+    res.bodyUsed = true;
+    return text;
+  };
+  res.text = async () => read();
+  res.json = async () => JSON.parse(read());
+  res.arrayBuffer = async () => new TextEncoder().encode(read()).buffer;
+  return res;
 }
 
 /**
  * A fetch that answers from `routes`: a function from the request to a
- * response (or a thrown error). Every request is recorded.
+ * response (or a thrown error). Every request is recorded, and so is every
+ * response.
  */
 function fakeFetch(route) {
   const fetch = async (url, init) => {
@@ -59,9 +79,12 @@ function fakeFetch(route) {
       signal: init.signal,
     };
     fetch.requests.push(request);
-    return route(request);
+    const answer = await route(request);
+    fetch.responses.push(answer);
+    return answer;
   };
   fetch.requests = [];
+  fetch.responses = [];
   return fetch;
 }
 
@@ -76,7 +99,7 @@ function fakeApi(comments = []) {
       return response(200, api.comments.slice((page - 1) * perPage, page * perPage));
     }
     if (method === 'POST' && /\/issues\/\d+\/comments$/.test(pathname)) {
-      const created = { id: (api.nextId += 1), body: body.body };
+      const created = { id: (api.nextId += 1), body: body.body, ...BOT };
       api.comments.push(created);
       return response(201, created);
     }
@@ -141,6 +164,29 @@ describe('when the comment is skipped', () => {
     expect(t.fetch.requests).toEqual([]);
     expect(t.core.calls.info).toEqual(['No github-token input; skipping the PR comment.']);
     expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test.each([[' '], ['\n'], [' \t\r\n ']])(
+    'a github-token of only white space (%j) is no token',
+    async (token) => {
+      const t = setup({ inputs: { 'github-token': token } });
+
+      await expect(t.go()).resolves.toBe('no-token');
+      expect(t.fetch.requests).toEqual([]);
+      expect(t.core.calls.secrets).toEqual([]);
+      expect(t.core.calls.info).toEqual(['No github-token input; skipping the PR comment.']);
+    }
+  );
+
+  test('white space around the token is not sent', async () => {
+    const t = setup({ inputs: { 'github-token': `  ${TOKEN}\n` } });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(t.fetch.requests).toHaveLength(2);
+    for (const request of t.fetch.requests) {
+      expect(request.headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    }
+    expect(t.core.calls.secrets).toEqual([TOKEN]);
   });
 
   test('a GITHUB_TOKEN in the environment is never used in place of the input', async () => {
@@ -237,8 +283,8 @@ describe('posting the comment', () => {
     const api = fakeApi([
       { id: 1, body: `quoting it: ${MARKER}` },
       { id: 2, body: null },
-      { id: 3, body: `${MARKER}\nold report` },
-      { id: 4, body: `${MARKER}\nnewer copy` },
+      { id: 3, body: `${MARKER}\nold report`, ...BOT },
+      { id: 4, body: `${MARKER}\nnewer copy`, ...BOT },
     ]);
     const t = setup({ fetch: api.fetch });
 
@@ -256,7 +302,7 @@ describe('posting the comment', () => {
       id: i + 1,
       body: `comment ${i}`,
     }));
-    others[2 * PER_PAGE + 2] = { id: 777, body: `${MARKER}\nold` };
+    others[2 * PER_PAGE + 2] = { id: 777, body: `${MARKER}\nold`, ...BOT };
     const api = fakeApi(others);
     const t = setup({ fetch: api.fetch });
 
@@ -297,7 +343,7 @@ describe('posting the comment', () => {
   });
 
   test('a comment deleted between the listing and the update is posted again', async () => {
-    const api = fakeApi([{ id: 3, body: `${MARKER}\nold` }]);
+    const api = fakeApi([{ id: 3, body: `${MARKER}\nold`, ...BOT }]);
     const inner = api.fetch;
     const fetch = fakeFetch((request) => {
       if (request.method === 'PATCH') api.comments.length = 0;
@@ -316,9 +362,22 @@ describe('posting the comment', () => {
   });
 
   test('every request carries the token, the API version and a time limit', async () => {
-    const api = fakeApi([{ id: 3, body: `${MARKER}\nold` }]);
+    const api = fakeApi([{ id: 3, body: `${MARKER}\nold`, ...BOT }]);
     const t = setup({ fetch: api.fetch });
-    await t.go();
+    const timeout = jest.spyOn(AbortSignal, 'timeout');
+    let limits;
+    try {
+      await t.go();
+      limits = timeout.mock.calls.map((args) => args[0]);
+      // The signal of each request is the one that aborts at the limit.
+      expect(api.fetch.requests.map((r) => r.signal)).toEqual(
+        timeout.mock.results.map((result) => result.value)
+      );
+    } finally {
+      timeout.mockRestore();
+    }
+    expect(REQUEST_TIMEOUT_MS).toBe(15000);
+    expect(limits).toEqual([REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS]);
 
     expect(api.fetch.requests).toHaveLength(2);
     for (const request of api.fetch.requests) {
@@ -347,6 +406,65 @@ describe('posting the comment', () => {
     );
   });
 
+  test.each([
+    ['created', []],
+    ['updated', [{ id: 3, body: `${MARKER}\nold`, ...BOT }]],
+  ])(
+    'the body of every response is read to its end when the comment is %s',
+    async (outcome, comments) => {
+      // An unread body keeps the connection, and the post step, alive.
+      const api = fakeApi(comments);
+      const t = setup({ fetch: api.fetch });
+
+      await expect(t.go()).resolves.toBe(outcome);
+      expect(api.fetch.responses).toHaveLength(2);
+      expect(api.fetch.responses.map((r) => r.bodyUsed)).toEqual([true, true]);
+      expect(t.core.calls.warnings).toEqual([]);
+    }
+  );
+
+  test('the body of a failed update is read before the comment is posted again', async () => {
+    const fetch = fakeFetch(({ method }) => {
+      if (method === 'GET') return response(200, [{ id: 3, body: `${MARKER}\nold`, ...BOT }]);
+      return method === 'PATCH' ? response(404, { message: 'Not Found' }) : response(201, {});
+    });
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(fetch.responses.map((r) => r.bodyUsed)).toEqual([true, true, true]);
+  });
+
+  test('a response body that cannot be read to its end still counts as posted', async () => {
+    const fetch = fakeFetch(({ method }) => {
+      if (method === 'GET') return response(200, []);
+      const created = response(201, { id: 1 });
+      created.arrayBuffer = async () => {
+        throw new TypeError('terminated');
+      };
+      return created;
+    });
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test.each([
+    ['no id', { body: `${MARKER}\nold`, ...BOT }],
+    ['an id that is text', { id: '12', body: `${MARKER}\nold`, ...BOT }],
+    ['an id that is not whole', { id: 1.5, body: `${MARKER}\nold`, ...BOT }],
+    ['an id of null', { id: null, body: `${MARKER}\nold`, ...BOT }],
+  ])('a marker comment with %s is passed over', async (_, comment) => {
+    const fetch = fakeFetch(({ method }) =>
+      method === 'GET' ? response(200, [comment]) : response(201, { id: 1 })
+    );
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(fetch.requests.map((r) => r.method)).toEqual(['GET', 'POST']);
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
   test('a successful response without a JSON body still counts as posted', async () => {
     const fetch = fakeFetch(({ method }) =>
       method === 'GET' ? response(200, []) : response(201, '<html>not json</html>')
@@ -355,6 +473,82 @@ describe('posting the comment', () => {
 
     await expect(t.go()).resolves.toBe('created');
     expect(t.core.calls.warnings).toEqual([]);
+  });
+});
+
+describe('whose comment is updated', () => {
+  const theirs = `${MARKER}\nnot the report`;
+
+  test.each([
+    ['a contributor', OUTSIDER],
+    [
+      'a first-time contributor',
+      { user: { login: 'mallory', type: 'User' }, author_association: 'FIRST_TIME_CONTRIBUTOR' },
+    ],
+    [
+      'someone with no tie',
+      { user: { login: 'mallory', type: 'User' }, author_association: 'NONE' },
+    ],
+    ['an organisation account', { user: { login: 'evil-org', type: 'Organization' } }],
+    ['an author that is not known', {}],
+    ['a deleted account', { user: null, author_association: 'NONE' }],
+    ['an association of another type', { user: { type: 'User' }, author_association: ['OWNER'] }],
+  ])('a comment that %s starts with the marker is left alone', async (_, author) => {
+    const api = fakeApi([{ id: 1, body: theirs, ...author }]);
+    const t = setup({ fetch: api.fetch });
+
+    await expect(t.go()).resolves.toBe('created');
+    expect(api.fetch.requests.map((r) => r.method)).toEqual(['GET', 'POST']);
+    expect(api.comments.map((c) => c.body)).toEqual([theirs, `${MARKER}\n${REPORT}`]);
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test('the comment of the action is updated even when a forged one comes first', async () => {
+    const api = fakeApi([
+      { id: 1, body: theirs, ...OUTSIDER },
+      { id: 2, body: `${MARKER}\nold`, ...BOT },
+    ]);
+    const t = setup({ fetch: api.fetch });
+
+    await expect(t.go()).resolves.toBe('updated');
+    await expect(setup({ fetch: api.fetch }).go()).resolves.toBe('updated');
+    expect(api.comments.map((c) => c.body)).toEqual([theirs, `${MARKER}\n${REPORT}`]);
+    expect(api.fetch.requests.filter((r) => r.method === 'PATCH').map((r) => r.url)).toEqual([
+      'https://api.github.com/repos/octo/widgets/issues/comments/2',
+      'https://api.github.com/repos/octo/widgets/issues/comments/2',
+    ]);
+  });
+
+  test.each([['OWNER'], ['MEMBER'], ['COLLABORATOR']])(
+    'a comment posted with the personal token of a repository %s is updated',
+    async (association) => {
+      const api = fakeApi([
+        {
+          id: 4,
+          body: `${MARKER}\nold`,
+          user: { login: 'maintainer', type: 'User' },
+          author_association: association,
+        },
+      ]);
+      const t = setup({ fetch: api.fetch });
+
+      await expect(t.go()).resolves.toBe('updated');
+      expect(api.comments.map((c) => c.body)).toEqual([`${MARKER}\n${REPORT}`]);
+    }
+  );
+
+  test('a comment posted by a GitHub App is updated', async () => {
+    const api = fakeApi([
+      {
+        id: 4,
+        body: `${MARKER}\nold`,
+        user: { login: 'ci-reporter[bot]', type: 'Bot' },
+        author_association: 'NONE',
+      },
+    ]);
+    const t = setup({ fetch: api.fetch });
+
+    await expect(t.go()).resolves.toBe('updated');
   });
 });
 
@@ -525,6 +719,11 @@ describe('when the comment cannot be posted', () => {
       { message: 'API rate limit exceeded' },
       { 'x-ratelimit-remaining': '0' },
     ],
+    [
+      'a limit that only the headers tell',
+      { message: 'Sorry, try again later' },
+      { 'x-ratelimit-remaining': '0' },
+    ],
     ['a secondary rate limit', { message: 'You have exceeded a secondary rate limit.' }, {}],
   ])('a 403 for %s is not blamed on permissions', async (_, body, headers) => {
     const t = setup({ fetch: fakeFetch(() => response(403, body, headers)) });
@@ -552,6 +751,34 @@ describe('when the comment cannot be posted', () => {
     expect(t.core.calls.failed).toEqual([]);
   });
 
+  test('a 403 with requests left and no word of a limit is about permissions', async () => {
+    const t = setup({
+      fetch: fakeFetch(() => response(403, FORBIDDEN, { 'x-ratelimit-remaining': '4999' })),
+    });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(t.core.calls.warnings).toHaveLength(1);
+    expect(t.core.calls.warnings[0]).toContain('pull-requests: write');
+  });
+
+  test('an error response whose body cannot be read is one warning with the status', async () => {
+    const fetch = fakeFetch(() => {
+      const broken = response(500, { message: 'never seen' });
+      broken.text = async () => {
+        throw new TypeError('terminated');
+      };
+      return broken;
+    });
+    const t = setup({ fetch });
+
+    await expect(t.go()).resolves.toBe('failed');
+    expect(fetch.requests).toHaveLength(1);
+    expect(t.core.calls.warnings).toEqual([
+      'Could not post the report as a PR comment: GET request failed with HTTP 500. ' +
+        'The report is in the job summary.',
+    ]);
+  });
+
   test('a failure of the create request is reported as such', async () => {
     const fetch = fakeFetch(({ method }) =>
       method === 'GET'
@@ -570,7 +797,7 @@ describe('when the comment cannot be posted', () => {
   test('a failed update that is not "gone" does not fall back to a second comment', async () => {
     const fetch = fakeFetch(({ method }) =>
       method === 'GET'
-        ? response(200, [{ id: 3, body: `${MARKER}\nold` }])
+        ? response(200, [{ id: 3, body: `${MARKER}\nold`, ...BOT }])
         : response(500, { message: 'Server Error' })
     );
     const t = setup({ fetch });

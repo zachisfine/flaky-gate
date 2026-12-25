@@ -28583,9 +28583,17 @@ const { logValue } = __nccwpck_require__(9622);
 
 /**
  * First line of the comment, invisible when rendered. A comment that starts
- * with it is the one this action updates.
+ * with it, and was written by an account this action trusts (see
+ * `isOwnComment`), is the one this action updates.
  */
 const MARKER = '<!-- flaky-gate:report -->';
+
+/**
+ * How the author of a comment relates to the repository (`author_association`)
+ * when a person, not a bot, may have posted the report: the comment of a run
+ * that was given a personal access token belongs to that person.
+ */
+const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
 /**
  * Longest comment body sent. GitHub rejects a body of more than 65536
@@ -28752,9 +28760,25 @@ function isRateLimited(response, apiMessage) {
 }
 
 /**
- * One request to the REST API. Resolves with the response; rejects with an
- * ApiError for a response that is not a success, and with the error of
- * `fetch` when there was no response (network failure, timeout).
+ * Read a response body that is not needed to its end and drop it. A body that
+ * is left unread keeps its connection, and with it the process, alive for
+ * seconds after the work is done: the API answers a create or an update with
+ * the whole comment. The read is under the time limit of the request; a body
+ * that cannot be read changes nothing, the request has succeeded.
+ */
+async function discardBody(response) {
+  try {
+    await response.arrayBuffer();
+  } catch {
+    // Nothing in the body is used.
+  }
+}
+
+/**
+ * One request to the REST API. Resolves with the response, whose body the
+ * caller has to read or discard; rejects with an ApiError for a response that
+ * is not a success, and with the error of `fetch` when there was no response
+ * (network failure, timeout).
  */
 async function apiRequest({ fetch, token }, method, url, body) {
   const headers = {
@@ -28778,8 +28802,30 @@ async function apiRequest({ fetch, token }, method, url, body) {
 }
 
 /**
+ * True for a comment that this action may take for its own: it starts with the
+ * marker and has a usable id, and its author is a bot (the GITHUB_TOKEN and
+ * GitHub App tokens post as one) or someone the repository trusts (the owner,
+ * a member of its organisation, a collaborator: where a personal access token
+ * comes from).
+ *
+ * The marker alone is not enough: it is documented, so anyone who can comment
+ * on the pull request, its author from a fork included, can post a comment
+ * that starts with it. Updating that comment would put the report into a
+ * comment its author can rewrite between runs.
+ */
+function isOwnComment(comment) {
+  if (!comment || typeof comment.body !== 'string' || !comment.body.startsWith(MARKER)) {
+    return false;
+  }
+  if (!Number.isSafeInteger(comment.id)) return false;
+  const isBot = Boolean(comment.user) && comment.user.type === 'Bot';
+  return isBot || TRUSTED_ASSOCIATIONS.has(comment.author_association);
+}
+
+/**
  * The id of the comment this action posted on the pull request earlier, or
- * null. Reads the comments page by page until one starts with the marker.
+ * null. Reads the comments page by page until one is found (see
+ * `isOwnComment`).
  */
 async function findReportComment(api, commentsUrl) {
   for (let page = 1; page <= MAX_PAGES; page += 1) {
@@ -28799,13 +28845,7 @@ async function findReportComment(api, commentsUrl) {
     if (!Array.isArray(comments)) {
       throw new Error('the list of comments returned by the API is not a list');
     }
-    const found = comments.find(
-      (comment) =>
-        comment &&
-        typeof comment.body === 'string' &&
-        comment.body.startsWith(MARKER) &&
-        Number.isSafeInteger(comment.id)
-    );
+    const found = comments.find(isOwnComment);
     if (found) return found.id;
     if (comments.length < PER_PAGE) return null;
   }
@@ -28823,14 +28863,16 @@ async function upsertComment(api, { baseUrl, owner, repo, number }, body) {
   const existing = await findReportComment(api, commentsUrl);
   if (existing !== null) {
     try {
-      await apiRequest(api, 'PATCH', `${repoUrl}/issues/comments/${existing}`, { body });
+      await discardBody(
+        await apiRequest(api, 'PATCH', `${repoUrl}/issues/comments/${existing}`, { body })
+      );
       return 'updated';
     } catch (e) {
       // Deleted since it was listed: post a new one.
       if (!(e instanceof ApiError && e.status === 404)) throw e;
     }
   }
-  await apiRequest(api, 'POST', commentsUrl, { body });
+  await discardBody(await apiRequest(api, 'POST', commentsUrl, { body }));
   return 'created';
 }
 
@@ -28929,6 +28971,7 @@ module.exports = {
   API_VERSION,
   PER_PAGE,
   MAX_PAGES,
+  REQUEST_TIMEOUT_MS,
 };
 
 
@@ -28952,9 +28995,10 @@ module.exports = {
 /**
  * Characters that end a line or are invisible and change how text reads:
  * control characters (CR, LF, tab, escape, ...), the Unicode line and
- * paragraph separators, and the bidirectional-override controls.
+ * paragraph separators, and the bidirectional controls: the marks (LRM, RLM,
+ * ALM), the embeddings and overrides, and the isolates.
  */
-const UNSAFE_CHARS_RE = /[\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]+/gu;
+const UNSAFE_CHARS_RE = /[\p{Cc}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]+/gu;
 
 const ELLIPSIS = '…';
 
