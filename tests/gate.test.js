@@ -3707,9 +3707,11 @@ describe('the verdict in the report', () => {
     };
     await t.go();
 
-    expect(t.core.calls.warnings).toEqual([
-      'Could not save the report for the post step: state file is gone',
-    ]);
+    // An unreadable history file under the blocker warns too, on the platforms
+    // that report it as something other than an absent path.
+    expect(t.core.calls.warnings).toContain(
+      'Could not save the report for the post step: state file is gone'
+    );
     expect(t.core.calls.failed).toHaveLength(2);
     expect(t.core.calls.failed[0]).toMatch(/^Gate failed: /);
     expect(t.core.calls.failed[1]).toMatch(/^Could not write history file /);
