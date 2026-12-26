@@ -28811,11 +28811,19 @@ const EVENTS_WITH_TESTED_SHA = new Set([
   'schedule',
 ]);
 
-/** A failure with a message written for the user; reported without a prefix. */
+/**
+ * A failure with a message written for the user; reported without a prefix.
+ *
+ * `reportReason` is what the report says instead of `message`, for the one
+ * message that quotes a value which must not leave the step log: the test
+ * command (see `runCommand`). It is the message itself unless a caller gives
+ * another.
+ */
 class GateError extends Error {
-  constructor(message) {
+  constructor(message, reportReason) {
     super(message);
     this.name = 'GateError';
+    this.reportReason = reportReason === undefined ? message : reportReason;
   }
 }
 
@@ -29011,9 +29019,14 @@ async function runCommand({ core, spawn, env, platform }, inputs) {
       stdio: COMMAND_STDIO,
     });
   } catch (e) {
+    const cause = `(workdir: ${workdir}, shell: ${shell.name}): ${errorMessage(e)}`;
     throw new GateError(
-      `Test command could not be started: "${command}" ` +
-        `(workdir: ${workdir}, shell: ${shell.name}): ${errorMessage(e)}`
+      `Test command could not be started: "${command}" ${cause}`,
+      // The report is also sent to a PR comment, which the API does not mask,
+      // so the command stays out of it: a workflow may have interpolated a
+      // secret into it. The command is in the log (where the runner masks
+      // registered secrets) and in the error annotation of the step.
+      `Test command could not be started ${cause}`
     );
   }
   // A process killed by a signal reports no exit code.
@@ -29492,7 +29505,11 @@ function emitReport({ core, env }, report) {
       core.warning(`Could not write the step summary: ${errorMessage(e)}`);
     }
   }
-  core.saveState('report', report);
+  try {
+    core.saveState('report', report);
+  } catch (e) {
+    core.warning(`Could not save the report for the post step: ${errorMessage(e)}`);
+  }
   // No line of the report can start with a workflow command: every value in it
   // that comes from the results is inside a code span on a line of its own
   // making. logSafe guards the log all the same.
@@ -29500,16 +29517,22 @@ function emitReport({ core, env }, report) {
 }
 
 /**
- * Report a step that failed before it had results to report on. Whatever
- * becomes of this report, the step goes on to fail for the reason it has: a
- * report that cannot be written is a warning.
+ * Emit a report, whatever becomes of it. Every report goes out this way, so a
+ * report that cannot be written is a warning on every path and never costs the
+ * step the reasons it fails for: the verdict of the gate is in the error
+ * annotations even when nothing could be written anywhere.
  */
-function reportEarlyFailure(deps, reason, commandExit) {
+function reportSafely(deps, report) {
   try {
-    emitReport(deps, buildFailureReport({ reason, commandExit }));
+    emitReport(deps, report);
   } catch (e) {
-    deps.core.warning(`Could not write the failure report: ${errorMessage(e)}`);
+    deps.core.warning(`Could not write the report: ${errorMessage(e)}`);
   }
+}
+
+/** Report a step that failed before it had results to report on. */
+function reportEarlyFailure(deps, reason, commandExit) {
+  reportSafely(deps, buildFailureReport({ reason, commandExit }));
 }
 
 const NO_QUARANTINE_CHANGES = Object.freeze({ added: [], released: [], expired: [] });
@@ -29743,7 +29766,7 @@ async function gate(deps, outputs, progress) {
 
   // --- 6. Report what was decided and what was actually written ---
   progress.reported = true;
-  emitReport(
+  reportSafely(
     deps,
     buildReport({
       reasons,
@@ -29810,7 +29833,9 @@ async function run({ core, github, env, platform, now, spawn, workspace }) {
     await gate(deps, outputs, progress);
   } catch (e) {
     const reason = e instanceof GateError ? e.message : `flaky-gate failed: ${errorMessage(e)}`;
-    if (!progress.reported) reportEarlyFailure(deps, reason, progress.commandExit);
+    // The report may say less than the annotation: see GateError.
+    const reported = e instanceof GateError ? e.reportReason : reason;
+    if (!progress.reported) reportEarlyFailure(deps, reported, progress.commandExit);
     core.setFailed(reason);
   } finally {
     setOutputs(core, outputs);

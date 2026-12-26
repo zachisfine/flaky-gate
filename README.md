@@ -239,7 +239,7 @@ A history file that is only damaged in part (an entry that is not an object, an 
 
 A non-zero exit that _is_ explained by failing tests is handled by the classification described in [How detection works](#how-detection-works).
 
-Whatever the step fails for, the reason is in its error annotation and in the [report](#report).
+Whatever the step fails for, the reason is in its error annotation and in the [report](#report), which quotes the annotation except for the text of the `command` input.
 
 ---
 
@@ -272,14 +272,14 @@ A step like this one runs only when the gate passed. To read the outputs after a
 
 ## Report
 
-Every run writes its report to the job summary and to the step log, whether the step passes or fails.
+Every run that reaches its end, passing or failing, writes its report to the job summary and to the step log; a step that is stopped from outside (a cancelled job, a timeout) writes none.
 
 - **The verdict comes first.** The report opens with **Gate passed.** or **Gate failed.** and with how the test command ended: `exited 1`, `was terminated by a signal without an exit code`, or `was not run`.
-- **A failed gate gives every reason.** Under the verdict is one line for each reason the step failed, in the words of its error annotations: blocking failures, flaky or quarantined failures under `fail-on-flaky`, a non-zero exit that no failing test explains, a history or quarantine file that could not be written.
+- **A failed gate gives every reason.** Under the verdict is one line for each reason the step failed, in the words of its error annotations: blocking failures, flaky or quarantined failures under `fail-on-flaky`, a non-zero exit that no failing test explains, a history or quarantine file that could not be written. One reason is shorter in the report than in its annotation: a test command that could not be started is reported with the working directory, the shell and the cause but without the command itself, which may hold a secret the workflow interpolated into it (the step log and its annotations, where the runner masks registered secrets, carry the command in full).
 - **Then the results.** The counts of the run and the tests that failed in it, listed as blocking, flaky and quarantined. The flaky and quarantined lists say whether these failures fail the gate, which depends on `fail-on-flaky`.
 - **A step that fails early still reports.** When the step fails before it has results it can use (an invalid input, a command that cannot be started, a result file that is missing, stale, unreadable or not a usable report; see [When the step fails](#when-the-step-fails)), the report is short: the verdict, how the command ended and the reason, with a line saying that there are no counts. The job summary of such a step is not empty, and the [PR comment](#pr-comment) is replaced by this report instead of staying as an earlier run left it.
 
-A job summary file that cannot be written is a warning in the log; the report still goes to the log and to the PR comment.
+A job summary file that cannot be written is a warning in the log; the report still goes to the log and to the PR comment. A report that cannot be saved for the post step is a warning too, and the step still fails with every reason in its error annotations.
 
 ---
 

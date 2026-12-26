@@ -3690,6 +3690,36 @@ describe('the verdict in the report', () => {
     expect(t.core.calls.state.report).not.toMatch(/exited -1/);
   });
 
+  test('a report that cannot be saved is a warning: the gate still fails for every reason', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      inputs: { 'history-file': path.join(blocker, 'history.json') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    t.core.saveState = () => {
+      throw new Error('state file is gone');
+    };
+    await t.go();
+
+    expect(t.core.calls.warnings).toEqual([
+      'Could not save the report for the post step: state file is gone',
+    ]);
+    expect(t.core.calls.failed).toHaveLength(2);
+    expect(t.core.calls.failed[0]).toMatch(/^Gate failed: /);
+    expect(t.core.calls.failed[1]).toMatch(/^Could not write history file /);
+    // The verdict is still in the job summary and in the log.
+    const report = fs.readFileSync(summary, 'utf8');
+    expect(report).toContain('**Gate failed.** The test command exited 1.');
+    expect(report).toContain('| Metric | Value |');
+    expectAllOutputsSet(t.core);
+  });
+
   test('the report goes out once, also when the step fails after it went out', async () => {
     const summary = path.join(tmp, 'summary.md');
     const t = setup({
@@ -3733,12 +3763,23 @@ describe('a step that fails before it has results still writes a report', () => 
   }
 
   /**
-   * The one reason the step failed for is in the job summary, in the state the
-   * post step turns into the PR comment, and in the log, under a failed verdict.
+   * The reason the report gives for a command that could not be started: its
+   * error annotation without the quoted command.
    */
-  function expectFailureReport(core, summary, commandExit) {
+  function reportedStartFailure(core, token) {
+    const command = token ? `node emit.js --token ${token}` : 'run-tests --all';
+    return core.calls.failed[0].replace(`: "${command}" `, ' ');
+  }
+
+  /**
+   * The one reason the step failed for is in the job summary, in the state the
+   * post step turns into the PR comment, and in the log, under a failed
+   * verdict. `reason` says what the report gives when that is not the whole
+   * error annotation (a command that could not be started).
+   */
+  function expectFailureReport(core, summary, commandExit, reason = core.calls.failed[0]) {
     expect(core.calls.failed).toHaveLength(1);
-    const report = failureReport(core.calls.failed[0], commandExit);
+    const report = failureReport(reason, commandExit);
     expect(fs.readFileSync(summary, 'utf8')).toBe(`${report}\n`);
     expect(core.calls.state.report).toBe(report);
     expect(core.calls.info).toContain(report);
@@ -3847,8 +3888,10 @@ describe('a step that fails before it has results still writes a report', () => 
     });
     await t.go();
 
-    expect(t.core.calls.failed[0]).toMatch(/^Test command could not be started: /);
-    expectFailureReport(t.core, t.summary, NOT_RUN);
+    expect(t.core.calls.failed[0]).toMatch(
+      /^Test command could not be started: "run-tests --all" /
+    );
+    expectFailureReport(t.core, t.summary, NOT_RUN, reportedStartFailure(t.core));
   });
 
   test('the working directory does not exist', async () => {
@@ -3857,7 +3900,25 @@ describe('a step that fails before it has results still writes a report', () => 
 
     expect(t.spawn.calls).toEqual([]);
     expect(t.core.calls.failed[0]).toContain('does not exist or is not a directory');
-    expectFailureReport(t.core, t.summary, NOT_RUN);
+    expectFailureReport(t.core, t.summary, NOT_RUN, reportedStartFailure(t.core));
+  });
+
+  // The command may hold a secret the workflow interpolated into it, and the
+  // report is sent to a PR comment, which is not masked.
+  test('the report of a command that could not be started leaves the command out', async () => {
+    const secret = 'SUPERSECRETVALUE';
+    const t = early({
+      inputs: { command: `node emit.js --token ${secret}`, workdir: path.join(tmp, 'no-such-dir') },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed[0]).toContain(secret);
+    expect(t.core.calls.state.report).not.toContain(secret);
+    expect(t.core.calls.state.report).not.toContain('node emit.js');
+    expect(fs.readFileSync(t.summary, 'utf8')).not.toContain(secret);
+    expect(t.core.calls.state.report).toContain('Test command could not be started (workdir: ');
+    expect(t.core.calls.state.report).toContain('does not exist or is not a directory');
+    expectFailureReport(t.core, t.summary, NOT_RUN, reportedStartFailure(t.core, secret));
   });
 
   test('an unexpected error after the command ran', async () => {
@@ -3933,7 +3994,7 @@ describe('a step that fails before it has results still writes a report', () => 
     expect(t.core.calls.failed).toHaveLength(1);
     expect(t.core.calls.failed[0]).toMatch(/^Result file .* does not exist/);
     expect(t.core.calls.warnings).toEqual([
-      'Could not write the failure report: state file is gone',
+      'Could not save the report for the post step: state file is gone',
     ]);
     expectAllOutputsSet(t.core);
     expect(t.core.calls.outputs['exit-code']).toBe(2);

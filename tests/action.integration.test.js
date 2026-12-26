@@ -441,6 +441,9 @@ describe('a step that fails before it has results', () => {
   const NOT_RUN = 'was not run';
   const mark = () => script('mark.js', `require('fs').writeFileSync('ran', '');`);
 
+  /** The reason without the quoted command: what the report says for a failed start. */
+  const withoutCommand = (reason) => reason.replace(/: ".*" \(workdir: /, ' (workdir: ');
+
   test.each([
     [
       'the command crashed without writing a result file',
@@ -493,12 +496,14 @@ describe('a step that fails before it has results', () => {
     [
       'the working directory does not exist',
       () => ({ command: mark(), workdir: path.join(tmp, 'no-such-dir') }),
-      /^Test command could not be started: /,
+      /^Test command could not be started: "/,
       NOT_RUN,
+      // The report leaves the command out; see the test below.
+      withoutCommand,
     ],
   ])(
     '%s: the job summary and the saved report give the verdict and the reason',
-    (_, inputs, reasonPattern, commandExit) => {
+    (_, inputs, reasonPattern, commandExit, reported = (reason) => reason) => {
       const r = runAction(inputs());
 
       expect(r.status).toBe(1);
@@ -512,7 +517,7 @@ describe('a step that fails before it has results', () => {
           '',
           `**Gate failed.** The test command ${commandExit}.`,
           '',
-          `- \`${reason}\``,
+          `- \`${reported(reason)}\``,
           '',
           'The step ended before it had results it could use, so this report has no counts.',
         ].join('\n')
@@ -523,6 +528,22 @@ describe('a step that fails before it has results', () => {
       expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
     }
   );
+
+  // The report is also sent to the issues API as a PR comment, which is not
+  // masked, so the command stays out of it: a workflow may have interpolated a
+  // secret into it.
+  test('the report of a command that could not be started leaves the command out', () => {
+    const command = `${mark()} --token SUPERSECRETVALUE`;
+    const r = runAction({ command, workdir: path.join(tmp, 'no-such-dir') });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toContain('SUPERSECRETVALUE');
+    expect(r.report).not.toContain('SUPERSECRETVALUE');
+    expect(r.report).not.toContain('--token');
+    expect(r.summary).not.toContain('SUPERSECRETVALUE');
+    expect(r.report).toContain('- `Test command could not be started (workdir: ');
+    expect(r.report).toContain('does not exist or is not a directory`');
+  });
 
   test('a required input that is missing is reported too', () => {
     const r = runAction({});
