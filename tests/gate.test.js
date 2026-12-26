@@ -3722,6 +3722,65 @@ describe('the verdict in the report', () => {
     expectAllOutputsSet(t.core);
   });
 
+  test('a report that cannot be logged is a warning: the gate still fails for every reason', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      inputs: { 'history-file': path.join(blocker, 'history.json') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    const info = t.core.info;
+    t.core.info = (message) => {
+      if (message.startsWith('## Flaky Gate Report')) throw new Error('log closed');
+      info(message);
+    };
+    await t.go();
+
+    expect(t.core.calls.warnings).toContain('Could not write the report: log closed');
+    expect(t.core.calls.failed).toHaveLength(2);
+    expect(t.core.calls.failed[0]).toBe(
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::a.'
+    );
+    expect(t.core.calls.failed[1]).toMatch(/^Could not write history file /);
+    // What was written before the log failed is in place.
+    expectVerdict(t, '**Gate failed.** The test command exited 1.');
+    expect(fs.readFileSync(summary, 'utf8')).toBe(`${t.core.calls.state.report}\n`);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['deterministic-failures']).toBe(1);
+  });
+
+  test('a reason names a test as the error annotation does, the list below it as the results do', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      command: () => {
+        writeResults(t.paths.result, [
+          { name: 'reads ##[group] markers', outcome: 'fail', message: 'm' },
+        ]);
+        return 1;
+      },
+    });
+    await t.go();
+
+    const reason =
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: ' +
+      'suite::reads # #[group] markers.';
+    expect(t.core.calls.failed).toEqual([reason]);
+    const report = t.core.calls.state.report;
+    expect(fs.readFileSync(summary, 'utf8')).toBe(`${report}\n`);
+    const lines = report.split('\n');
+    // The reason line quotes the annotation, which has no "##[" in it.
+    expect(reportedReasons(report)).toEqual([`- \`${reason}\``]);
+    // The list has the id of the test, the one a quarantine entry is keyed by.
+    expect(lines).toContain('- `suite::reads ##[group] markers`: `m`');
+    expect(lines.filter((line) => line.includes('##['))).toHaveLength(1);
+  });
+
   test('the report goes out once, also when the step fails after it went out', async () => {
     const summary = path.join(tmp, 'summary.md');
     const t = setup({
@@ -3998,6 +4057,26 @@ describe('a step that fails before it has results still writes a report', () => 
     expect(t.core.calls.warnings).toEqual([
       'Could not save the report for the post step: state file is gone',
     ]);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(2);
+  });
+
+  test('a report that cannot be logged is a warning: the step fails for its own reason', async () => {
+    const t = early({ command: () => 2 });
+    const info = t.core.info;
+    t.core.info = (message) => {
+      if (message.startsWith('## Flaky Gate Report')) throw new Error('log closed');
+      info(message);
+    };
+    await t.go();
+
+    expect(t.core.calls.warnings).toEqual(['Could not write the report: log closed']);
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(`Result file "${t.paths.result}" does not exist`);
+    // What was written before the log failed is in place.
+    const report = failureReport(t.core.calls.failed[0], 'exited 2');
+    expect(t.core.calls.state.report).toBe(report);
+    expect(fs.readFileSync(t.summary, 'utf8')).toBe(`${report}\n`);
     expectAllOutputsSet(t.core);
     expect(t.core.calls.outputs['exit-code']).toBe(2);
   });

@@ -29517,10 +29517,12 @@ function emitReport({ core, env }, report) {
 }
 
 /**
- * Emit a report, whatever becomes of it. Every report goes out this way, so a
- * report that cannot be written is a warning on every path and never costs the
- * step the reasons it fails for: the verdict of the gate is in the error
- * annotations even when nothing could be written anywhere.
+ * Emit a report, whatever becomes of it. `emitReport` turns the two failures
+ * it expects (the job summary and the saved state) into warnings of their own;
+ * this is the last line of defence for anything else it throws, such as a log
+ * that cannot be written to. Every report goes out this way, so on no path
+ * does a report cost the step the reasons it fails for: the verdict of the
+ * gate is in the error annotations even when nothing could be written anywhere.
  */
 function reportSafely(deps, report) {
   try {
