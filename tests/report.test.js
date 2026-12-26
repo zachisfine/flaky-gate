@@ -467,7 +467,7 @@ describe('buildFailureReport', () => {
         '',
         `- \`${reason}\``,
         '',
-        'The step ended before it had results it could use, so this report has no counts.',
+        'The step failed before it could finish a full report, so this one has no counts.',
       ].join('\n')
     );
   });

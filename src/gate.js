@@ -822,7 +822,7 @@ function reportSafely(deps, report) {
   }
 }
 
-/** Report a step that failed before it had results to report on. */
+/** Report a step that failed before it had a full report to give. */
 function reportEarlyFailure(deps, reason, commandExit) {
   reportSafely(deps, buildFailureReport({ reason, commandExit }));
 }
@@ -1058,6 +1058,7 @@ async function gate(deps, outputs, progress) {
 
   // --- 6. Report what was decided and what was actually written ---
   progress.reported = true;
+  progress.reportedPass = reasons.length === 0;
   reportSafely(
     deps,
     buildReport({
@@ -1096,11 +1097,12 @@ async function gate(deps, outputs, progress) {
  *
  * Never rejects for a gate failure: failures are reported through
  * core.setFailed, and all four outputs are set on every path. So is the
- * report: a step that fails before it has results to report on (an invalid
+ * report: a step that fails before it has a full report to give (an invalid
  * input, a command that cannot be started, results that are missing, stale or
- * unreadable) still writes one, with the verdict and the reason. The job
- * summary then shows why the step failed, and the PR comment is replaced
- * instead of being left to show the report of an earlier run.
+ * unreadable, or an unexpected error) still writes one, with the verdict and
+ * the reason. The job summary then shows why the step failed, and the PR
+ * comment is replaced instead of being left to show the report of an earlier
+ * run or a verdict the step went on to contradict.
  */
 async function run({ core, github, env, platform, now, spawn, workspace }) {
   const deps = {
@@ -1119,7 +1121,7 @@ async function run({ core, github, env, platform, now, spawn, workspace }) {
     quarantinedCount: 0,
   };
 
-  const progress = { commandExit: null, reported: false };
+  const progress = { commandExit: null, reported: false, reportedPass: false };
 
   try {
     await gate(deps, outputs, progress);
@@ -1127,7 +1129,13 @@ async function run({ core, github, env, platform, now, spawn, workspace }) {
     const reason = e instanceof GateError ? e.message : `flaky-gate failed: ${errorMessage(e)}`;
     // The report may say less than the annotation: see GateError.
     const reported = e instanceof GateError ? e.reportReason : reason;
-    if (!progress.reported) reportEarlyFailure(deps, reported, progress.commandExit);
+    // A report that already said the gate failed stands. One that said it
+    // passed is followed by a failure report, which replaces the state the
+    // post step comments with and is the last thing in the job summary, so
+    // that neither ends on a green verdict for a step that then failed.
+    if (!progress.reported || progress.reportedPass) {
+      reportEarlyFailure(deps, reported, progress.commandExit);
+    }
     core.setFailed(reason);
   } finally {
     setOutputs(core, outputs);

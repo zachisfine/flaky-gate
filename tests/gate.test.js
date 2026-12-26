@@ -3781,7 +3781,7 @@ describe('the verdict in the report', () => {
     expect(lines.filter((line) => line.includes('##['))).toHaveLength(1);
   });
 
-  test('the report goes out once, also when the step fails after it went out', async () => {
+  test('a failure after a passing report is reported, so no comment stays green', async () => {
     const summary = path.join(tmp, 'summary.md');
     const t = setup({
       env: { GITHUB_STEP_SUMMARY: summary },
@@ -3798,8 +3798,49 @@ describe('the verdict in the report', () => {
     await t.go();
 
     expect(t.core.calls.failed).toEqual(['flaky-gate failed: log closed']);
-    expect(fs.readFileSync(summary, 'utf8')).toBe(`${t.core.calls.state.report}\n`);
-    expect(t.core.calls.state.report).toContain('| Metric | Value |');
+    // The report the post step comments with states the failure, not the
+    // verdict the step went on to contradict.
+    const saved = t.core.calls.state.report;
+    expect(saved).toContain('**Gate failed.** The test command exited 0.');
+    expect(saved).toContain('- `flaky-gate failed: log closed`');
+    expect(saved).not.toContain('**Gate passed.**');
+    expect(saved).not.toContain('| Metric | Value |');
+    // The job summary has the full report of the gate and then the failure.
+    const written = fs.readFileSync(summary, 'utf8');
+    expect(written).toContain('**Gate passed.** The test command exited 0.');
+    expect(written).toContain('| Metric | Value |');
+    expect(written.endsWith(`${saved}\n`)).toBe(true);
+    expectAllOutputsSet(t.core);
+  });
+
+  test('a failure after a failing report leaves that report as it is', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', failure: 'boom' }]);
+        return 1;
+      },
+    });
+    const failed = t.core.setFailed;
+    let first = true;
+    t.core.setFailed = (message) => {
+      failed(message);
+      if (first) {
+        first = false;
+        throw new Error('annotations closed');
+      }
+    };
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(2);
+    expect(t.core.calls.failed[0]).toContain('Gate failed:');
+    expect(t.core.calls.failed[1]).toBe('flaky-gate failed: annotations closed');
+    // One report only: the gate's own, which already states the failure.
+    const report = t.core.calls.state.report;
+    expect(report).toContain('| Metric | Value |');
+    expect(report).toContain('**Gate failed.**');
+    expect(fs.readFileSync(summary, 'utf8')).toBe(`${report}\n`);
     expectAllOutputsSet(t.core);
   });
 });
@@ -3819,7 +3860,7 @@ describe('a step that fails before it has results still writes a report', () => 
       '',
       `- ${code(reason, { max: MAX_REASON_LENGTH })}`,
       '',
-      'The step ended before it had results it could use, so this report has no counts.',
+      'The step failed before it could finish a full report, so this one has no counts.',
     ].join('\n');
   }
 

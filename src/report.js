@@ -228,7 +228,7 @@ function buildReport({
 }
 
 /**
- * The report of a step that failed before it had results to report on: the
+ * The report of a step that failed before it had a full report to give: the
  * verdict with the reason, and nothing else.
  *
  * @param {object} args
@@ -239,7 +239,7 @@ function buildReport({
 function buildFailureReport({ reason, commandExit = null }) {
   const lines = [];
   verdictSection(lines, { reasons: [reason], commandExit });
-  lines.push('The step ended before it had results it could use, so this report has no counts.');
+  lines.push('The step failed before it could finish a full report, so this one has no counts.');
   return lines.join('\n');
 }
 
