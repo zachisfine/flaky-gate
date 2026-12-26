@@ -23,6 +23,7 @@ const {
   SUPPORTED_FORMATS,
 } = require('../src/gate');
 const { saveQuarantine } = require('../src/quarantine');
+const { code, MAX_REASON_LENGTH } = require('../src/report');
 
 const ROOT = path.resolve(__dirname, '..');
 const OUTPUT_NAMES = ['deterministic-failures', 'exit-code', 'flaky-count', 'quarantined-count'];
@@ -3540,5 +3541,584 @@ describe('text from the results in the log', () => {
       );
       expectNoForgedLine(t.core);
     });
+  });
+});
+
+describe('the verdict in the report', () => {
+  /** The reasons the report lists, as the lines between its verdict and its counts. */
+  function reportedReasons(report) {
+    const lines = report.split('\n');
+    return lines.slice(4, lines.indexOf('| Metric | Value |')).filter((line) => line !== '');
+  }
+
+  /** The report opens with the verdict and lists what the error annotations say. */
+  function expectVerdict(t, verdictLine) {
+    const report = t.core.calls.state.report;
+    expect(report.split('\n').slice(0, 4)).toEqual(['## Flaky Gate Report', '', verdictLine, '']);
+    expect(reportedReasons(report)).toEqual(
+      t.core.calls.failed.map((reason) => `- ${code(reason, { max: MAX_REASON_LENGTH })}`)
+    );
+    expect(report).toContain('| Metric | Value |');
+  }
+
+  test('a passing run says so, with the exit of the command', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expectVerdict(t, '**Gate passed.** The test command exited 0.');
+    expectReportEmitted(t, summary);
+    expect(fs.readFileSync(summary, 'utf8')).toBe(`${t.core.calls.state.report}\n`);
+  });
+
+  test('a non-zero exit that no parsed test explains fails, with the reason and the exit code', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 3;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Gate failed: test command exited 3 /);
+    expectVerdict(t, '**Gate failed.** The test command exited 3.');
+  });
+
+  test('a blocking failure fails, with the reason', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'broken', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expectVerdict(t, '**Gate failed.** The test command exited 1.');
+  });
+
+  test('a quarantined failure fails under fail-on-flaky, and the report says that it does', async () => {
+    const t = setup({
+      inputs: { 'fail-on-flaky': 'true' },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'shaky', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    fs.writeFileSync(t.paths.quarantine, JSON.stringify(ONE_QUARANTINED));
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain('fail-on-flaky');
+    expectVerdict(t, '**Gate failed.** The test command exited 1.');
+    expect(t.core.calls.state.report).toContain('`fail-on-flaky` is set, so they fail the gate.');
+    expect(t.core.calls.state.report).not.toContain('do not fail the gate');
+  });
+
+  test('a quarantined failure is excused without fail-on-flaky, and the report says that it is', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'shaky', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    fs.writeFileSync(t.paths.quarantine, JSON.stringify(ONE_QUARANTINED));
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([]);
+    expectVerdict(t, '**Gate passed.** The test command exited 1.');
+    expect(t.core.calls.state.report).toContain(
+      'They do not fail the gate: `fail-on-flaky` is not set.'
+    );
+  });
+
+  test('every reason is listed: a gate failure and a state file that could not be written', async () => {
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = setup({
+      inputs: { 'history-file': path.join(blocker, 'history.json') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 9;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(2);
+    expectVerdict(t, '**Gate failed.** The test command exited 9.');
+  });
+
+  test('a state file that could not be written fails a run that would have passed', async () => {
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = setup({
+      inputs: { 'history-file': path.join(blocker, 'history.json') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Could not write history file /);
+    expectVerdict(t, '**Gate failed.** The test command exited 0.');
+  });
+
+  test('a command killed by a signal is reported without an invented exit code', async () => {
+    const t = setup({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return null;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expectVerdict(
+      t,
+      '**Gate failed.** The test command was terminated by a signal without an exit code.'
+    );
+    expect(t.core.calls.state.report).not.toMatch(/exited -1/);
+  });
+
+  test('a report that cannot be saved is a warning: the gate still fails for every reason', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      inputs: { 'history-file': path.join(blocker, 'history.json') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    t.core.saveState = () => {
+      throw new Error('state file is gone');
+    };
+    await t.go();
+
+    // An unreadable history file under the blocker warns too, on the platforms
+    // that report it as something other than an absent path.
+    expect(t.core.calls.warnings).toContain(
+      'Could not save the report for the post step: state file is gone'
+    );
+    expect(t.core.calls.failed).toHaveLength(2);
+    expect(t.core.calls.failed[0]).toMatch(/^Gate failed: /);
+    expect(t.core.calls.failed[1]).toMatch(/^Could not write history file /);
+    // The verdict is still in the job summary and in the log.
+    const report = fs.readFileSync(summary, 'utf8');
+    expect(report).toContain('**Gate failed.** The test command exited 1.');
+    expect(report).toContain('| Metric | Value |');
+    expectAllOutputsSet(t.core);
+  });
+
+  test('a report that cannot be logged is a warning: the gate still fails for every reason', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      inputs: { 'history-file': path.join(blocker, 'history.json') },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return 1;
+      },
+    });
+    const info = t.core.info;
+    t.core.info = (message) => {
+      if (message.startsWith('## Flaky Gate Report')) throw new Error('log closed');
+      info(message);
+    };
+    await t.go();
+
+    expect(t.core.calls.warnings).toContain('Could not write the report: log closed');
+    expect(t.core.calls.failed).toHaveLength(2);
+    expect(t.core.calls.failed[0]).toBe(
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: suite::a.'
+    );
+    expect(t.core.calls.failed[1]).toMatch(/^Could not write history file /);
+    // What was written before the log failed is in place.
+    expectVerdict(t, '**Gate failed.** The test command exited 1.');
+    expect(fs.readFileSync(summary, 'utf8')).toBe(`${t.core.calls.state.report}\n`);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['deterministic-failures']).toBe(1);
+  });
+
+  test('a reason names a test as the error annotation does, the list below it as the results do', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      command: () => {
+        writeResults(t.paths.result, [
+          { name: 'reads ##[group] markers', outcome: 'fail', message: 'm' },
+        ]);
+        return 1;
+      },
+    });
+    await t.go();
+
+    const reason =
+      'Gate failed: 1 test failed in this run with no evidence of flakiness: ' +
+      'suite::reads # #[group] markers.';
+    expect(t.core.calls.failed).toEqual([reason]);
+    const report = t.core.calls.state.report;
+    expect(fs.readFileSync(summary, 'utf8')).toBe(`${report}\n`);
+    const lines = report.split('\n');
+    // The reason line quotes the annotation, which has no "##[" in it.
+    expect(reportedReasons(report)).toEqual([`- \`${reason}\``]);
+    // The list has the id of the test, the one a quarantine entry is keyed by.
+    expect(lines).toContain('- `suite::reads ##[group] markers`: `m`');
+    expect(lines.filter((line) => line.includes('##['))).toHaveLength(1);
+  });
+
+  test('a failure after a passing report is reported, so no comment stays green', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 0;
+      },
+    });
+    const info = t.core.info;
+    t.core.info = (message) => {
+      if (/Gate passes\.$/.test(message)) throw new Error('log closed');
+      info(message);
+    };
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual(['flaky-gate failed: log closed']);
+    // The report the post step comments with states the failure, not the
+    // verdict the step went on to contradict.
+    const saved = t.core.calls.state.report;
+    expect(saved).toContain('**Gate failed.** The test command exited 0.');
+    expect(saved).toContain('- `flaky-gate failed: log closed`');
+    expect(saved).not.toContain('**Gate passed.**');
+    expect(saved).not.toContain('| Metric | Value |');
+    // The job summary has the full report of the gate and then the failure.
+    const written = fs.readFileSync(summary, 'utf8');
+    expect(written).toContain('**Gate passed.** The test command exited 0.');
+    expect(written).toContain('| Metric | Value |');
+    expect(written.endsWith(`${saved}\n`)).toBe(true);
+    expectAllOutputsSet(t.core);
+  });
+
+  test('a failure after a failing report leaves that report as it is', async () => {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({
+      env: { GITHUB_STEP_SUMMARY: summary },
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', failure: 'boom' }]);
+        return 1;
+      },
+    });
+    const failed = t.core.setFailed;
+    let first = true;
+    t.core.setFailed = (message) => {
+      failed(message);
+      if (first) {
+        first = false;
+        throw new Error('annotations closed');
+      }
+    };
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(2);
+    expect(t.core.calls.failed[0]).toContain('Gate failed:');
+    expect(t.core.calls.failed[1]).toBe('flaky-gate failed: annotations closed');
+    // One report only: the gate's own, which already states the failure.
+    const report = t.core.calls.state.report;
+    expect(report).toContain('| Metric | Value |');
+    expect(report).toContain('**Gate failed.**');
+    expect(fs.readFileSync(summary, 'utf8')).toBe(`${report}\n`);
+    expectAllOutputsSet(t.core);
+  });
+});
+
+describe('a step that fails before it has results still writes a report', () => {
+  const NOT_RUN = 'was not run';
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function failureReport(reason, commandExit) {
+    return [
+      '## Flaky Gate Report',
+      '',
+      `**Gate failed.** The test command ${commandExit}.`,
+      '',
+      `- ${code(reason, { max: MAX_REASON_LENGTH })}`,
+      '',
+      'The step failed before it could finish a full report, so this one has no counts.',
+    ].join('\n');
+  }
+
+  /**
+   * The reason the report gives for a command that could not be started: its
+   * error annotation without the quoted command.
+   */
+  function reportedStartFailure(core, token) {
+    const command = token ? `node emit.js --token ${token}` : 'run-tests --all';
+    return core.calls.failed[0].replace(`: "${command}" `, ' ');
+  }
+
+  /**
+   * The one reason the step failed for is in the job summary, in the state the
+   * post step turns into the PR comment, and in the log, under a failed
+   * verdict. `reason` says what the report gives when that is not the whole
+   * error annotation (a command that could not be started).
+   */
+  function expectFailureReport(core, summary, commandExit, reason = core.calls.failed[0]) {
+    expect(core.calls.failed).toHaveLength(1);
+    const report = failureReport(reason, commandExit);
+    expect(fs.readFileSync(summary, 'utf8')).toBe(`${report}\n`);
+    expect(core.calls.state.report).toBe(report);
+    expect(core.calls.info).toContain(report);
+    expectAllOutputsSet(core);
+  }
+
+  function early(options = {}) {
+    const summary = path.join(tmp, 'summary.md');
+    const t = setup({ ...options, env: { GITHUB_STEP_SUMMARY: summary, ...options.env } });
+    return { ...t, summary };
+  }
+
+  test('the command crashed and wrote no result file', async () => {
+    const t = early({ command: () => 2 });
+    await t.go();
+
+    expect(t.core.calls.failed[0]).toMatch(/^Result file .* does not exist/);
+    expectFailureReport(t.core, t.summary, 'exited 2');
+  });
+
+  test('the command was killed by a signal and wrote no result file', async () => {
+    const t = early({ command: () => null });
+    await t.go();
+
+    expectFailureReport(t.core, t.summary, 'was terminated by a signal without an exit code');
+    expect(t.core.calls.state.report).not.toMatch(/exited -1/);
+  });
+
+  test('the result file is left over from an earlier run', async () => {
+    const t = early({ command: () => 0 });
+    writeResults(t.paths.result, [{ name: 'a' }]);
+    age(t.paths.result);
+    await t.go();
+
+    expect(t.core.calls.failed[0]).toMatch(/was not written by this run/);
+    expectFailureReport(t.core, t.summary, 'exited 0');
+  });
+
+  test('the result file cannot be read', async () => {
+    const t = early({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a', outcome: 'fail' }]);
+        return 5;
+      },
+    });
+    const realRead = fs.readFileSync;
+    jest.spyOn(fs, 'readFileSync').mockImplementation((file, ...rest) => {
+      if (file === t.paths.result) {
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      }
+      return realRead(file, ...rest);
+    });
+    await t.go();
+    jest.restoreAllMocks();
+
+    expect(t.core.calls.failed[0]).toMatch(/^Could not read result file /);
+    expectFailureReport(t.core, t.summary, 'exited 5');
+  });
+
+  test('the result file is malformed', async () => {
+    const t = early({
+      command: () => {
+        fs.writeFileSync(t.paths.result, '<testsuite><testcase name="a"');
+        return 1;
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed[0]).toContain('is not a usable JUnit XML report');
+    expectFailureReport(t.core, t.summary, 'exited 1');
+  });
+
+  test.each([
+    ['min-runs', 'three'],
+    ['quarantine-threshold', '-1'],
+    ['fail-on-flaky', 'maybe'],
+    ['update-quarantine', 'yes please'],
+    ['result-format', 'tap'],
+  ])('the input %s is invalid: the command is not run', async (name, value) => {
+    const t = early({ inputs: { [name]: value } });
+    await t.go();
+
+    expect(t.spawn.calls).toEqual([]);
+    expect(t.core.calls.failed[0]).toContain(name);
+    expectFailureReport(t.core, t.summary, NOT_RUN);
+  });
+
+  test('a required input is missing', async () => {
+    const t = early();
+    t.core.getInput = () => {
+      throw new Error('Input required and not supplied: command');
+    };
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual([
+      'flaky-gate failed: Input required and not supplied: command',
+    ]);
+    expectFailureReport(t.core, t.summary, NOT_RUN);
+  });
+
+  test('the command cannot be started', async () => {
+    const t = early({
+      command: () => {
+        throw new Error('spawn bash ENOENT');
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed[0]).toMatch(
+      /^Test command could not be started: "run-tests --all" /
+    );
+    expectFailureReport(t.core, t.summary, NOT_RUN, reportedStartFailure(t.core));
+  });
+
+  test('the working directory does not exist', async () => {
+    const t = early({ inputs: { workdir: path.join(tmp, 'no-such-dir') } });
+    await t.go();
+
+    expect(t.spawn.calls).toEqual([]);
+    expect(t.core.calls.failed[0]).toContain('does not exist or is not a directory');
+    expectFailureReport(t.core, t.summary, NOT_RUN, reportedStartFailure(t.core));
+  });
+
+  // The command may hold a secret the workflow interpolated into it, and the
+  // report is sent to a PR comment, which is not masked.
+  test('the report of a command that could not be started leaves the command out', async () => {
+    const secret = 'SUPERSECRETVALUE';
+    const t = early({
+      inputs: { command: `node emit.js --token ${secret}`, workdir: path.join(tmp, 'no-such-dir') },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed[0]).toContain(secret);
+    expect(t.core.calls.state.report).not.toContain(secret);
+    expect(t.core.calls.state.report).not.toContain('node emit.js');
+    expect(fs.readFileSync(t.summary, 'utf8')).not.toContain(secret);
+    expect(t.core.calls.state.report).toContain('Test command could not be started (workdir: ');
+    expect(t.core.calls.state.report).toContain('does not exist or is not a directory');
+    expectFailureReport(t.core, t.summary, NOT_RUN, reportedStartFailure(t.core, secret));
+  });
+
+  test('an unexpected error after the command ran', async () => {
+    const t = early({
+      command: () => {
+        writeResults(t.paths.result, [{ name: 'a' }]);
+        return 4;
+      },
+    });
+    Object.defineProperty(t.github, 'context', {
+      get() {
+        throw new Error('context unavailable');
+      },
+    });
+    await t.go();
+
+    expect(t.core.calls.failed).toEqual(['flaky-gate failed: context unavailable']);
+    expectFailureReport(t.core, t.summary, 'exited 4');
+  });
+
+  test('text of the reason cannot leave its code span or add lines to the report', async () => {
+    const hostile = 'x`</code>\n## injected\n<img src=x> @octocat [l](http://e.example) ::error::y';
+    const t = early({ inputs: { 'result-format': hostile } });
+    await t.go();
+
+    expect(t.core.calls.failed[0]).toContain(hostile);
+    const lines = t.core.calls.state.report.split('\n');
+    expect(lines).toHaveLength(7);
+    expect(lines[4]).toMatch(/^- `[^`]+`$/);
+    expect(lines[4]).toContain("x'</code> ## injected <img src=x> @octocat");
+    expect(fs.readFileSync(t.summary, 'utf8')).toBe(`${t.core.calls.state.report}\n`);
+  });
+
+  test('a long reason is cut in the report and whole in the error annotation', async () => {
+    const t = early({ inputs: { 'result-format': 'x'.repeat(5000) } });
+    await t.go();
+
+    expect(t.core.calls.failed[0].length).toBeGreaterThan(5000);
+    expect(t.core.calls.state.report.length).toBeLessThan(MAX_REASON_LENGTH + 300);
+    expectFailureReport(t.core, t.summary, NOT_RUN);
+  });
+
+  test('without a job summary file the report still reaches the post step and the log', async () => {
+    const t = setup({ command: () => 2 });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    const report = failureReport(t.core.calls.failed[0], 'exited 2');
+    expect(t.core.calls.state.report).toBe(report);
+    expect(t.core.calls.info).toContain(report);
+    expect(t.core.calls.warnings).toEqual([]);
+  });
+
+  test('a job summary that cannot be written is a warning: the post step still gets the report', async () => {
+    const t = early({ command: () => 2, env: { GITHUB_STEP_SUMMARY: tmp } });
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Result file /);
+    expect(t.core.calls.warnings).toEqual([
+      expect.stringMatching(/^Could not write the step summary: /),
+    ]);
+    expect(t.core.calls.state.report).toBe(failureReport(t.core.calls.failed[0], 'exited 2'));
+  });
+
+  test('a report that cannot be saved is a warning: the step fails for its own reason', async () => {
+    const t = early({ command: () => 2 });
+    t.core.saveState = () => {
+      throw new Error('state file is gone');
+    };
+    await t.go();
+
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toMatch(/^Result file .* does not exist/);
+    expect(t.core.calls.warnings).toEqual([
+      'Could not save the report for the post step: state file is gone',
+    ]);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(2);
+  });
+
+  test('a report that cannot be logged is a warning: the step fails for its own reason', async () => {
+    const t = early({ command: () => 2 });
+    const info = t.core.info;
+    t.core.info = (message) => {
+      if (message.startsWith('## Flaky Gate Report')) throw new Error('log closed');
+      info(message);
+    };
+    await t.go();
+
+    expect(t.core.calls.warnings).toEqual(['Could not write the report: log closed']);
+    expect(t.core.calls.failed).toHaveLength(1);
+    expect(t.core.calls.failed[0]).toContain(`Result file "${t.paths.result}" does not exist`);
+    // What was written before the log failed is in place.
+    const report = failureReport(t.core.calls.failed[0], 'exited 2');
+    expect(t.core.calls.state.report).toBe(report);
+    expect(fs.readFileSync(t.summary, 'utf8')).toBe(`${report}\n`);
+    expectAllOutputsSet(t.core);
+    expect(t.core.calls.outputs['exit-code']).toBe(2);
   });
 });

@@ -1,6 +1,14 @@
 'use strict';
 
-const { buildReport, code, MAX_LISTED, MAX_VALUE_LENGTH } = require('../src/report');
+const {
+  buildReport,
+  buildFailureReport,
+  code,
+  MAX_LISTED,
+  MAX_VALUE_LENGTH,
+  MAX_REASONS,
+  MAX_REASON_LENGTH,
+} = require('../src/report');
 
 const NONE = { added: [], released: [], expired: [] };
 const EMPTY = { blocking: [], flaky: [], quarantined: [] };
@@ -33,6 +41,76 @@ describe('buildReport', () => {
     expect(metric(markdown, 'Failed |')).toBe(0);
     expect(markdown).not.toContain('###');
   });
+
+  test('the verdict is the first thing after the title, before the counts', () => {
+    expect(report({ commandExit: 'exited 0' }).split('\n').slice(0, 5)).toEqual([
+      '## Flaky Gate Report',
+      '',
+      '**Gate passed.** The test command exited 0.',
+      '',
+      '| Metric | Value |',
+    ]);
+  });
+
+  test('a failed gate lists every reason below the verdict, then the counts', () => {
+    const reasons = [
+      'Gate failed: test command exited 3 but none of the 3 parsed test(s) failed or errored.',
+      'Could not write history file "/state/history.json" (input "history-file"): EACCES',
+    ];
+    const lines = report({ reasons, commandExit: 'exited 3' }).split('\n');
+    expect(lines.slice(0, 8)).toEqual([
+      '## Flaky Gate Report',
+      '',
+      '**Gate failed.** The test command exited 3.',
+      '',
+      `- \`${reasons[0]}\``,
+      `- \`${reasons[1]}\``,
+      '',
+      '| Metric | Value |',
+    ]);
+  });
+
+  test('a passing report has no list of reasons', () => {
+    expect(report({ commandExit: 'exited 0' })).not.toMatch(/^- /m);
+  });
+
+  test('how the command ended is said in the words it is given in', () => {
+    const markdown = report({ commandExit: 'was terminated by a signal without an exit code' });
+    expect(markdown).toContain(
+      '**Gate passed.** The test command was terminated by a signal without an exit code.\n'
+    );
+  });
+
+  test('a command that was not run is reported as such', () => {
+    expect(report({ reasons: ['x'] })).toContain(
+      '**Gate failed.** The test command was not run.\n'
+    );
+  });
+
+  test.each([
+    [true, '`fail-on-flaky` is set, so they fail the gate.'],
+    [false, 'They do not fail the gate: `fail-on-flaky` is not set.'],
+  ])(
+    'the flaky and quarantined sections say what fail-on-flaky=%s means for them',
+    (failOnFlaky, policy) => {
+      const markdown = report({
+        failOnFlaky,
+        counts: { total: 2, passed: 0, failed: 2, skipped: 0 },
+        classification: {
+          ...EMPTY,
+          flaky: [{ testId: 'a::flaky', message: '', evidence: FLIPS }],
+          quarantined: [{ testId: 'a::q', message: '' }],
+        },
+      });
+      expect(markdown).toContain(
+        `These tests failed in this run and their recorded outcomes show them to be flaky. ${policy}\n`
+      );
+      expect(markdown).toContain(
+        `These tests failed in this run and were already in the quarantine file. ${policy}\n`
+      );
+      expect(markdown).not.toContain('only when');
+    }
+  );
 
   test('the counters are the values of the action outputs', () => {
     const markdown = report({
@@ -246,6 +324,64 @@ describe('untrusted text in the report', () => {
     for (const item of items) expect(item).toMatch(/^- `[^`]+`(: `[^`]+`)?$/);
   });
 
+  test.each(HOSTILE)('%s in a reason for a failed gate stays inside its code span', (_, text) => {
+    const reasons = [`Gate failed: 1 test failed: ${text}.`, text];
+    const builds = {
+      full: (list) => report({ reasons: list, commandExit: 'exited 1' }),
+      early: (list) => buildFailureReport({ reason: list[0], commandExit: 'exited 1' }),
+    };
+    for (const build of Object.values(builds)) {
+      const markdown = build(reasons);
+      // Nothing of it adds a line: the report has the lines of the same report with tame reasons.
+      expect(markdown.split('\n')).toHaveLength(build(['one', 'two']).split('\n').length);
+      expect(markdown.replace(/\n/g, '')).not.toMatch(
+        /[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/u
+      );
+      for (const line of markdown.split('\n')) {
+        expect((line.match(/`/g) || []).length % 2).toBe(0);
+        expect(outsideCode(line)).not.toMatch(/[<>@[\]!]|https?:|::/);
+        expect(line).not.toMatch(/^\s*(::|##\[)/);
+      }
+      const items = markdown.split('\n').filter((line) => line.startsWith('- '));
+      expect(items.length).toBeGreaterThan(0);
+      for (const item of items) expect(item).toMatch(/^- `[^`]+`$/);
+    }
+  });
+
+  test('a reason is not cut like a test id, but at its own limit, with an ellipsis', () => {
+    const fits = `Gate failed: ${'x'.repeat(MAX_REASON_LENGTH - 13)}`;
+    const long = `Gate failed: ${'y'.repeat(5000)}`;
+    expect(fits).toHaveLength(MAX_REASON_LENGTH);
+    expect(MAX_REASON_LENGTH).toBeGreaterThan(MAX_VALUE_LENGTH);
+
+    const items = report({ reasons: [fits, long] })
+      .split('\n')
+      .filter((line) => line.startsWith('- '));
+    expect(items).toEqual([`- \`${fits}\``, `- \`${long.slice(0, MAX_REASON_LENGTH - 1)}…\``]);
+    expect(buildFailureReport({ reason: long })).toContain(
+      `\n- \`${long.slice(0, MAX_REASON_LENGTH - 1)}…\`\n`
+    );
+  });
+
+  test('more reasons than the limit are cut off with a count of the rest', () => {
+    const reasons = Array.from({ length: MAX_REASONS + 3 }, (_, i) => `reason ${i}`);
+    const items = report({ reasons })
+      .split('\n')
+      .filter((line) => line.startsWith('- '));
+    expect(items).toHaveLength(MAX_REASONS + 1);
+    expect(items[MAX_REASONS - 1]).toBe(`- \`reason ${MAX_REASONS - 1}\``);
+    expect(items[MAX_REASONS]).toBe('- ...and 3 more');
+  });
+
+  test('exactly the limit of reasons has no cut-off line', () => {
+    const reasons = Array.from({ length: MAX_REASONS }, (_, i) => `reason ${i}`);
+    expect(report({ reasons })).not.toContain('...and');
+  });
+
+  test('a reason with nothing in it is a placeholder, not an empty span', () => {
+    expect(report({ reasons: [' \n '] })).toContain('\n- `(empty)`\n');
+  });
+
   test.each([
     ['x|y', '`x\\|y`'],
     ['x\\|y', '`x\\\\\\|y`'],
@@ -300,6 +436,10 @@ describe('untrusted text in the report', () => {
     const many = Array.from({ length: 5000 }, (_, i) => worst(i));
     const failures = many.map((testId) => ({ testId, message: worst('m'), evidence: FLIPS }));
     const markdown = report({
+      // More reasons than are shown, each longer than is shown.
+      reasons: many.slice(0, 5 * MAX_REASONS),
+      commandExit: 'was terminated by a signal without an exit code',
+      failOnFlaky: true,
       counts: { total: 15000, passed: 0, failed: 15000, skipped: 0 },
       classification: { blocking: failures, flaky: failures, quarantined: failures },
       quarantineChanges: { added: [], released: many, expired: many },
@@ -308,9 +448,38 @@ describe('untrusted text in the report', () => {
     });
 
     expect(markdown.split('\n').filter((line) => line.startsWith('- `'))).toHaveLength(
-      4 * MAX_LISTED
+      MAX_REASONS + 4 * MAX_LISTED
     );
+    expect(markdown).toContain(`\n- ...and ${4 * MAX_REASONS} more\n`);
     expect(markdown.length).toBeLessThan(65000);
     expect(Buffer.byteLength(markdown, 'utf8')).toBeLessThan(1024 * 1024);
+  });
+});
+
+describe('buildFailureReport', () => {
+  test('is the verdict, the reason and a note that there are no counts', () => {
+    const reason = 'Result file "/w/junit.xml" does not exist (test command exited 2).';
+    expect(buildFailureReport({ reason, commandExit: 'exited 2' })).toBe(
+      [
+        '## Flaky Gate Report',
+        '',
+        '**Gate failed.** The test command exited 2.',
+        '',
+        `- \`${reason}\``,
+        '',
+        'The step failed before it could finish a full report, so this one has no counts.',
+      ].join('\n')
+    );
+  });
+
+  test('says that the command was not run when it was not', () => {
+    expect(buildFailureReport({ reason: 'Unsupported result-format "tap".' })).toContain(
+      '**Gate failed.** The test command was not run.\n'
+    );
+  });
+
+  test('is small whatever the reason is', () => {
+    const markdown = buildFailureReport({ reason: '\\|'.repeat(50000), commandExit: 'exited 1' });
+    expect(markdown.length).toBeLessThan(MAX_REASON_LENGTH + 300);
   });
 });

@@ -32,7 +32,7 @@ const {
   saveQuarantine,
 } = require('./quarantine');
 const { classifyRun } = require('./detect');
-const { buildReport } = require('./report');
+const { buildReport, buildFailureReport } = require('./report');
 const { resolveInputPath } = require('./paths');
 const { logValue, logSafe } = require('./sanitize');
 
@@ -101,11 +101,19 @@ const EVENTS_WITH_TESTED_SHA = new Set([
   'schedule',
 ]);
 
-/** A failure with a message written for the user; reported without a prefix. */
+/**
+ * A failure with a message written for the user; reported without a prefix.
+ *
+ * `reportReason` is what the report says instead of `message`, for the one
+ * message that quotes a value which must not leave the step log: the test
+ * command (see `runCommand`). It is the message itself unless a caller gives
+ * another.
+ */
 class GateError extends Error {
-  constructor(message) {
+  constructor(message, reportReason) {
     super(message);
     this.name = 'GateError';
+    this.reportReason = reportReason === undefined ? message : reportReason;
   }
 }
 
@@ -301,9 +309,14 @@ async function runCommand({ core, spawn, env, platform }, inputs) {
       stdio: COMMAND_STDIO,
     });
   } catch (e) {
+    const cause = `(workdir: ${workdir}, shell: ${shell.name}): ${errorMessage(e)}`;
     throw new GateError(
-      `Test command could not be started: "${command}" ` +
-        `(workdir: ${workdir}, shell: ${shell.name}): ${errorMessage(e)}`
+      `Test command could not be started: "${command}" ${cause}`,
+      // The report is also sent to a PR comment, which the API does not mask,
+      // so the command stays out of it: a workflow may have interpolated a
+      // secret into it. The command is in the log (where the runner masks
+      // registered secrets) and in the error annotation of the step.
+      `Test command could not be started ${cause}`
     );
   }
   // A process killed by a signal reports no exit code.
@@ -782,11 +795,36 @@ function emitReport({ core, env }, report) {
       core.warning(`Could not write the step summary: ${errorMessage(e)}`);
     }
   }
-  core.saveState('report', report);
+  try {
+    core.saveState('report', report);
+  } catch (e) {
+    core.warning(`Could not save the report for the post step: ${errorMessage(e)}`);
+  }
   // No line of the report can start with a workflow command: every value in it
   // that comes from the results is inside a code span on a line of its own
   // making. logSafe guards the log all the same.
   core.info(logSafe(report));
+}
+
+/**
+ * Emit a report, whatever becomes of it. `emitReport` turns the two failures
+ * it expects (the job summary and the saved state) into warnings of their own;
+ * this is the last line of defence for anything else it throws, such as a log
+ * that cannot be written to. Every report goes out this way, so on no path
+ * does a report cost the step the reasons it fails for: the verdict of the
+ * gate is in the error annotations even when nothing could be written anywhere.
+ */
+function reportSafely(deps, report) {
+  try {
+    emitReport(deps, report);
+  } catch (e) {
+    deps.core.warning(`Could not write the report: ${errorMessage(e)}`);
+  }
+}
+
+/** Report a step that failed before it had a full report to give. */
+function reportEarlyFailure(deps, reason, commandExit) {
+  reportSafely(deps, buildFailureReport({ reason, commandExit }));
 }
 
 const NO_QUARANTINE_CHANGES = Object.freeze({ added: [], released: [], expired: [] });
@@ -836,7 +874,13 @@ function logQuarantineChanges(core, { added, released, expired }) {
   }
 }
 
-async function gate(deps, outputs) {
+/**
+ * The gate itself. `outputs` and `progress` are filled in as it goes, so that
+ * `run` knows how far it got when it throws: `progress.commandExit` says how
+ * the test command ended once it has run, and `progress.reported` is set once
+ * the report of the run is on its way out.
+ */
+async function gate(deps, outputs, progress) {
   const { core, github, now } = deps;
   const inputs = readInputs(core, deps.workspace);
 
@@ -891,7 +935,8 @@ async function gate(deps, outputs) {
   const startedAt = now();
   const exitCode = await runCommand(deps, inputs);
   outputs.exitCode = exitCode;
-  core.info(`Test command ${describeExit(exitCode)}.`);
+  progress.commandExit = describeExit(exitCode);
+  core.info(`Test command ${progress.commandExit}.`);
 
   // --- 2. Locate and parse the results this run wrote ---
   const located = locateResultFiles(inputs, snapshot, startedAt, exitCode);
@@ -1012,9 +1057,14 @@ async function gate(deps, outputs) {
   }
 
   // --- 6. Report what was decided and what was actually written ---
-  emitReport(
+  progress.reported = true;
+  progress.reportedPass = reasons.length === 0;
+  reportSafely(
     deps,
     buildReport({
+      reasons,
+      commandExit: progress.commandExit,
+      failOnFlaky,
       counts,
       classification,
       quarantineChanges: persisted.changes,
@@ -1046,7 +1096,13 @@ async function gate(deps, outputs) {
  *   against (see ./paths); defaults to the directory the process runs in
  *
  * Never rejects for a gate failure: failures are reported through
- * core.setFailed, and all four outputs are set on every path.
+ * core.setFailed, and all four outputs are set on every path. So is the
+ * report: a step that fails before it has a full report to give (an invalid
+ * input, a command that cannot be started, results that are missing, stale or
+ * unreadable, or an unexpected error) still writes one, with the verdict and
+ * the reason. The job summary then shows why the step failed, and the PR
+ * comment is replaced instead of being left to show the report of an earlier
+ * run or a verdict the step went on to contradict.
  */
 async function run({ core, github, env, platform, now, spawn, workspace }) {
   const deps = {
@@ -1065,10 +1121,22 @@ async function run({ core, github, env, platform, now, spawn, workspace }) {
     quarantinedCount: 0,
   };
 
+  const progress = { commandExit: null, reported: false, reportedPass: false };
+
   try {
-    await gate(deps, outputs);
+    await gate(deps, outputs, progress);
   } catch (e) {
-    core.setFailed(e instanceof GateError ? e.message : `flaky-gate failed: ${errorMessage(e)}`);
+    const reason = e instanceof GateError ? e.message : `flaky-gate failed: ${errorMessage(e)}`;
+    // The report may say less than the annotation: see GateError.
+    const reported = e instanceof GateError ? e.reportReason : reason;
+    // A report that already said the gate failed stands. One that said it
+    // passed is followed by a failure report, which replaces the state the
+    // post step comments with and is the last thing in the job summary, so
+    // that neither ends on a green verdict for a step that then failed.
+    if (!progress.reported || progress.reportedPass) {
+      reportEarlyFailure(deps, reported, progress.commandExit);
+    }
+    core.setFailed(reason);
   } finally {
     setOutputs(core, outputs);
   }

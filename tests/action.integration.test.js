@@ -123,6 +123,9 @@ function runAction(inputs, extraEnv = {}, { spawnOptions = {}, nodeArgs = [] } =
     status: result.status,
     log: `${result.stdout}\n${result.stderr}`,
     outputs: parseOutputs(files.output),
+    // What the post step turns into the PR comment; the state file is written like the output file.
+    report: parseOutputs(files.state).report,
+    summary: fs.readFileSync(files.summary, 'utf8'),
     files,
   };
 }
@@ -384,6 +387,172 @@ describe('action entry point', () => {
     expect(r.log).toContain('::error::Unsupported result-format "tap". Supported values: junit.');
     expect(fs.existsSync(marker)).toBe(false);
     expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+  });
+});
+
+describe('gate verdict in the report', () => {
+  test('a passing run says so at the top of the job summary and of the saved report', () => {
+    const r = runAction({ command: testCommand('pass.js', PASSING, 0) });
+
+    expect(r.status).toBe(0);
+    expect(r.report).toMatch(
+      /^## Flaky Gate Report\n\n\*\*Gate passed\.\*\* The test command exited 0\.\n\n\| Metric/
+    );
+    expect(r.summary).toBe(`${r.report}\n`);
+    expect(r.log).toContain('**Gate passed.** The test command exited 0.');
+  });
+
+  test('a failed gate gives the reason of the error annotation, with the exit code', () => {
+    const r = runAction({ command: testCommand('crash.js', PASSING, 3) });
+
+    expect(r.status).toBe(1);
+    const [, reason] = r.log.match(/^::error::(Gate failed: test command exited 3 .*)$/m);
+    expect(r.report.split('\n').slice(0, 7)).toEqual([
+      '## Flaky Gate Report',
+      '',
+      '**Gate failed.** The test command exited 3.',
+      '',
+      `- \`${reason}\``,
+      '',
+      '| Metric | Value |',
+    ]);
+    expect(r.summary).toBe(`${r.report}\n`);
+  });
+
+  test('a quarantined failure under fail-on-flaky is reported as failing the gate', () => {
+    fs.mkdirSync(path.join(tmp, 'state'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'state', 'quarantine.json'),
+      JSON.stringify({ version: 1, quarantined: { 's::bad': {} } })
+    );
+    const r = runAction({
+      command: testCommand('fail.js', FAILING, 1),
+      'fail-on-flaky': 'true',
+    });
+
+    expect(r.status).toBe(1);
+    expect(r.report).toContain('**Gate failed.** The test command exited 1.');
+    expect(r.report).toContain('`fail-on-flaky` is set, so they fail the gate.');
+    expect(r.report).not.toContain('only when');
+  });
+});
+
+describe('a step that fails before it has results', () => {
+  const NOT_RUN = 'was not run';
+  const mark = () => script('mark.js', `require('fs').writeFileSync('ran', '');`);
+
+  /** The reason without the quoted command: what the report says for a failed start. */
+  const withoutCommand = (reason) => reason.replace(/: ".*" \(workdir: /, ' (workdir: ');
+
+  test.each([
+    [
+      'the command crashed without writing a result file',
+      () => ({ command: script('crash.js', 'process.exit(2);') }),
+      /^Result file ".*junit\.xml" does not exist/,
+      'exited 2',
+    ],
+    [
+      'the result file is left over from an earlier run',
+      () => {
+        const file = path.join(tmp, 'junit.xml');
+        fs.writeFileSync(file, PASSING);
+        const old = new Date(Date.now() - 60 * 60 * 1000);
+        fs.utimesSync(file, old, old);
+        return { command: script('noop.js', 'process.exit(0);') };
+      },
+      /^Result file ".*junit\.xml" is stale/,
+      'exited 0',
+    ],
+    [
+      'the result file is malformed',
+      () => ({ command: testCommand('cut.js', '<testsuite><testcase name="a"', 1) }),
+      /^Result file ".*junit\.xml" is not a usable JUnit XML report/,
+      'exited 1',
+    ],
+    [
+      'the result file is a directory',
+      () => ({ command: script('dir.js', `require('fs').mkdirSync('junit.xml');`) }),
+      /junit\.xml/,
+      'exited 0',
+    ],
+    [
+      'a count input is not a number',
+      () => ({ command: mark(), 'min-runs': 'three' }),
+      /^Input "min-runs" must be a whole number/,
+      NOT_RUN,
+    ],
+    [
+      'a boolean input is not a boolean',
+      () => ({ command: mark(), 'fail-on-flaky': 'maybe' }),
+      /fail-on-flaky/,
+      NOT_RUN,
+    ],
+    [
+      'the result format is not supported',
+      () => ({ command: mark(), 'result-format': 'tap' }),
+      /^Unsupported result-format "tap"/,
+      NOT_RUN,
+    ],
+    [
+      'the working directory does not exist',
+      () => ({ command: mark(), workdir: path.join(tmp, 'no-such-dir') }),
+      /^Test command could not be started: "/,
+      NOT_RUN,
+      // The report leaves the command out; see the test below.
+      withoutCommand,
+    ],
+  ])(
+    '%s: the job summary and the saved report give the verdict and the reason',
+    (_, inputs, reasonPattern, commandExit, reported = (reason) => reason) => {
+      const r = runAction(inputs());
+
+      expect(r.status).toBe(1);
+      const errors = r.log.match(/^::error::.*$/gm);
+      expect(errors).toHaveLength(1);
+      const reason = errors[0].slice('::error::'.length);
+      expect(reason).toMatch(reasonPattern);
+      expect(r.report).toBe(
+        [
+          '## Flaky Gate Report',
+          '',
+          `**Gate failed.** The test command ${commandExit}.`,
+          '',
+          `- \`${reported(reason)}\``,
+          '',
+          'The step failed before it could finish a full report, so this one has no counts.',
+        ].join('\n')
+      );
+      expect(r.summary).toBe(`${r.report}\n`);
+      expect(r.log).toContain(`**Gate failed.** The test command ${commandExit}.`);
+      expect(fs.existsSync(path.join(tmp, 'ran'))).toBe(false);
+      expect(Object.keys(r.outputs).sort()).toEqual(ALL_OUTPUTS);
+    }
+  );
+
+  // The report is also sent to the issues API as a PR comment, which is not
+  // masked, so the command stays out of it: a workflow may have interpolated a
+  // secret into it.
+  test('the report of a command that could not be started leaves the command out', () => {
+    const command = `${mark()} --token SUPERSECRETVALUE`;
+    const r = runAction({ command, workdir: path.join(tmp, 'no-such-dir') });
+
+    expect(r.status).toBe(1);
+    expect(r.log).toContain('SUPERSECRETVALUE');
+    expect(r.report).not.toContain('SUPERSECRETVALUE');
+    expect(r.report).not.toContain('--token');
+    expect(r.summary).not.toContain('SUPERSECRETVALUE');
+    expect(r.report).toContain('- `Test command could not be started (workdir: ');
+    expect(r.report).toContain('does not exist or is not a directory`');
+  });
+
+  test('a required input that is missing is reported too', () => {
+    const r = runAction({});
+
+    expect(r.status).toBe(1);
+    expect(r.log).toContain('::error::flaky-gate failed: Input required and not supplied: command');
+    expect(r.report).toContain('**Gate failed.** The test command was not run.');
+    expect(r.report).toContain('- `flaky-gate failed: Input required and not supplied: command`');
+    expect(r.summary).toBe(`${r.report}\n`);
   });
 });
 
