@@ -1,6 +1,6 @@
 {
   "name": "flaky-gate",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "GitHub Action that detects flaky tests and gates CI on deterministic failures only",
   "main": "dist/index.js",
